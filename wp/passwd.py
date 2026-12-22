@@ -3,15 +3,19 @@
 Deliberately dependency-free so it runs anywhere, including inside the
 published image (README quick start):
 
-    docker compose run --rm waypoint python -m wp.passwd 'change-me'
+    docker compose run --rm waypoint python -m wp.passwd
 
-From a bare checkout without Docker:
-
-    python -m wp.passwd 'change-me'
+With no argument the password is typed at two hidden prompts, so it never
+lands in shell history (when stdin is not a terminal - e.g. scripted use -
+the lines are read plainly instead). Passing it as an argument
+(`python -m wp.passwd 'change-me'`) still works but leaves the password in
+your shell history and process list - prefer the prompt.
 """
+import getpass
 import hashlib
 import hmac
 import secrets
+import sys
 
 
 def hash_password(pw: str, salt: str | None = None) -> str:
@@ -28,9 +32,36 @@ def verify_password(pw: str, stored: str) -> bool:
         return False
 
 
-if __name__ == "__main__":
-    import sys
+def _secret(prompt: str) -> str:
+    """With a terminal: hidden input (getpass). Without one (piped stdin):
+    a plain line read from stdin - getpass itself blocks on console input
+    when stdin is not a TTY on some platforms, so decide explicitly."""
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit("no password given on stdin")
+    return line.rstrip("\r\n")
 
-    if len(sys.argv) != 2 or not sys.argv[1]:
-        sys.exit("usage: python -m wp.passwd '<password>'")
-    print(hash_password(sys.argv[1]))
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        sys.exit("usage: python -m wp.passwd          "
+                 "(hidden prompt - nothing lands in shell history)\n"
+                 "       python -m wp.passwd '<pw>'   "
+                 "(argv: visible in shell history - avoid)")
+    if len(sys.argv) == 2:
+        pw = sys.argv[1]
+        if not pw:
+            sys.exit("usage: python -m wp.passwd '<password>' "
+                     "(or run with no argument for the hidden prompt)")
+    else:
+        pw = _secret("Admin password: ")
+        again = _secret("Repeat:         ")
+        if pw != again:
+            sys.exit("passwords did not match")
+        if not pw:
+            sys.exit("empty password")
+    print(hash_password(pw))

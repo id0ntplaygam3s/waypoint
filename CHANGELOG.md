@@ -3,6 +3,45 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.3.4 — 2026-12-22
+
+### Fixed
+
+- Router ETA double-counted the sticky-session prompt-cache discount: the
+  code scaled `prefill` by `hit_factor` **and** subtracted
+  `prefill × (1 − hit_factor)` from the total, so the effective prefill term
+  became `prefill × (2·hit_factor − 1)` — negative for any prompt whose
+  prefill outweighed the rest of the ETA at the default `hit_factor` 0.15.
+  The breakdown now keeps the full prefill time, subtracts the saving exactly
+  once, and the predicted first token lands after the post-cache prefill
+  (unchanged TTFT semantics, now pinned by a regression test).
+
+### Changed
+
+- `python -m wp.passwd` with no argument now prompts for the admin password
+  twice with hidden input, so the password never lands in shell history or
+  the process list (quick start updated; the argv form still works but is
+  documented as the avoidable option). Piped/non-TTY stdin reads plain lines
+  for scripted use.
+- README: the cache-math formula block now spells out that `hit_factor` is
+  the fraction of the prefill still paid and that the saving is subtracted
+  exactly once.
+
+### Added
+
+- Empirical engine findings, verified 2026-12-21/22:
+  - Stock llama.cpp answers `/health` with HTTP 503
+    `{"error":{"message":"Loading model"}}` **while the model is loading**
+    (observed on cold start and on wake-from-sleep reload). Waypoint counts
+    that as a failed probe, so a mid-load box stops receiving routing until
+    the load finishes — documented under "Backend requirements".
+  - Home-fleet live trial (three boxes, two custom engines reporting
+    `loaded`/`loading`): 16 real chat completions routed, loaded vs
+    idle-unloaded states classified correctly, no request sent to the
+    idle-unloaded box while warm ones could take it. Measured fleet facts
+    (900 s idle-unload, 75–90 s cold reload, ~30 s loading window) are now
+    cited under "Tested engines".
+
 ## 0.3.3 — 2026-12-22
 
 Stock-engine compatibility release: verified against a real stock

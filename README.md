@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
-![version](https://img.shields.io/badge/version-0.3.3-blue)
+![version](https://img.shields.io/badge/version-0.3.4-blue)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)
@@ -12,9 +12,9 @@
 ## The problem
 
 You have several boxes running OpenAI-compatible inference engines (llama.cpp
-servers, vLLM, …) with different speeds, different models, and engines that
-unload from VRAM when idle. A plain round-robin proxy or a hardcoded priority
-list makes bad choices:
+servers, custom engines, …) with different speeds, different models, and
+engines that unload from VRAM when idle. A plain round-robin proxy or a
+hardcoded priority list makes bad choices:
 
 - it dumps the next request on a box that is still **cold-loading** a model
   (tens of seconds) while an idle, warm box sits next to it;
@@ -37,7 +37,12 @@ queue_wait     time until the earliest in-flight job on that box finishes
                (stale overruns are priced by time actually elapsed, not 0)
 prefill        input_tokens / prefill_tps        (learned EWMA; seed fallback)
 decode         predicted_out_tokens / decode_tps (learned EWMA; seed fallback)
-cache_discount prefill × (1 − hit_factor) when session stickiness points here
+cache_discount prefill × (1 − hit_factor) when this box already prefilled
+               the conversation's prefix (session stickiness): hit_factor is
+               the fraction of the prefill still paid, default 0.15 ≈ 85%
+               prefix reuse; the saving is subtracted from the total exactly
+               once, and the predicted first token lands after the
+               post-cache prefill
 ```
 
 The request goes to the lowest-ETA backend with a free slot. Waiting happens
@@ -107,10 +112,13 @@ cp config.example.json config.json
 $EDITOR config.json          # set your engines' base_url/models; client api_keys
 
 # 2. admin password (login is disabled until this is set)
-docker compose run --rm waypoint python -m wp.passwd 'change-me'
-# paste the printed pbkdf2$... string into config.json as admin_password_hash
-# (no Docker yet? `python -m wp.passwd 'change-me'` works from the checkout -
-#  wp/passwd.py is stdlib-only)
+docker compose run --rm waypoint python -m wp.passwd
+# type the password at the hidden prompts (asked twice); nothing lands in
+# shell history. Paste the printed pbkdf2$... string into config.json as
+# admin_password_hash
+# (no Docker yet? `python -m wp.passwd` works from the checkout -
+#  wp/passwd.py is stdlib-only. Passing the password as an argument works
+#  too but leaves it in your shell history - prefer the prompt)
 
 # 3. upstream engine keys (referenced by NAME from config.json)
 cp .env.example .env
@@ -137,7 +145,7 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 | `listen_host` / `listen_port` | `0.0.0.0` / `4010` | where Waypoint listens |
 | `api_keys` | `[]` | client Bearer keys for `/v1/*`; a request without one of these keys is rejected — set at least one |
 | `default_model` | `""` | what the `auto`/`fast`/`best` aliases resolve to (single-model fleets infer it) |
-| `admin_password_hash` | `""` | `pbkdf2$salt$hex` from `python -m wp.passwd '<password>'`; login disabled while empty |
+| `admin_password_hash` | `""` | `pbkdf2$salt$hex` from `python -m wp.passwd` (hidden prompt; no shell history); login disabled while empty |
 | `probe_interval_s` | `0.5` | fast `/health` pace (busy/suspect backends) |
 | `probe_idle_interval_s` | `4.0` | slow pace for quiet backends (`0` = always fast) |
 | `probe_timeout_s` / `probe_fail_strikes` | `0.8` / `2` | probe timeout; consecutive failures before a backend is marked offline |
@@ -221,6 +229,11 @@ If `/health` reports **neither** `loaded` **nor** `loading`, Waypoint treats
 the engine as loaded (it keeps the model resident by default — see stock
 llama.cpp below). Engines that unload on idle are expected to report it.
 
+An engine that answers **HTTP 503 while the model is loading** (stock
+llama.cpp replies `{"error":{"message":"Loading model"}}`) is treated as
+unreachable: the failed probes count like any other non-200, so a
+mid-load box simply stops receiving routing until it finishes loading.
+
 ### Tested engines
 
 Verified empirically, not just by code reading:
@@ -234,9 +247,14 @@ Verified empirically, not just by code reading:
     own model id (the GGUF path by default) in `model` — give the server
     `--alias`, or map it with a `serves` entry, for a nicer name.
   - `GET /health` answers `{"status":"ok"}` in single-digit ms with **no
-    load-state keys**. Waypoint ≥ 0.3.3 therefore classifies it as loaded —
-    correct for llama.cpp's default (model stays resident). Before 0.3.3 it
-    was wrongly classed idle forever, charging a phantom cold load.
+    load-state keys** once the model is loaded. Waypoint ≥ 0.3.3 therefore
+    classifies it as loaded — correct for llama.cpp's default (model stays
+    resident). Before 0.3.3 it was wrongly classed idle forever, charging a
+    phantom cold load. **During model loading** it answers HTTP 503
+    `{"error":{"message":"Loading model"}}` instead (observed on cold start
+    and on wake-from-sleep reload, polled through the whole load window);
+    Waypoint counts that as a failed probe, so a mid-load box just stops
+    receiving routing until the load finishes.
   - The health probe is **non-waking and timer-neutral**: repeated `GET
     /health` never loads a model, never wakes a sleeping server and never
     resets its idle timer (all verified against a server running with
@@ -250,10 +268,19 @@ Verified empirically, not just by code reading:
     while asleep, so Waypoint **cannot predict** these wakes — leave idle
     sleep off for accurate cold-load routing, or accept that the first
     request after idle pays an unpriced load.
-- **Load-state-reporting engines** (`loaded`/`loading` on `/health`): full
-  cold-load awareness (idle detection, wake timing, learned cold-load
-  estimates) — exercised by the test suite's fake engine over real HTTP and
-  by the development fleet's custom engines.
+- **The author's home fleet** (live trial, 2026-12-21): three boxes running
+  two custom OpenAI-compatible engines that report `loaded`/`loading` on
+  `/health` (basalt 0.10.0 on an RTX 5070 Ti; Strata 0.1.79 on an RTX 3070
+  and a GTX 1080). Waypoint routed real chat completions through the fleet
+  (16 requests), classified each box's loaded vs idle-unloaded state
+  correctly from live probes, and sent no request to the idle-unloaded box
+  while warm ones could take it. The fleet facts the router learned from:
+  900 s idle-unload on all three, 75–90 s cold reload measured on the 1080
+  box, a ~30 s `loading: true` window seen on the 5070 Ti box during reload.
+- **Load-state-reporting engines** in general: full cold-load awareness
+  (idle detection, wake timing, learned cold-load estimates) — exercised by
+  the test suite's fake engine over real HTTP and by the home-fleet trial
+  above.
 - **Untested**: vLLM, TGI, Ollama's OpenAI shim and others. Anything
   exposing the two requirements above should work — please file an issue
   with your results.
