@@ -118,18 +118,34 @@ def predict_output_len(out_means: list[float], body: dict, default: float) -> fl
 
 
 def _sse_line_info(line: str) -> tuple[bool, bool, dict | None]:
-    """Parse one SSE line into (has_content_or_tools, has_reasoning, usage).
+    """Normalise one OpenAI-compatible chat-completions SSE line into the
+    internal representation (has_visible_output, has_reasoning, usage|None).
 
-    Single parse point for the streaming pipeline. Real engines interleave
-    keep-alive comments (": ping"), role-only chunks and empty deltas with
-    content: those are NOT output and must not set TTFT nor count as tokens.
-    Thinking models (Strata/qwen4 and friends) additionally emit reasoning
-    deltas - `reasoning_content` or `reasoning` - BEFORE any visible content.
-    Reasoning IS generation: it counts as backend progress for the watchdog
-    and as generated tokens for learning, on its own scale (see
-    _generated_token_counts). `usage` is the chunk-level usage object when
-    the engine sends one in-stream (None otherwise). Junk shapes of every
-    kind are tolerated, never raised.
+    This is the protocol adapter boundary: everything engine- and
+    model-specific about streaming SSE lives HERE, and the rest of the
+    pipeline (watchdog, token accounting, learning) only ever sees this
+    normalised triple. The OpenAI chat-completions wire protocol is the only
+    one Waypoint speaks; a future Anthropic/Gemini adapter would normalise
+    into this same shape at its own boundary (see the 2026-12-22
+    compatibility audit).
+
+    Conventions covered, none model-specific:
+      - visible output: `delta.content` (str or parts list - truthiness is
+        enough, the payload is relayed untouched), `delta.tool_calls`
+        (streaming tool calls) and the legacy `delta.function_call`.
+      - reasoning: `delta.reasoning_content` (DeepSeek API, vLLM/SGLang
+        reasoning parsers, llama.cpp's deepseek format) or `delta.reasoning`
+        (vLLM's documented delta field, several gateways). Reasoning is
+        generation: it counts as backend progress for the watchdog and as
+        generated tokens for learning, on its own scale (see
+        _generated_token_counts). Engines using yet other field names are
+        not detected - adding one is a one-line change here.
+      - usage: the OpenAI-standard `usage` object when a chunk carries one
+        (stream_options.include_usage); extra detail objects are ignored.
+    Real engines interleave keep-alive comments (": ping"), role-only chunks
+    and empty deltas with output: those are NOT output, must not set TTFT
+    and must not count as tokens. Unknown/future fields are ignored, and
+    junk shapes of every kind are tolerated, never raised.
     """
     if not line.startswith("data:"):
         return False, False, None
@@ -149,7 +165,8 @@ def _sse_line_info(line: str) -> tuple[bool, bool, dict | None]:
         delta = ch.get("delta")
         if not isinstance(delta, dict):
             continue
-        if delta.get("content") or delta.get("tool_calls"):
+        if (delta.get("content") or delta.get("tool_calls")
+                or delta.get("function_call")):
             has_content = True
         r = delta.get("reasoning_content")
         if not (isinstance(r, str) and r):
@@ -161,8 +178,9 @@ def _sse_line_info(line: str) -> tuple[bool, bool, dict | None]:
 
 
 def _sse_chunk_content(line: str) -> bool:
-    """True when an SSE line carries visible output (text or tool-call deltas).
-    Reasoning deltas do NOT count: they are generated, but not client-visible.
+    """True when an SSE line carries visible output (text, tool-call or
+    legacy function-call deltas). Reasoning deltas do NOT count: they are
+    generated, but not client-visible.
     """
     return _sse_line_info(line)[0]
 

@@ -123,13 +123,19 @@ class FakeEngine:
         self.fail_next = 0
         self.mid_stream_fail_after: int | None = None   # N chunks then abort
         self.noise = False                    # emit heartbeats before content
-        # thinking-model levers (Strata/qwen4 shape): N reasoning deltas
-        # (delta.reasoning_content) before any content, at reasoning_tps
-        # (0 = decode_tps); exhausted_by_reasoning = budget eaten by thinking
-        # (no content, finish=length); usage_in_stream = engine sends a
-        # usage object in the final stream chunk.
+        # thinking-model levers (standard OpenAI-compatible wire shapes;
+        # the default mimics the DeepSeek/vLLM/SGLang reasoning_content
+        # convention verified in production): N reasoning deltas before any
+        # content at reasoning_tps (0 = decode_tps); reasoning_field picks
+        # the delta field name ("reasoning_content" or "reasoning");
+        # reasoning_interleave alternates one reasoning delta per content
+        # delta instead of thinking first; exhausted_by_reasoning = budget
+        # eaten by thinking (no content, finish=length); usage_in_stream =
+        # engine sends a usage object in the final stream chunk.
         self.reasoning_tokens = 0
         self.reasoning_tps = 0.0
+        self.reasoning_field = "reasoning_content"
+        self.reasoning_interleave = False
         self.exhausted_by_reasoning = False
         self.usage_in_stream = False
         self.requests_started = 0
@@ -252,14 +258,14 @@ class FakeEngine:
             text = "lorem ipsum " * fin.tokens
             words = text.split(" ")
             per_tok = decode_s / max(fin.tokens, 1)
+            per_r = 1.0 / max(self.reasoning_tps if self.reasoning_tps > 0
+                              else self.cfg.decode_tps, 0.001)
             try:
-                if self.reasoning_tokens > 0:
+                if self.reasoning_tokens > 0 and not self.reasoning_interleave:
                     # thinking model: reasoning deltas BEFORE any content
-                    # (verified Strata/qwen4 shape: delta.reasoning_content)
-                    per_r = 1.0 / max(self.reasoning_tps if self.reasoning_tps > 0
-                                      else self.cfg.decode_tps, 0.001)
+                    # (field name per the reasoning_field lever)
                     for i in range(self.reasoning_tokens):
-                        delta = {"reasoning_content": f"think{i} "}
+                        delta = {self.reasoning_field: f"think{i} "}
                         if i == 0:
                             delta["role"] = role
                         fin.tokens_emitted += 1
@@ -286,11 +292,21 @@ class FakeEngine:
                     yield _sse(chunk_id, {}, finish="tool_calls")
                 else:
                     first = True
+                    r_done = 0
                     for w in words:
                         if (self.mid_stream_fail_after is not None
                                 and fin.tokens_emitted >= self.mid_stream_fail_after):
                             # abort mid-stream: close without finish reason
                             raise _StreamAbort()
+                        if (self.reasoning_interleave
+                                and r_done < self.reasoning_tokens):
+                            # interleaved thinking: one reasoning delta
+                            # between content deltas
+                            delta_r = {self.reasoning_field: f"think{r_done} "}
+                            r_done += 1
+                            fin.tokens_emitted += 1
+                            yield _sse(chunk_id, delta_r)
+                            await asyncio.sleep(per_r)
                         delta = {"content": w + (" " if not first else "")}
                         if first:
                             delta["role"] = role
