@@ -221,3 +221,55 @@ def test_nonfinite_numbers_and_bad_elements_rejected():
         Backend(id="a", name="A", base_url="http://a/v1", models=["ok", 5])
     with pytest.raises(ValueError, match=r"Backend\.serves"):
         Backend(id="a", name="A", base_url="http://a/v1", serves={"a": 1})
+
+
+def test_huge_integer_literal_rejected_as_finite_violation():
+    """Regression (final review, R4 residual): JSON parses a 309+ digit
+    integer literal as an exact int, not a float - math.isfinite() on it
+    raises OverflowError, which escaped the coercion door as a raw
+    traceback at startup and a bare 500 on the admin routes instead of
+    the promised field-named ValueError (clean 400)."""
+    huge = int("1" + "0" * 400)          # > float max, exact int in JSON
+    with pytest.raises(ValueError, match=r"Settings\.probe_timeout_s"):
+        Settings(probe_timeout_s=huge)
+    with pytest.raises(ValueError, match=r"Backend\.seed_decode_tps"):
+        Config.from_dict({"backends": [{"id": "a", "name": "A",
+                                        "base_url": "http://a/v1",
+                                        "seed_decode_tps": huge}]})
+
+
+def test_null_settings_field_falls_back_to_default():
+    """Regression (final review, F2 residual): a null in the settings
+    block of config.json skipped validation entirely (_coerce_field_types
+    passes None through) and landed in runtime consumers -
+    probe_interval_s=None wedges the prober pace, default_model=None
+    breaks alias resolution. null means "unset, use the default", the
+    same as for a backend's auto fields."""
+    cfg = Config.from_dict({"settings": {"probe_interval_s": None,
+                                         "default_model": None},
+                            "backends": []})
+    assert cfg.settings.probe_interval_s == 0.5
+    assert cfg.settings.default_model == ""
+
+
+def test_hostile_top_level_config_gets_named_value_error():
+    """Regression (final review): the config structure itself was
+    assumed - "settings": null, "backends": 5, a JSON list at the top
+    level, a string backend entry and a backend entry with a required
+    field nulled all escaped from_dict as raw AttributeError/TypeError
+    tracebacks instead of the door's named ValueError."""
+    with pytest.raises(ValueError, match="Config: expected a JSON object"):
+        Config.from_dict([1, 2, 3])
+    with pytest.raises(ValueError, match=r"Config\.settings"):
+        Config.from_dict({"settings": 5})
+    with pytest.raises(ValueError, match=r"Config\.backends:"):
+        Config.from_dict({"backends": 5})
+    with pytest.raises(ValueError, match=r"Config\.backends\[0\]"):
+        Config.from_dict({"backends": ["oops"]})
+    with pytest.raises(ValueError, match=r"Config\.backends\[0\]"):
+        Config.from_dict({"backends": [{"id": "a", "name": "A"}]})
+    # null means unset, not an error - same policy as the backend
+    # auto fields: defaults load, nothing crashes.
+    cfg = Config.from_dict({"settings": None, "backends": None})
+    assert cfg.settings.listen_port == 4010
+    assert cfg.backends == []

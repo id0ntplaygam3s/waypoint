@@ -227,7 +227,16 @@ class Router:
                 try:
                     await asyncio.wait_for(job._event.wait(), timeout=self.max_queue_wait)
                     if job.backend_id:
-                        st = self.states[job.backend_id]
+                        # An admin DELETE can land between dispatch and this
+                        # resume: states no longer holds the backend. Same
+                        # verdict as the cancelled-dispatch path below -
+                        # chat()'s (TimeoutError, RuntimeError) handler
+                        # turns it into a clean 502 instead of a KeyError
+                        # escaping past every guard.
+                        st = self.states.get(job.backend_id)
+                        if st is None:
+                            raise RuntimeError(
+                                f"backend {job.backend_id} was removed after dispatch")
                         return job.backend_id, st, job.handle, job.breakdown
                     raise RuntimeError("dispatch cancelled")
                 except asyncio.TimeoutError:
@@ -400,20 +409,27 @@ class Router:
         forever - active=1 on an idle machine, and the whole dispatch queue
         deadlocks behind the phantom (the live 0.3.0 incident).
         request_timeout_s is the upstream ceiling (httpx kills stalled
-        streams), so a handle older than that plus a margin cannot belong to
-        a live request. Every pump pass sweeps: each arrival, completion or
-        state change triggers it.
+        streams), so a handle with no sign of life for that long plus a
+        margin cannot belong to a live request. Age is measured from
+        last_tick (updated by the proxy per chunk), falling back to
+        dispatch time: a stream that is still producing output is ALIVE no
+        matter how old it is - httpx bounds idle gaps, not total stream
+        time, and reaping a live handle would free a phantom slot and
+        oversubscribe the box. An orphan (its proxy task died without
+        teardown) stops ticking and ages out after the limit. Every pump
+        pass sweeps: each arrival, completion or state change triggers it.
         """
         limit_s = self.config.settings.request_timeout_s + 60.0
         now = time.time()
         for bid, st in self.states.items():
             for h in [h for h in st.active if not h.done]:
-                age_s = now - h.dispatched_at
+                age_s = now - (h.last_tick or h.dispatched_at)
                 if age_s > limit_s:
                     st.active.remove(h)
                     h.done = True
-                    log.warning("reaped zombie handle %s on %s: alive %.0fs "
-                                "> %.0fs limit", h.rid, bid, age_s, limit_s)
+                    log.warning("reaped zombie handle %s on %s: no sign of "
+                                "life for %.0fs > %.0fs limit", h.rid, bid,
+                                age_s, limit_s)
 
     @staticmethod
     def _dispatch_reason(job: Job, br: EtaBreakdown) -> str:

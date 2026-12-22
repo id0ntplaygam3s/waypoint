@@ -9,6 +9,7 @@ import json
 import socket
 import time
 
+import httpx
 import pytest
 
 from conftest import mk_job, mk_proxy, mk_state
@@ -1273,3 +1274,93 @@ async def test_redirect_response_is_relayed_not_rewritten(fake_launcher, tmp_pat
     assert states["a"].active == [], "redirect leaked an InFlightHandle"
     assert proxy.learner.get("a").n_samples == 0
     await proxy.aclose()
+
+# ---------- independent final-review fixes ----------
+
+class _CannedTransport(httpx.AsyncBaseTransport):
+    """Replays canned bytes (or an async iterator of chunks) for every
+    request, so wire-level behaviour can be tested without a live engine."""
+
+    def __init__(self, content):
+        self.content = content
+
+    async def handle_async_request(self, request):
+        return httpx.Response(200, headers={"content-type": "application/json"},
+                              content=self.content)
+
+
+async def test_keepalive_storm_trips_ttft_watchdog(tmp_path):
+    """Regression (final review N1): a backend sending ONLY SSE keep-alives
+    kept phase 1's wait_for fed with fast lines, so the predicted-TTFT
+    deadline was never checked (each __anext__ returned well inside its
+    timeout) and `pending` grew without bound. The watchdog must trip on
+    the deadline itself: prompt safe-failover verdict, not an 8s+ hang."""
+    st = mk_state("a", models=[MODEL])
+    st.state = State.ONLINE_LOADED
+    states = {"a": st}
+    proxy = mk_proxy(states, tmp_path)
+    old = proxy.client
+
+    async def heartbeats():
+        while True:
+            yield b": keep-alive\n\n"
+            await asyncio.sleep(0.01)
+
+    proxy.client = httpx.AsyncClient(transport=_CannedTransport(heartbeats()),
+                                     trust_env=False,
+                                     timeout=httpx.Timeout(600.0, connect=5.0))
+    t0 = time.time()
+    res = await asyncio.wait_for(proxy.chat(chat_body(stream=True), {}),
+                                 timeout=10.0)
+    await proxy.aclose()
+    await old.aclose()
+    # one backend, avoided after the pre-output failure => clean 502 with
+    # the overrun verdict carried through
+    assert res.status_code == 502, f"keep-alive storm returned {res.status_code}"
+    assert "overrun" in res.body.decode()
+    # deadline = predicted TTFT + OVERRUN_GRACE_S (~3 s): the trip must be
+    # prompt, bounded by the window itself
+    assert time.time() - t0 < 8.0, "watchdog took too long to trip"
+
+
+async def test_junk_200_body_is_relayed_but_not_learned(tmp_path):
+    """Regression (final review N2): a 200 whose body is not a chat
+    completion (junk / HTML / wrong endpoint) still recorded a learning
+    sample - zero completion tokens with the whole wall time charged to
+    prefill poisoned prefill_tps. The body must still be relayed to the
+    client untouched; the learner must stay empty. A real completion right
+    after must learn normally (positive control)."""
+    st = mk_state("a", models=[MODEL])
+    st.state = State.ONLINE_LOADED
+    states = {"a": st}
+    proxy = mk_proxy(states, tmp_path)
+    old = proxy.client
+
+    replies = [b'{"weird": [1, 2, 3]}',
+               b'{"choices":[{"message":{"content":"hi"},'
+               b'"finish_reason":"stop"}],'
+               b'"usage":{"prompt_tokens":9,"completion_tokens":2}}']
+    idx = {"n": 0}
+
+    class _Seq(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            body = replies[min(idx["n"], len(replies) - 1)]
+            idx["n"] += 1
+            return httpx.Response(200,
+                                  headers={"content-type": "application/json"},
+                                  content=body)
+
+    proxy.client = httpx.AsyncClient(transport=_Seq(), trust_env=False,
+                                     timeout=httpx.Timeout(60.0))
+    res1 = await proxy.chat(chat_body(), {})
+    assert res1.status_code == 200 and b"weird" in res1.body, \
+        "junk body was not relayed untouched"
+    assert proxy.learner.get("a").n_samples == 0, \
+        "a non-completion 200 taught the learner"
+
+    res2 = await proxy.chat(chat_body(), {})
+    assert res2.status_code == 200
+    assert proxy.learner.get("a").n_samples == 1, \
+        "a real completion after the junk one did not learn"
+    await proxy.aclose()
+    await old.aclose()

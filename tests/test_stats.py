@@ -477,3 +477,70 @@ def test_prefill_counter_backfill_on_legacy_db(tmp_path):
     assert l.get("warm").n_prefill_obs == 4
     assert l.get("cold").n_prefill_obs == 0
     l.close()
+
+
+def test_migration_is_atomic_on_crash_midway(tmp_path, monkeypatch):
+    """Regression (final review): Python's sqlite3 autocommits DDL outside
+    an explicit transaction - a crash between an ALTER TABLE and its
+    backfill UPDATE used to leave the column present-but-unbackfilled, and
+    the `if col not in cols` guard then skipped the fix on every later
+    open (rows kept DEFAULT 0 instead of the backfilled value). The
+    create+migrate block is one transaction now: a mid-migration failure
+    must leave the legacy DB completely untouched, and a later normal open
+    must migrate it cleanly with intact backfill."""
+    p = str(tmp_path / "legacy.sqlite")
+    raw = sqlite3.connect(p)
+    raw.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+                "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                "out_mean REAL, out_var REAL, n INTEGER, "
+                "total_requests INTEGER, total_tokens_out INTEGER, "
+                "last_seen REAL, n_cold_obs INTEGER)")
+    raw.execute("INSERT INTO stats VALUES ('warm', 85.0, 100.0, 5.0, 64.0, 9.0, "
+                "4, 4, 256, 1.0, 2)")
+    raw.commit()
+    raw.close()
+
+    import wp.stats as stats_mod
+
+    class _Boom(Exception):
+        pass
+
+    real_connect = sqlite3.connect
+    alters = {"n": 0}
+
+    class _Conn:
+        """Proxies a real connection; blows up on the second ALTER TABLE."""
+        def __init__(self, conn):
+            self._c = conn
+
+        def execute(self, sql, *args, **kw):
+            if "ADD COLUMN" in sql:
+                alters["n"] += 1
+                if alters["n"] == 2:
+                    raise _Boom("simulated crash between ALTER and UPDATE")
+            return self._c.execute(sql, *args, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self._c, name)
+
+    monkeypatch.setattr(stats_mod.sqlite3, "connect",
+                        lambda *a, **k: _Conn(real_connect(*a, **k)))
+    with pytest.raises(_Boom):
+        Learner(p)
+
+    # the failed migration must have left NO partial columns behind
+    cols = {r[1] for r in sqlite3.connect(p).execute("PRAGMA table_info(stats)")}
+    assert cols == {"backend_id", "decode_tps", "prefill_tps", "cold_load_s",
+                    "out_mean", "out_var", "n", "total_requests",
+                    "total_tokens_out", "last_seen", "n_cold_obs"}, \
+        f"partial migration survived the crash: {cols}"
+
+    # a normal open migrates cleanly with the backfill intact
+    monkeypatch.undo()
+    l = Learner(p)
+    st = l.get("warm")
+    assert st.decode_tps == 85.0
+    assert st.n_decode_obs == 4 and st.n_prefill_obs == 4   # backfilled from n
+    cols2 = {r[1] for r in sqlite3.connect(p).execute("PRAGMA table_info(stats)")}
+    assert {"gen_mean", "n_decode_obs", "n_prefill_obs"} <= cols2
+    l.close()

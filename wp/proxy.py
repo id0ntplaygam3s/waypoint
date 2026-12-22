@@ -599,9 +599,17 @@ class Proxy:
                 est_total, est_vis = _estimate_response_tokens(resp_obj)
                 if est_total > 0:
                     total_u, vis_u = est_total, est_vis
-            self._record_learning(st, job, t_start, was_idle,
-                                  prompt=prompt_u, completion=total_u,
-                                  visible=vis_u if vis_u is not None else total_u)
+            # Only a body that actually looks like a chat completion may
+            # teach the learner. Junk behind a 200 (HTML from a wrong port,
+            # a proxy error page, non-JSON) carries no completion accounting:
+            # recording it charged the whole wall time to prefill and
+            # poisoned prefill_tps for an otherwise healthy box. The body is
+            # still relayed to the client untouched.
+            if isinstance(resp_obj, dict) and ("choices" in resp_obj
+                                               or "usage" in resp_obj):
+                self._record_learning(st, job, t_start, was_idle,
+                                      prompt=prompt_u, completion=total_u,
+                                      visible=vis_u if vis_u is not None else total_u)
             await self.router.finish(job)
             self.remember_session(skey, b.id)
             return ProxyResult(200, r)
@@ -631,8 +639,18 @@ class Proxy:
         first_token_at: float | None = None
         try:
             while True:
-                line = await asyncio.wait_for(it.__anext__(),
-                                              timeout=max(deadline - time.time(), 0.1))
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    # Keep-alive storm: every __anext__ returns fast, so the
+                    # wait_for timeout below never fires even though the TTFT
+                    # window passed with no generated line (and `pending`
+                    # would grow without bound). Same verdict as a timeout.
+                    raise _PreOutputError(
+                        f"overrun: no first token within predicted TTFT "
+                        f"({deadline - t_start:.1f}s window; upstream sent "
+                        f"only keep-alive/role-only lines)")
+                line = await asyncio.wait_for(it.__anext__(), timeout=remaining)
+                handle.last_tick = time.time()
                 if (_sse_chunk_content(line) or _sse_chunk_reasoning(line)
                         or _sse_chunk_finished(line)):
                     first_line = line
@@ -640,6 +658,9 @@ class Proxy:
                     handle.first_token_at = first_token_at
                     break
                 pending.append(line)
+        except _PreOutputError:
+            await resp.aclose()
+            raise
         except asyncio.TimeoutError as e:
             await resp.aclose()
             raise _PreOutputError(
@@ -671,6 +692,7 @@ class Proxy:
                 yield _as_sse_bytes(first_line)
                 started = True
                 async for line in it:
+                    handle.last_tick = time.time()   # sign of life for the reaper
                     has_c, has_r, usage = _sse_line_info(line)
                     # real chunks only, counted per kind: heartbeats and
                     # empty deltas are not tokens; reasoning chunks ARE
