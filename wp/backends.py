@@ -34,7 +34,7 @@ from enum import Enum
 
 import httpx
 
-from .config import Backend
+from .config import AUTO_FIELDS, Backend
 
 # ignore idle->loaded observations faster than this: state flaps, not wakes
 MIN_WAKE_OBS_S = 0.25
@@ -63,18 +63,48 @@ class BackendState:
     # the engine's idle-unload timer restarts with each request, so the
     # dashboard derives "unloads in ~X" from this. Runtime-only.
     last_busy: float | None = None
-    # Engine-reported facts from /health (model, context window, vision,
-    # idle-unload window, ...). Runtime-only, never persisted: while the
-    # engine is reachable it is the source of truth; config is the fallback.
+    # Display facts from /health the router does not act on (model id,
+    # family, load time, ...). Routing-relevant engine facts go through the
+    # detected store instead - see eff().
     observed: dict = field(default_factory=dict)
+    # Live detected-facts dict for this backend (wp.discovery.Detected.facts_for
+    # hands out the store's own dict, so updates are visible immediately):
+    # engine-reported AUTO_FIELDS values, or None when no discovery store is
+    # wired (unit tests, benchmark scripts). Read by eff().
+    detected: dict | None = None
 
     @property
     def id(self) -> str:
         return self.backend.id
 
-    def cap(self, key: str, default):
-        """Engine-reported value for `key` if observed, else `default`."""
-        return self.observed.get(key, default)
+    def eff(self, key: str):
+        """Effective value for `key`: manual > detected > default.
+
+        manual  - pinned in config.json or set through the dashboard:
+                  always wins, detection never overrides it.
+        detected - the engine's own report (prober /health feed + the slow
+                  metadata poller), stored in wp.discovery.Detected.
+        default - the Backend dataclass default (0/False/1/[] = unknown).
+
+        Non-AUTO fields (tools, seeds, quality, ...) are manual-only and
+        simply pass through. Replaces the old cap(), where the engine report
+        beat the config: since 0.3.5 a config value is a deliberate choice
+        and detection only ever fills fields left on auto."""
+        b = self.backend
+        if key not in AUTO_FIELDS:
+            return getattr(b, key)
+        if b.is_manual(key):
+            return getattr(b, key)
+        if self.detected is not None:
+            v = self.detected.get(key)
+            if v is not None:
+                return v
+        return getattr(b, key)
+
+    def client_models(self) -> dict:
+        """Client-facing model names this backend serves (serves map wins;
+        otherwise the models list resolved manual > detected > default)."""
+        return self.backend.client_models(self.detected)
 
     @property
     def usable(self) -> bool:
@@ -98,7 +128,8 @@ class InFlightHandle:
 class Prober:
     def __init__(self, states: dict[str, BackendState], *,
                  interval: float = 0.75, timeout: float = 0.9, strikes: int = 2,
-                 idle_interval: float = 0.0, on_event=None, on_cold_load=None):
+                 idle_interval: float = 0.0, on_event=None, on_cold_load=None,
+                 detected=None):
         self.states = states
         self.interval = interval
         self.timeout = timeout
@@ -108,6 +139,10 @@ class Prober:
         self.idle_interval = idle_interval
         self.on_event = on_event          # callback(backend_id, old_state, new_state); sync or async
         self.on_cold_load = on_cold_load  # callback(backend_id, load_s): timed wake observation
+        # optional wp.discovery.Detected store: routing-relevant /health facts
+        # (max_context, vision, idle_unload_s) also land there, so the fast
+        # health feed doubles as a discovery source for free
+        self._detected = detected
         self._task: asyncio.Task | None = None
         self._client: httpx.AsyncClient | None = None
         self._stop = asyncio.Event()
@@ -286,13 +321,16 @@ class Prober:
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
     def _note_health(self, st: BackendState, body: dict) -> None:
-        """Ingest engine-reported facts into st.observed; config stays fallback.
+        """Ingest engine-reported facts from a /health answer.
 
-        Only keys the engine actually reports are recorded, so an engine that
-        exposes less simply keeps its configured values. This is how config
-        drift self-heals: swap the model or shrink the context window on a box
-        and routing follows within one probe - no config edit needed.
-        """
+        Display facts (model id, family, load time, ...) go to st.observed.
+        Routing-relevant AUTO fields (max_context, vision, idle_unload_s)
+        ALSO go to the detected store when one is wired, so the fast health
+        feed doubles as a discovery source: swap the model or shrink the
+        context window on a box and routing follows within one probe - no
+        config edit needed, and the fact is persisted like any detection.
+        Only keys the engine actually reports are recorded, so an engine
+        that exposes less simply keeps its manual/default values."""
         obs = st.observed
         for key in ("model", "family", "service"):
             v = body.get(key)
@@ -318,6 +356,12 @@ class Prober:
         lt = self._num(body.get("load_time_s"))
         if lt is not None and lt > 0:
             obs["load_time_s"] = lt
+        # the routing-relevant subset also feeds the detected store
+        if self._detected is not None:
+            facts = {k: obs[k] for k in ("max_context", "vision", "idle_unload_s")
+                     if k in obs}
+            if facts:
+                self._detected.update(st.id, facts, source="health")
 
     # ---------- passive signals ----------
     def note_request_failure(self, backend_id: str, error: str) -> None:

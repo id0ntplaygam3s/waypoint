@@ -1,5 +1,6 @@
 {
   "_comment": "EXAMPLE config - contains NO secrets. Copy to config.json (gitignored) and fill in. API keys go in env vars named by api_key_env, or in api_key (local file only, never commit).",
+  "_auto_comment": "Since 0.3.5 a backend needs only id, name and base_url (plus a key if the engine requires one). Fields you leave out are AUTO: Waypoint detects them from the engine (models it serves, context window, vision, slots, idle-unload window) and remembers them in the state DB - never written back into this file. A field you write here is MANUAL and always wins over detection. Priority: manual > detected > default.",
   "settings": {
     "listen_host": "0.0.0.0",
     "listen_port": 4010,
@@ -10,6 +11,7 @@
     "probe_interval_s": 0.5,
     "probe_timeout_s": 0.9,
     "probe_fail_strikes": 2,
+    "discover_interval_s": 60,
     "queue_max_wait_s": 120,
     "stickiness_ttl_s": 900,
     "output_len_default": 400,
@@ -17,33 +19,28 @@
   },
   "backends": [
     {
+      "_comment": "The 0.3.5 minimal backend: everything else is detected and kept out of this file.",
       "id": "gpu-box-1", "name": "GPU box 1",
       "base_url": "http://192.0.2.10:8080/v1",
-      "api_key_env": "WP_KEY_BOX1",
-      "models": ["my-model"],
-      "_serves_comment": "client-facing name -> wire id, so one model name reaches boxes with different upstream ids",
-      "serves": {"my-model": "my-model-q4_k_m"},
-      "slots": 1, "tools": true, "vision": false, "max_context": 32768,
-      "seed_decode_tps": 0, "seed_prefill_tps": 0, "seed_cold_load_s": 0,
-      "idle_unload_s": 0, "quality": 0
+      "api_key_env": "WP_KEY_BOX1"
     },
     {
+      "_comment": "Manual overrides where you know better than the engine: a pinned model list, a smaller context window than the engine reports, a rename map.",
       "id": "gpu-box-2", "name": "GPU box 2",
       "base_url": "http://192.0.2.11:8080/v1",
       "api_key_env": "WP_KEY_BOX2",
-      "models": ["my-model"],
+      "_serves_comment": "client-facing name -> wire id, so one model name reaches boxes with different upstream ids",
       "serves": {"my-model": "my-model-q4_k_m"},
-      "slots": 1, "tools": true, "vision": false, "max_context": 32768,
-      "seed_decode_tps": 0, "seed_prefill_tps": 0, "seed_cold_load_s": 60,
-      "idle_unload_s": 900, "quality": 0
+      "models": ["my-model"], "max_context": 32768,
+      "seed_cold_load_s": 60
     },
     {
+      "_comment": "A box that speaks no metadata API: without /props or model reports, pinned values are the only source. slots/tools stay manual.",
       "id": "gpu-box-3", "name": "GPU box 3",
       "base_url": "http://192.0.2.12:8080/v1",
       "models": ["my-model", "other-model"],
       "slots": 2, "tools": true, "vision": true, "max_context": 131072,
-      "seed_decode_tps": 0, "seed_prefill_tps": 0, "seed_cold_load_s": 0,
-      "idle_unload_s": 0, "quality": 0
+      "quality": 0
     }
   ]
 }

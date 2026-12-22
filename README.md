@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
-![version](https://img.shields.io/badge/version-0.3.4-blue)
+![version](https://img.shields.io/badge/version-0.3.5-blue)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)
@@ -77,9 +77,12 @@ duration — the dashboard shows predicted vs actual side by side.
   and output lengths; config values are priors that fade as real data arrives.
   Persists in SQLite across restarts.
 - **Health probing that doesn't wake sleeping engines** — a plain `GET
-  /health` on a slow pace for quiet backends, fast pace while busy or suspect;
-  engine-reported facts (models, context window, vision, idle-unload window)
-  override config while the engine is reachable, so config drift self-heals.
+  /health` on a slow pace for quiet backends, fast pace while busy or suspect.
+- **Auto-discovery** (0.3.5) — a backend needs only id, name and base_url:
+  models, context window, vision, slots and the idle-unload window are
+  detected from the engine's own reports (verified non-waking) and stored
+  in the state DB, never in config. Priority: manual config > detected >
+  default; the dashboard flags manual values that diverge from detection.
 - **Session stickiness** — same conversation keeps hitting the same box
   (prompt cache reuse), with a TTL and a cache discount in the ETA math.
 - **Model aliases** — one client-facing model name can reach boxes that
@@ -109,7 +112,8 @@ cd waypoint
 
 # 1. config: backends + client keys
 cp config.example.json config.json
-$EDITOR config.json          # set your engines' base_url/models; client api_keys
+$EDITOR config.json          # each backend needs only id/name/base_url (auto-discovery
+                             # fills in models, context, vision, slots); client api_keys
 
 # 2. admin password (login is disabled until this is set)
 docker compose run --rm waypoint python -m wp.passwd
@@ -149,6 +153,7 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 | `probe_interval_s` | `0.5` | fast `/health` pace (busy/suspect backends) |
 | `probe_idle_interval_s` | `4.0` | slow pace for quiet backends (`0` = always fast) |
 | `probe_timeout_s` / `probe_fail_strikes` | `0.8` / `2` | probe timeout; consecutive failures before a backend is marked offline |
+| `discover_interval_s` | `60` | metadata poll (`/props`, `/v1/models`) cadence for auto-discovery; `0` disables it |
 | `queue_max_wait_s` | `120` | safety net: forced dispatch after this wait |
 | `stickiness_ttl_s` | `900` | how long a session keeps preferring its box |
 | `output_len_default` | `400` | predicted output length before anything is learned |
@@ -159,19 +164,62 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 
 | key | meaning |
 |---|---|
-| `id`, `name` | identifier and display name |
-| `base_url` | OpenAI-compatible endpoint, e.g. `http://192.0.2.10:8080/v1` |
+| `id`, `name` | identifier and display name — **required** |
+| `base_url` | OpenAI-compatible endpoint, e.g. `http://192.0.2.10:8080/v1` — **required** |
 | `health_url` | probe URL (default: `base_url` host root + `/health`) |
 | `api_key_env` / `api_key` | upstream key: env-var **name** (preferred) or direct value (local file only) |
-| `models` | upstream model ids served here |
-| `serves` | client-facing name → upstream wire id map (see below) |
-| `slots` | parallel inference slots (engines vary: 1–4 is typical) |
-| `tools`, `vision` | capability flags; engine-reported facts override while reachable |
-| `max_context` | context window in tokens (`0` = unknown) |
-| `seed_decode_tps`, `seed_prefill_tps`, `seed_cold_load_s` | learning priors (`0` = learn from scratch) |
-| `idle_unload_s` | known idle-unload window (engine-reported wins) |
-| `quality` | quality rank for the `best` alias |
+| `models` | upstream model ids served here *(auto — see below)* |
+| `serves` | client-facing name → upstream wire id map (see below); always manual |
+| `slots` | parallel inference slots *(auto)* |
+| `tools` | tool/function-call support — manual only |
+| `vision` | accepts image input *(auto)* |
+| `max_context` | context window in tokens, `0` = unknown *(auto)* |
+| `seed_decode_tps`, `seed_prefill_tps`, `seed_cold_load_s` | learning priors (`0` = learn from scratch) — manual only |
+| `idle_unload_s` | idle-unload window in seconds *(auto)* |
+| `quality` | quality rank for the `best` alias — manual only |
 | `enabled` | `false` disables without deleting |
+
+### Auto-discovery: manual > detected > default
+
+Since 0.3.5 a backend needs only **`id`, `name` and `base_url`** (plus a key
+if the engine requires one). The five fields marked *(auto)* above are
+optional: a field you write in `config.json` is **manual** and always wins;
+a field you leave out is **auto** — Waypoint detects it from the engine
+itself and falls back to the built-in default when the engine reports
+nothing. Resolution order: **manual > detected > default**.
+
+- **What gets detected** (field shapes verified against stock llama.cpp
+  b13595, not guessed): the model ids from `/v1/models`; context window,
+  vision and slots from llama.cpp's `/props` (per-slot `n_ctx`,
+  `modalities.vision`, `total_slots`) with `/v1/models` as the generic
+  fallback (`meta.n_ctx` / `context_length`, `architecture.input_modalities`);
+  the idle-unload window from `/health`. The prober's existing `/health`
+  answers feed the same facts, so there is no extra polling traffic for
+  what health already carries.
+- **Never wakes anything.** Verified on b13595 with `--sleep-idle-seconds`:
+  `/props` and `/v1/models` answer from cached metadata while the model
+  sleeps. Mid-load they answer 503 — discovery skips any non-200 cycle
+  silently: no probe failure, no state change.
+- **Authenticated when the engine is.** Keyed engines answer 401 on
+  `/props` and `/v1/models` without the Bearer key (`/health` stays open —
+  verified on a live keyed fleet). Discovery sends the backend's own key,
+  exactly like forwarded traffic; it never goes anywhere else.
+- **Idle-unload friendly, verified live.** On a two-family live fleet, an
+  engine left past its idle window unloaded right on schedule while
+  discovery kept polling — polling never resets the idle timer and never
+  wakes the engine (both confirmed from engine-side telemetry).
+- **Stored separately.** Detected facts live in the state DB (next to the
+  learned stats), never in `config.json` — a detected fact is never pinned
+  into your config behind your back. Deleting a backend purges them.
+- **Upgrading from ≤ 0.3.4:** every value already in your `config.json`
+  counts as manual (it was a deliberate choice) and keeps winning. Where a
+  manual value now disagrees with the engine's report — previously the
+  report silently won — the dashboard flags it and offers per-field and
+  one-click reset-to-auto.
+- The dashboard's backend editor shows every auto field with an **auto**
+  toggle (checked = follow the engine), a divergence warning, and
+  **reset all to auto**. The admin API mirrors this: `PATCH` a field to
+  `null` to reset it to auto.
 
 ### Model names and aliases
 
@@ -209,8 +257,9 @@ Waypoint needs two things from each engine:
 
 1. **An OpenAI-compatible `/v1` endpoint** (chat completions, streaming).
 2. **A non-waking `GET /health`** returning JSON. All fields optional —
-   whatever the engine reports overrides config while reachable; anything
-   missing falls back to config values:
+   whatever the engine reports fills its auto fields (manual config values
+   always win; see "Auto-discovery" above); anything missing falls back to
+   config or the built-in default:
 
 | field | type | meaning |
 |---|---|---|
@@ -268,6 +317,16 @@ Verified empirically, not just by code reading:
     while asleep, so Waypoint **cannot predict** these wakes — leave idle
     sleep off for accurate cold-load routing, or accept that the first
     request after idle pays an unpriced load.
+  - Auto-discovery endpoints verified 2026-12-22 on the same build:
+    `GET /props` and `GET /v1/models` are **non-waking while the model
+    sleeps** (server log shows no load activity for either) and answer
+    **503 `{"error":{"message":"Loading model"}}` mid-load** — so discovery
+    skips any non-200 cycle silently. Verified field shapes: `/props`
+    carries `total_slots`, `modalities.{vision,video,audio}` and
+    `default_generation_settings.n_ctx` (the *per-slot* window — with
+    `--parallel N` llama.cpp splits `-c` across slots, which is what one
+    request actually gets); `/v1/models` carries `data[].id`,
+    `data[].architecture.input_modalities` and `data[].meta.n_ctx`.
 - **The author's home fleet** (live trial, 2026-12-21): three boxes running
   two custom OpenAI-compatible engines that report `loaded`/`loading` on
   `/health` (basalt 0.10.0 on an RTX 5070 Ti; Strata 0.1.79 on an RTX 3070

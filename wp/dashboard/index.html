@@ -148,6 +148,14 @@
   .field.wide { grid-column: 1 / -1; }
   .actions { margin-top: 4px; }
 
+  /* auto/manual toggle inside a form field (0.3.5 auto-discovery) */
+  .autochk { display: inline-flex; align-items: center; gap: 5px; font-size: 11px;
+             color: var(--muted); cursor: pointer; user-select: none; margin-top: 1px; }
+  .autochk input { width: 13px; height: 13px; padding: 0; margin: 0; flex: none;
+                   accent-color: var(--accent); }
+  .warn { color: var(--amber); font-size: 12px; margin-top: 7px; }
+  .warn div { margin: 2px 0; }
+
   /* best-order list */
   .orderlist { display: flex; flex-direction: column; gap: 6px; }
   .orderrow { display: flex; align-items: center; gap: 8px; background: var(--bg2);
@@ -309,7 +317,7 @@
     <div class="tablewrap">
       <table id="backends">
         <thead><tr><th data-tip="Stable identifier — used in stats, config and the API. Cannot be changed after creation.">id</th><th data-tip="Friendly label shown on dashboard cards.">name</th><th data-tip="The engine's OpenAI-compatible endpoint. The &quot;reports:&quot; line is what the engine says it currently serves.">base url</th><th data-tip="Live health from probes — probes never wake a sleeping engine.">state</th><th class="num" data-tip="In-flight requests on this backend right now.">active</th>
-        <th class="num" data-tip="Consecutive probe failures — Waypoint stops routing to it after a few.">failures</th><th data-tip="✓ routes traffic · ✗ excluded from routing.">enabled</th><th class="num" data-tip="Concurrent requests this machine handles — set to what the engine is verified for.">slots</th><th class="admin-only"></th></tr></thead>
+        <th class="num" data-tip="Consecutive probe failures — Waypoint stops routing to it after a few.">failures</th><th data-tip="✓ routes traffic · ✗ excluded from routing.">enabled</th><th class="num" data-tip="Concurrent requests this machine handles — auto follows the engine's report; a manual value wins. Hover for the source.">slots</th><th class="admin-only"></th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -337,8 +345,9 @@
       <fieldset>
         <legend>served models</legend>
         <div class="fgrid">
-          <div class="field"><span data-tip="Model ids this box serves, comma separated. Requests for anything else are never sent here.">models<span class="why">upstream model ids this box serves (comma separated)</span></span>
-            <input id="f_models" placeholder="mistral-7b-instruct, …" autocomplete="off"></div>
+          <div class="field"><span data-tip="Model ids this box serves, comma separated. Requests for anything else are never sent here. On auto, Waypoint follows what the engine reports it serves.">models<span class="why">upstream model ids this box serves (comma separated)</span></span>
+            <input id="f_models" placeholder="mistral-7b-instruct, …" autocomplete="off">
+            <label class="autochk"><input type="checkbox" id="a_models" data-f="models"> auto — follow the engine's reports</label></div>
           <div class="field wide"><span data-tip="Rename models for clients: client-name=upstream-wire-id per line. Use when two boxes serve the same logical model under different ids. Blank = serve the models list as-is.">serves — client name → upstream wire id, one per line<span class="why">blank = serve `models` as-is; lets one logical model reach boxes with different upstream ids</span></span>
             <textarea id="f_serves" rows="3" placeholder="mistral-7b=mistral-7b-instruct-q4_k_m"></textarea></div>
         </div>
@@ -346,18 +355,21 @@
       <fieldset>
         <legend>capacity &amp; learning seeds</legend>
         <div class="fgrid">
-          <div class="field"><span data-tip="Parallel requests this machine truly handles. Too high → requests queue longer than the router thinks; too low → the box sits idle.">slots<span class="why">parallel inference slots (verified per machine)</span></span>
-            <input id="f_slots" type="number" min="1"></div>
-          <div class="field"><span data-tip="Context window you expect. 0 = unknown. While the engine is reachable, whatever it reports from /health wins.">max context<span class="why">0 = unknown; engine-reported window wins while reachable</span></span>
-            <input id="f_max_context" type="number"></div>
+          <div class="field"><span data-tip="Parallel requests this machine truly handles. Too high → requests queue longer than the router thinks; too low → the box sits idle. On auto, Waypoint uses the engine's own report (llama.cpp's /props).">slots<span class="why">parallel inference slots; auto = engine-reported</span></span>
+            <input id="f_slots" type="number" min="1">
+            <label class="autochk"><input type="checkbox" id="a_slots" data-f="slots"> auto</label></div>
+          <div class="field"><span data-tip="Context window in tokens. 0 = unknown. On auto, Waypoint uses the window the engine reports; a manual value always wins over detection.">max context<span class="why">0 = unknown; auto = engine-reported window</span></span>
+            <input id="f_max_context" type="number">
+            <label class="autochk"><input type="checkbox" id="a_max_context" data-f="max_context"> auto</label></div>
           <div class="field"><span data-tip="Prior guess of generation speed (tok/s), used only until real traffic re-learns. 0 = no prior — the router stays cautious until it has samples.">seed decode tok/s<span class="why">0 = no prior; real traffic takes over</span></span>
             <input id="f_seed_decode_tps" type="number" step="any"></div>
           <div class="field"><span data-tip="Prior guess of prompt-processing speed. Same rules as the decode seed.">seed prefill tok/s<span class="why">0 = no prior</span></span>
             <input id="f_seed_prefill_tps" type="number" step="any"></div>
           <div class="field"><span data-tip="Prior guess of cold model load time. Key for idle-unload boxes: the router adds this to a sleeping backend's ETA so it doesn't win unfairly.">seed cold load s<span class="why">seconds to load the model when unloaded; 0 = no prior</span></span>
             <input id="f_seed_cold_load_s" type="number" step="any"></div>
-          <div class="field"><span data-tip="Idle time before this engine unloads the model — an informational mirror of the engine's own setting; predicts cold loads, changes nothing.">idle unload s<span class="why">engine unloads after this idle (0 = never); informational</span></span>
-            <input id="f_idle_unload_s" type="number" step="any"></div>
+          <div class="field"><span data-tip="Idle time before this engine unloads the model — an informational mirror of the engine's own setting; predicts cold loads, changes nothing. On auto, Waypoint mirrors what the engine reports.">idle unload s<span class="why">engine unloads after this idle (0 = never); informational</span></span>
+            <input id="f_idle_unload_s" type="number" step="any">
+            <label class="autochk"><input type="checkbox" id="a_idle_unload_s" data-f="idle_unload_s"> auto</label></div>
           <div class="field"><span data-tip="0–10 quality score. Used only to pick &quot;best&quot; when the best-order list is empty.">quality<span class="why">higher = better; decides &quot;best&quot; when best order is empty</span></span>
             <input id="f_quality" type="number"></div>
         </div>
@@ -367,11 +379,15 @@
         <div class="row">
           <label class="switch" data-tip="Off keeps this backend in config but never routes to it — useful during maintenance without deleting."><input type="checkbox" id="f_enabled"> routes traffic</label>
           <label class="switch" data-tip="Off = requests using tool/function calls are never sent to this backend."><input type="checkbox" id="f_tools"> tool calls</label>
-          <label class="switch" data-tip="Whether this engine accepts images. If the engine reports vision from /health, that report wins."><input type="checkbox" id="f_vision"> vision (engine report wins)</label>
+          <label class="switch" data-tip="Whether this engine accepts images. On auto, Waypoint follows the engine's own report (/health, /props, /v1/models); a manual setting always wins."><input type="checkbox" id="f_vision"> vision</label>
+          <label class="autochk" style="margin-left:-4px"><input type="checkbox" id="a_vision" data-f="vision"> auto</label>
+          <span class="small muted" id="vision_hint"></span>
         </div>
       </fieldset>
+      <div class="warn" id="formwarn" style="display:none"></div>
       <div class="row actions">
         <button class="primary" id="savebtn" data-tip="Validate and save — on add, Waypoint begins probing the new backend immediately.">Save</button>
+        <button id="resetauto" style="display:none" data-tip="Put every auto-capable field back on auto — the engine's reports fill them in again from the next detection pass.">Reset all to auto</button>
         <button id="cancelbtn" data-tip="Close without saving.">Cancel</button>
         <span class="err" id="formerr"></span>
       </div>
@@ -836,12 +852,22 @@ async function loadBackendsTable(list) {
   renderBestOrder();
   $("backends").querySelector("tbody").innerHTML = list.map(b => {
     const l = live[b.id] || {};
-    return `<tr data-bid="${esc(b.id)}"><td><b>${esc(b.id)}</b></td><td>${esc(b.name)}</td>` +
+    // auto/manual bookkeeping (absent on stale servers → treat as manual)
+    const ex = Array.isArray(b.explicit) ? b.explicit : null;
+    const det = b.detected || {}, eff = b.effective || {};
+    const src = f => ex ? (ex.includes(f) ? "manual"
+                       : det[f] !== undefined ? "detected" : "default") : "configured";
+    const div = AUTO_FIELDS.filter(f => ex && ex.includes(f) && det[f] !== undefined
+                                          && !sameVal(f, b[f], det[f]));
+    const slots = eff.slots !== undefined ? eff.slots : b.slots;
+    return `<tr data-bid="${esc(b.id)}"><td><b>${esc(b.id)}</b></td><td>${esc(b.name)}` +
+      (div.length ? ` <span class="warn" data-tip="Manual value differs from what the engine reports (${esc(div.join(", "))}) — routing uses the manual value. Open Edit to review or reset to auto.">⚠</span>` : "") +
+      `</td>` +
       `<td class="muted">${esc(b.base_url)}${l.model ? `<br><small>reports: ${esc(l.model)}</small>` : ""}</td>` +
       `<td>${l.state ? `<span class="badge ${STATE_CLASS[l.state] || "b-gray"}">${esc(l.state)}</span>` : "—"}</td>` +
       `<td class="num">${l.active ?? "—"}</td><td class="num">${l.failures ?? "—"}</td>` +
       `<td>${b.enabled ? "✓" : "✗"}</td>` +
-      `<td class="num">${b.slots}</td>` +
+      `<td class="num" data-tip="slots — ${src("slots")}${det.slots !== undefined ? "; engine reports " + det.slots : ""}${ex && ex.includes("slots") && det.slots !== undefined ? "; routing uses the manual value" : ""}. Edit to change or reset to auto.">${slots}</td>` +
       `<td class="admin-only"><button data-edit="${esc(b.id)}" data-tip="Open this backend's settings pre-filled. Keys are never shown — saving with a blank key keeps the existing one.">Edit</button> ` +
       `<button class="danger" data-del="${esc(b.id)}" data-tip="Delete this backend — in-flight work fails over and its learned stats are purged.">Delete</button></td></tr>`;
   }).join("") || `<tr><td colspan="9" class="muted">no backends configured</td></tr>`;
@@ -900,6 +926,67 @@ function renderBestOrder() {
 
 // edit form ---------------------------------------------------------------
 
+// 0.3.5 auto-discovery: fields Waypoint can take from the engine's own
+// reports. auto-checked → the field is saved as null (server resets it to
+// auto: detection fills it, the built-in default is the last resort);
+// unchecked → the typed value is pinned MANUAL and always wins.
+const AUTO_FIELDS = ["models", "vision", "max_context", "slots", "idle_unload_s"];
+let formDetected = {};   // detected facts of the backend being edited ({} when adding)
+
+const isAuto = f => $("a_" + f).checked;
+function sameVal(f, a, b) {
+  if (f === "models") return (a || []).join(",") === (b || []).join(",");
+  if (f === "vision") return !!a === !!b;
+  return Number(a || 0) === Number(b || 0);
+}
+const fmtVal = (f, v) => f === "models" ? ((v || []).join(", ") || "(none)")
+                       : f === "vision" ? (v ? "yes" : "no") : String(v);
+function formValue(f) {
+  if (f === "models") return $("f_models").value.split(",").map(s => s.trim()).filter(Boolean);
+  if (f === "vision") return $("f_vision").checked;
+  const v = $("f_" + f).value.trim();
+  return v === "" ? 0 : Number(v);
+}
+
+function syncAutoField(f) {
+  const on = isAuto(f);
+  if (f === "vision") {
+    $("f_vision").disabled = on;
+    $("vision_hint").textContent = on
+      ? "engine reports: " + (formDetected.vision === undefined ? "unknown"
+                                                     : formDetected.vision ? "yes" : "no")
+      : "";
+    return;
+  }
+  const inp = $("f_" + f);
+  inp.disabled = on;
+  if (on) {
+    inp.dataset.manual = inp.value;    // stash: un-auto restores the typed value
+    inp.value = "";
+    inp.placeholder = formDetected[f] !== undefined
+      ? "auto — engine reports " + fmtVal(f, formDetected[f]) : "auto";
+  } else if (inp.dataset.manual) {
+    inp.value = inp.dataset.manual;
+  }
+}
+
+function renderFormWarn() {
+  const lines = [];
+  for (const f of AUTO_FIELDS) {
+    if (isAuto(f) || formDetected[f] === undefined) continue;
+    // pinned value vs what the engine reports: divergence warning
+    const m = formValue(f);
+    if (!sameVal(f, m, formDetected[f]))
+      lines.push(`<div>⚠ ${esc(f)}: pinned to <b>${esc(fmtVal(f, m))}</b>, engine reports <b>${esc(fmtVal(f, formDetected[f]))}</b> — routing uses the pinned value.</div>`);
+  }
+  const w = $("formwarn");
+  w.innerHTML = lines.join("");
+  w.style.display = lines.length ? "block" : "none";
+  // one-click reset-to-auto: offered while editing and anything is pinned
+  $("resetauto").style.display =
+    editingId === "" || AUTO_FIELDS.every(isAuto) ? "none" : "inline-block";
+}
+
 function openForm(b) {
   editingId = b ? b.id : "";
   $("formtitle").textContent = b ? "Edit backend — " + b.id : "Add backend";
@@ -924,6 +1011,19 @@ function openForm(b) {
   $("f_enabled").checked = b ? b.enabled !== false : true;
   $("f_tools").checked = b ? b.tools !== false : true;
   $("f_vision").checked = b ? !!b.vision : false;
+  // auto/manual state: trust the server's explicit set; fall back to
+  // "differs from the default = manual" when talking to an older server
+  formDetected = (b && b.detected) || {};
+  const ex = b && Array.isArray(b.explicit) ? b.explicit : null;
+  const guess = { models: !!(b && (b.models || []).length), vision: !!(b && b.vision),
+                  max_context: !!(b && b.max_context), slots: !!b && b.slots !== 1,
+                  idle_unload_s: !!(b && b.idle_unload_s) };
+  for (const f of AUTO_FIELDS) {
+    $("a_" + f).checked = ex ? !ex.includes(f) : !guess[f];
+    $("f_" + f).dataset.manual = "";
+    syncAutoField(f);
+  }
+  renderFormWarn();
   $("editform").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
@@ -934,14 +1034,19 @@ function collectForm() {
     base_url: $("f_base_url").value.trim(),
     health_url: $("f_health_url").value.trim(),
     api_key_env: $("f_api_key_env").value.trim(),
-    models: $("f_models").value.split(",").map(s => s.trim()).filter(Boolean),
+    // an auto field is saved as null: the server resets it to auto and the
+    // engine's next report fills it in (never pinned into config.json)
+    models: isAuto("models") ? null
+            : $("f_models").value.split(",").map(s => s.trim()).filter(Boolean),
     serves: {},
-    slots: Math.max(1, n("f_slots") || 1),
-    max_context: n("f_max_context"),
+    slots: isAuto("slots") ? null : Math.max(1, n("f_slots") || 1),
+    max_context: isAuto("max_context") ? null : n("f_max_context"),
     seed_decode_tps: n("f_seed_decode_tps"), seed_prefill_tps: n("f_seed_prefill_tps"),
-    seed_cold_load_s: n("f_seed_cold_load_s"), idle_unload_s: n("f_idle_unload_s"),
+    seed_cold_load_s: n("f_seed_cold_load_s"),
+    idle_unload_s: isAuto("idle_unload_s") ? null : n("f_idle_unload_s"),
     quality: n("f_quality"),
-    enabled: $("f_enabled").checked, tools: $("f_tools").checked, vision: $("f_vision").checked,
+    enabled: $("f_enabled").checked, tools: $("f_tools").checked,
+    vision: isAuto("vision") ? null : $("f_vision").checked,
   };
   for (const line of $("f_serves").value.split("\n")) {
     const i = line.indexOf("=");
@@ -1044,6 +1149,13 @@ $("pw").addEventListener("keydown", e => { if (e.key === "Enter") login(); });
 $("addbtn").addEventListener("click", () => openForm(null));
 $("cancelbtn").addEventListener("click", () => { $("editform").style.display = "none"; });
 $("savebtn").addEventListener("click", saveBackend);
+for (const f of AUTO_FIELDS)
+  $("a_" + f).addEventListener("change", () => { syncAutoField(f); renderFormWarn(); });
+$("resetauto").addEventListener("click", () => {
+  for (const f of AUTO_FIELDS) $("a_" + f).checked = true;
+  for (const f of AUTO_FIELDS) syncAutoField(f);
+  renderFormWarn();
+});
 $("savesettingsbtn").addEventListener("click", saveSettings);
 $("savepwbtn").addEventListener("click", changePassword);
 $("backends").addEventListener("click", async e => {

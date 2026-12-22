@@ -39,19 +39,26 @@ def test_filter_vision(tmp_path):
     assert r.best_backend(mk_job("j", needs_vision=True)).backend_id == "b"
 
 
-def test_observed_caps_override_stale_config(tmp_path):
-    """Engine-reported facts beat stale config: a box whose config still says
-    vision=False but reports images=True serves vision jobs, and a smaller
-    reported context window excludes oversized jobs."""
+def test_manual_beats_detected_auto_fills(tmp_path):
+    """0.3.5 priority: manual > detected > default.
+
+    mk_state builds the backend programmatically (untracked), so
+    is_manual() falls back to 'differs from default': vision=False is the
+    default => AUTO, and the engine's report fills it in; max_context=1000
+    differs from the default => MANUAL, and detection never overrides it.
+    Pinning a field explicitly makes detection lose to it."""
     st = _loaded(mk_state("a", vision=False, max_context=1000))
-    st.observed["vision"] = True
-    st.observed["max_context"] = 500
+    st.detected = {"vision": True, "max_context": 500}
     r = mk_router({"a": st}, tmp_path)
+    # auto vision: the engine's report fills the gap
     assert r._backend_eta(st, mk_job("j", needs_vision=True)).total < INF
+    # manual max_context (1000 != default 0): detected 500 must NOT win,
+    # so 2000 tokens stay excluded and 500 tokens still fit
     assert r._backend_eta(st, mk_job("j2", input_tokens=2000)).total == INF
-    # ...and the engine reporting images=False excludes vision jobs again
-    st.observed["vision"] = False
-    assert r._backend_eta(st, mk_job("j3", needs_vision=True)).total == INF
+    assert r._backend_eta(st, mk_job("j3", input_tokens=500)).total < INF
+    # ...but pin vision manually and the report loses to the pin
+    st.backend.set_manual("vision", False)
+    assert r._backend_eta(st, mk_job("j4", needs_vision=True)).total == INF
 
 
 def test_filter_model_and_context(tmp_path):
