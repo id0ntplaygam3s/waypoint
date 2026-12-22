@@ -408,6 +408,70 @@ async def test_malformed_json_is_400_not_500(fake_launcher, waypoint_launcher,
         assert r.status_code == 400
 
 
+async def test_wrong_shape_bodies_are_400_not_500(fake_launcher, waypoint_launcher,
+                                                  tmp_path):
+    """Valid JSON with the wrong shape used to crash: a non-object top level
+    hit body.get on a list/str, junk messages hit .get on non-dicts, junk
+    max_tokens hit float(), NaN/Infinity poisoned the ETA, and a dict model
+    was unhashable downstream. All must be clean 400s (0.3.6 hardening)."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+    chat_h = {"Authorization": f"Bearer {API_KEY}",
+              "Content-Type": "application/json"}
+
+    async with _client(base) as c:
+        # /v1/chat/completions: top-level non-object
+        for raw in (b"[1, 2]", b'"text"', b"42", b"null", b"true"):
+            r = await c.post("/v1/chat/completions", content=raw, headers=chat_h)
+            assert r.status_code == 400, f"{raw!r}: {r.status_code} {r.text[:80]}"
+            assert "object" in r.json()["error"]["message"]
+
+        # field-level shape guards
+        for field, val in (("messages", "not-a-list"),
+                           ("messages", {"role": "user"}),
+                           ("model", {"name": "x"}),
+                           ("max_tokens", "lots"),
+                           ("max_tokens", {"n": 1}),
+                           ("max_tokens", True),
+                           ("max_tokens", -5)):
+            body = chat_body()
+            body[field] = val
+            r = await c.post("/v1/chat/completions", json=body, headers=chat_h)
+            assert r.status_code == 400, \
+                f"{field}={val!r}: {r.status_code} {r.text[:80]}"
+
+        # NaN / Infinity: Python's json module parses these literals
+        for literal in ("NaN", "Infinity"):
+            raw = ('{"model": "%s", "messages": [], "max_tokens": %s}'
+                   % (MODEL, literal)).encode()
+            r = await c.post("/v1/chat/completions", content=raw, headers=chat_h)
+            assert r.status_code == 400, f"{literal}: {r.status_code} {r.text[:80]}"
+
+        # admin endpoints: valid JSON, wrong shape
+        r = await c.post("/admin/login", json=[1, 2])
+        assert r.status_code == 400
+        assert "object" in r.json()["error"]
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        h = {"X-CSRF-Token": csrf, "Content-Type": "application/json"}
+        for method, path in (("POST", "/admin/api/backends"),
+                             ("PATCH", "/admin/api/backends/a"),
+                             ("PATCH", "/admin/api/settings"),
+                             ("POST", "/admin/api/password")):
+            r = await c.request(method, path, content=b"[1, 2]", headers=h)
+            assert r.status_code == 400, f"{path}: {r.status_code} {r.text[:80]}"
+            assert "object" in r.json()["error"]
+
+        # non-string new_password must not crash the hash step
+        r = await c.post("/admin/api/password",
+                         json={"new_password": 123, "current_password": ADMIN_PW},
+                         headers=h)
+        assert r.status_code == 400
+
+
 async def test_admin_session_persists_slides_and_logout_kills(
         fake_launcher, waypoint_launcher, tmp_path):
     """The cookie carries max-age so it survives browser restarts, activity
