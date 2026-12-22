@@ -3,6 +3,48 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.4.1 — 2026-12-22
+
+### Fixed
+
+- **Proportional TTFT watchdog grace.** The no-first-token overrun deadline
+  now grants 30% of the predicted prefill window as slack (floor: the old
+  fixed 3 s). A fixed grace is generous for a 2 s prediction and fatal for
+  a 30 s one — prediction error grows with the window itself. Live fleet
+  0.4.0: a healthy ~500 tok/s prefill was killed at a 28.4 s deadline
+  because the learned rate ran 3x hot.
+- **Censored-overrun learning.** A watchdog kill is information: the
+  backend provably did not process the prompt within the window, bounding
+  its true prefill speed from above. `learner.record_overrun()` folds each
+  kill in as a pull-down-only EWMA step toward that bound (never seeds an
+  unlearned estimate, never pulls up, floors at 1.0 tok/s). Warm dispatches
+  only — an idle backend's kill conflates cold load with prefill. A poisoned
+  prior can now self-correct instead of retry-storming the same backend.
+- **Cache de-contamination of prefill learning.** Engines reporting
+  `usage.prompt_tokens_details.cached_tokens` (Strata 0.1.79 wire shape,
+  verified live) get their samples de-contaminated exactly: a sample that
+  was >= 50% prompt-cache hits measured a cache lookup, not prompt
+  processing, and no longer updates `prefill_tps` (live 0.4.0: a 31-of-35
+  cached repeat read ~21x the true prefill rate). Unreported caches keep
+  the plausibility cap as the only guard.
+- **Probe-sized outputs no longer drag length means.** Output-length
+  learning (`out_tokens_mean` / `gen_tokens_mean`) now ignores completions
+  under 24 tokens — health probes and tiny pings — while still counting
+  them in `n` / totals. The new `n_len_obs` column migrates in place
+  (backfilled from `n` / 0 for never-learned rows).
+- **Phantom-cold hedge in ETA pricing.** When a backend has
+  `idle_unload_s > 0` and its last activity is older than that timer, the
+  router now charges the cold-load wait even though its state machine still
+  says loaded — the engine can unload without traffic, and Waypoint only
+  learns that at the next probe. Dispatching into the gap previously
+  folded the load into the prefill window and the watchdog killed every
+  request.
+- **Bare-path compatibility routes.** `/models` and `/chat/completions`
+  (no `/v1` prefix) are served by the same handlers as their `/v1` twins,
+  with identical auth. Clients configured with the bare base URL previously
+  got Starlette's default 404 — the client-side "The model couldn't
+  respond".
+
 ## 0.4.0 — 2026-12-22
 
 ### Fixed

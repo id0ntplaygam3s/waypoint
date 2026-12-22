@@ -137,20 +137,22 @@ def test_reasoning_split_accounting(tmp_path):
 
 def test_visible_tokens_default_and_junk(tmp_path):
     """No visible split (text-only backends): total == visible. Junk visible
-    counts clamp to 0: no visible sample, totals still recorded."""
+    counts clamp to 0: no visible sample, totals still recorded.
+    (32 tokens: above MIN_LENGTH_SAMPLE_TOKENS so the length means engage -
+    this test is about the visible/total split, not the length floor.)"""
     l = Learner(str(tmp_path / "db.sqlite"))
-    l.record_request("b", prompt_tokens=10, output_tokens=20,
+    l.record_request("b", prompt_tokens=10, output_tokens=32,
                      prefill_s=0.01, decode_s=0.2)
     st = l.get("b")
-    assert st.out_tokens_mean == pytest.approx(20.0)
-    assert st.gen_tokens_mean == pytest.approx(20.0)
-    l.record_request("b", prompt_tokens=10, output_tokens=20,
+    assert st.out_tokens_mean == pytest.approx(32.0)
+    assert st.gen_tokens_mean == pytest.approx(32.0)
+    l.record_request("b", prompt_tokens=10, output_tokens=32,
                      prefill_s=0.01, decode_s=0.2, visible_tokens=-5)
     # the junk sample added no visible observation: means unmoved,
     # sample/total counters still honest
-    assert st.out_tokens_mean == pytest.approx(20.0)
-    assert st.gen_tokens_mean == pytest.approx(20.0)
-    assert st.n_samples == 2 and st.total_tokens_out == 40
+    assert st.out_tokens_mean == pytest.approx(32.0)
+    assert st.gen_tokens_mean == pytest.approx(32.0)
+    assert st.n_samples == 2 and st.total_tokens_out == 64
 
 
 def test_legacy_db_migrates_gen_mean(tmp_path):
@@ -346,7 +348,10 @@ def test_legacy_migration_with_null_out_mean_does_not_crash(tmp_path):
     l = Learner(p)                       # runs the gen_mean migration
     st = l.get("b2")
     assert st.gen_tokens_mean == 0.0
-    l.record_request("b2", prompt_tokens=100, output_tokens=20,
+    # 32 tokens: above MIN_LENGTH_SAMPLE_TOKENS so the migration path is
+    # exercised all the way through the length gate (20 would now teach
+    # nothing and mask a crash in the gated branch)
+    l.record_request("b2", prompt_tokens=100, output_tokens=32,
                      prefill_s=0.1, decode_s=0.4)
     assert st.gen_tokens_mean > 0
     l.close()
@@ -543,4 +548,150 @@ def test_migration_is_atomic_on_crash_midway(tmp_path, monkeypatch):
     assert st.n_decode_obs == 4 and st.n_prefill_obs == 4   # backfilled from n
     cols2 = {r[1] for r in sqlite3.connect(p).execute("PRAGMA table_info(stats)")}
     assert {"gen_mean", "n_decode_obs", "n_prefill_obs"} <= cols2
+    l.close()
+
+
+# ---------- 0.4.1: cache de-contamination, length floor, overrun learning ----------
+
+def test_cache_dominated_sample_excluded_from_prefill(tmp_path):
+    """0.4.1 fix 2: a prompt served mostly from the engine's prompt cache
+    measures cache-lookup speed, not processing speed (live finding: s2's
+    31-of-35-cached repeat read ~21x its true prefill rate and the router
+    priced every s2 dispatch at a third of reality). cached_tokens at or
+    above CACHED_PREFILL_SKIP_RATIO of the prompt excludes the sample -
+    exactly, without leaning on the plausibility cap; cold-heavy repeats
+    still teach."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32)      # 2000 tok/s, cold
+    assert l.get("b").prefill_tps == pytest.approx(2000.0)
+    # cache-dominated (90%): would read 90000 tok/s - excluded by the
+    # cache signal, not by the 50k cap
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=90)
+    assert l.get("b").prefill_tps == pytest.approx(2000.0)
+    # boundary: exactly the ratio counts as cache-dominated
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=50)
+    assert l.get("b").prefill_tps == pytest.approx(2000.0)
+    # cold-heavy repeat (10% cached) still teaches: 1000 tok/s sample,
+    # second observation -> 0.8 * 2000 + 0.2 * 1000
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, cached_tokens=10)
+    assert l.get("b").prefill_tps == pytest.approx(1800.0)
+    # unreported (None) keeps the old behaviour: the cap is the only guard
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32)          # another 2000
+    assert l.get("b").prefill_tps == pytest.approx(1840.0)  # 0.8 * 1800 + 0.2 * 2000
+    l.close()
+
+
+def test_length_floor_holds_the_first_observation_slot(tmp_path):
+    """0.4.1 fix 2 (length means): probe-sized completions (health checks,
+    1-10 token pings) dragged out_tokens_mean / gen_tokens_mean toward
+    noise - every ETA the router prices shrank with them. Sub-floor
+    samples still count (n, totals) but teach no length and - like the
+    decode floor - must not consume the first-observation slot."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    for _ in range(3):
+        l.record_request("b", prompt_tokens=10, output_tokens=4,
+                         prefill_s=0.01, decode_s=0.05)
+    st = l.get("b")
+    assert st.n_samples == 3                  # still counted
+    assert st.out_tokens_mean == 0.0 and st.gen_tokens_mean == 0.0
+    assert st.n_len_obs == 0                  # slot preserved
+    # the first REAL completion seeds the means outright
+    l.record_request("b", prompt_tokens=10, output_tokens=100,
+                     prefill_s=0.01, decode_s=1.0)
+    assert st.out_tokens_mean == pytest.approx(100.0)
+    assert st.gen_tokens_mean == pytest.approx(100.0)
+    assert st.n_len_obs == 1
+    # later samples blend at alpha
+    l.record_request("b", prompt_tokens=10, output_tokens=50,
+                     prefill_s=0.01, decode_s=0.5)
+    assert st.out_tokens_mean == pytest.approx(90.0)   # 0.8 * 100 + 0.2 * 50
+    assert st.gen_tokens_mean == pytest.approx(90.0)
+    l.close()
+
+
+def test_length_gate_zero_visible_still_teaches_gen(tmp_path):
+    """Reasoning-only completions above the floor: no visible sample, but
+    the total scale (the ETA scale) must still learn."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=10, output_tokens=30,
+                     prefill_s=0.01, decode_s=0.3, visible_tokens=0)
+    st = l.get("b")
+    assert st.out_tokens_mean == 0.0
+    assert st.gen_tokens_mean == pytest.approx(30.0)
+    assert st.n_len_obs == 1
+    l.close()
+
+
+def test_legacy_migration_backfills_n_len_obs(tmp_path):
+    """The n_len_obs migration: rows whose means absorbed every sample sit
+    at their sample-count position; rows that never learned a length start
+    from scratch so their first real sample seeds outright."""
+    import sqlite3
+    p = str(tmp_path / "legacy.sqlite")
+    db = sqlite3.connect(p)
+    db.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+               "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+               "out_mean REAL, out_var REAL, n INTEGER, "
+               "total_requests INTEGER, total_tokens_out INTEGER, "
+               "last_seen REAL, n_cold_obs INTEGER)")
+    db.execute("INSERT INTO stats VALUES ('learned', 100.0, 2000.0, 0.0, "
+               "40.0, 25.0, 7, 7, 280, 1.0, 0)")
+    db.execute("INSERT INTO stats VALUES ('probes', 0.0, 0.0, 0.0, "
+               "0.0, 0.0, 9, 9, 36, 1.0, 0)")
+    db.commit()
+    db.close()
+    l = Learner(p)
+    assert l.get("learned").n_len_obs == 7
+    assert l.get("probes").n_len_obs == 0
+    l.close()
+
+
+def test_record_overrun_pulls_toward_the_bound(tmp_path):
+    """0.4.1 fix 3: a watchdog kill bounds prefill speed from above
+    (censored observation). Repeated kills on the same prompt compound -
+    each an alpha step toward the bound - which is the retry-storm escape
+    the live 0.4.0 fleet needed."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32, seed_prefill_tps=1500.0)
+    assert l.get("b").prefill_tps == pytest.approx(1500.0)
+    bound = 600 / 3.4                          # ~= 176 tok/s
+    l.record_overrun("b", prompt_tokens=600, window_s=3.4)
+    st = l.get("b")
+    assert st.prefill_tps == pytest.approx(0.8 * 1500 + 0.2 * bound)
+    l.record_overrun("b", prompt_tokens=600, window_s=3.4)   # compounds
+    assert st.prefill_tps < 0.8 * 1500 + 0.2 * bound
+    l.close()
+
+
+def test_record_overrun_guards(tmp_path):
+    """The safety rails on censored learning: never seed an unlearned
+    estimate, never pull UP, ignore nonsense inputs, never sink below the
+    1.0 tok/s floor."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # no learned rate -> the kill must not seed one (the router's seed
+    # prior stays in charge until real samples arrive)
+    l.record_overrun("fresh", prompt_tokens=600, window_s=3.4)
+    assert l.get("fresh").prefill_tps == 0.0
+    # bound above the estimate -> no signal (or a mislabelled cold window):
+    # leave the estimate alone
+    l.record_request("b", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32, seed_prefill_tps=500.0)
+    before = l.get("b").prefill_tps             # 0.8 * 500 + 0.2 * 1500 = 700
+    l.record_overrun("b", prompt_tokens=10000, window_s=1.0)   # bound 10000
+    assert l.get("b").prefill_tps == before
+    # nonsense inputs ignored
+    l.record_overrun("b", prompt_tokens=0, window_s=3.4)
+    l.record_overrun("b", prompt_tokens=600, window_s=0)
+    l.record_overrun("b", prompt_tokens=-5, window_s=3.4)
+    assert l.get("b").prefill_tps == before
+    # the floor: enough kills to converge past 1.0 clamp exactly there
+    for _ in range(40):
+        l.record_overrun("b", prompt_tokens=10, window_s=60.0)  # bound 0.167
+    assert l.get("b").prefill_tps == pytest.approx(1.0)
     l.close()
