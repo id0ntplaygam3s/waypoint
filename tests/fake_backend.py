@@ -37,6 +37,13 @@ Fault levers (for tests, via REST control API on the same port):
   POST /_lever {"no_usage_nonstream": true}
                                           -> non-stream responses omit usage
                                               (some engines/wrappers do)
+  POST /_lever {"infinite_usage": true}   -> non-stream usage reports
+                                              completion_tokens: Infinity
+                                              (Python engines emit the bare
+                                              Infinity literal)
+  POST /_lever {"slow_s": 2}              -> stretch every non-stream
+                                              completion by N seconds
+                                              (mid-flight admin drills)
   POST /_lever {"slots": 2}               -> change parallelism
   POST /_lever {"fail_next": 2}           -> fail next N requests with 500
   POST /_lever {"noise": true}            -> stream heartbeats (SSE comment +
@@ -157,6 +164,14 @@ class FakeEngine:
         self.done_marker = False
         self.junk_lines = False
         self.no_usage_nonstream = False
+        # misconfigured-base_url emulation: chat answers with this 3xx +
+        # redirect body instead of a completion (audit F6)
+        self.redirect_status = 0
+        # buggy-engine emulation: usage.completion_tokens = Infinity, the
+        # bare JSON literal Python's json.dumps writes for float("inf")
+        self.infinite_usage = False
+        # stretch non-stream completions (mid-flight admin drills)
+        self.slow_s = 0.0
         self.requests_started = 0
         self._lock = asyncio.Lock()
         self._unload_task: asyncio.Task | None = None
@@ -222,6 +237,14 @@ class FakeEngine:
         if self.stall:
             # truly black-holed: never respond, and do NOT release the lock
             await asyncio.sleep(3600)
+        if self.redirect_status:
+            # a base_url typo pointing at a redirecting endpoint: the answer
+            # is an HTML redirect page, never a completion
+            self.requests_failed += 1
+            return Response(status_code=self.redirect_status,
+                            headers={"Location": "https://example.invalid/moved"},
+                            media_type="text/html",
+                            content=b"<html><body>Moved</body></html>")
         if self.fail_next > 0:
             self.fail_next -= 1
             self.requests_failed += 1
@@ -246,14 +269,24 @@ class FakeEngine:
                    if self.reasoning_tokens else 0.0)
             content_tokens = 0 if (self.reasoning_tokens
                                    and self.exhausted_by_reasoning) else fin.tokens
-            await asyncio.sleep(prefill_s + decode_s + r_s)
+            await asyncio.sleep(prefill_s + decode_s + r_s + self.slow_s)
             self._complete(fin)
             resp = _chat_completion(
                 body, content_tokens, reasoning=self.reasoning_tokens,
                 exhausted=self.exhausted_by_reasoning)
+            if self.infinite_usage:
+                # json.dumps writes the bare Infinity literal (allow_nan
+                # default) - exactly what a Python engine bug emits
+                resp["usage"]["completion_tokens"] = float("inf")
             if self.no_usage_nonstream:
                 # engines that omit usage on non-stream responses
                 resp.pop("usage", None)
+            if self.infinite_usage:
+                # Starlette's JSONResponse serialises with allow_nan=False;
+                # the bug being simulated emits the literal, so serialise
+                # this body by hand with the default (allow_nan=True)
+                return Response(content=json.dumps(resp).encode(),
+                                media_type="application/json")
             return JSONResponse(resp)
         finally:
             if not body.get("stream"):

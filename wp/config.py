@@ -16,6 +16,7 @@ manual > detected > default - see BackendState.eff() in backends.py.
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import MISSING, dataclass, field, asdict, fields
 from typing import Any
@@ -49,6 +50,106 @@ BACKEND_DEFAULTS: dict[str, Any] = {
 }
 
 
+def _expected_type(f) -> Any:
+    """The type a Backend/Settings field wants, inferred from its default
+    (every field here has one; constructor-required fields are strings)."""
+    if f.default is not MISSING:
+        return type(f.default)
+    if f.default_factory is not MISSING:
+        return type(f.default_factory())
+    return str            # id / name / base_url
+
+
+def _coerce_field(obj, name: str, val):
+    """Type-check one field value against the dataclass default's type and
+    return it coerced. Hand-edited config.json, dashboard PATCH bodies and
+    raw HTTP requests routinely carry numbers as strings ("slots": "4").
+    Unchecked, such values sail through and crash hot paths far from the
+    typo - max("4", 1) in the router's slot check is a TypeError that fails
+    EVERY chat request. Policy: numeric strings are coerced to int/float
+    (intent is clear); "true"/"false"/"1"/"0" to bool; anything else raises
+    ValueError naming the field, at the door instead of at dispatch time."""
+    want = _expected_type(next(f for f in fields(obj) if f.name == name))
+    if want is str:
+        if not isinstance(val, str):
+            raise ValueError(f"{type(obj).__name__}.{name}: expected a "
+                             f"string, got {type(val).__name__}")
+    elif want is bool:
+        if not isinstance(val, bool) and isinstance(val, str):
+            low = val.strip().lower()
+            coerced = {"true": True, "1": True,
+                       "false": False, "0": False}.get(low)
+            if coerced is None:
+                raise ValueError(f"{type(obj).__name__}.{name}: expected "
+                                 f"a boolean, got {val!r}")
+            val = coerced
+        elif not isinstance(val, bool):
+            # ints are NOT booleans here (JSON true/false is unambiguous)
+            raise ValueError(f"{type(obj).__name__}.{name}: expected a "
+                             f"boolean, got {val!r}")
+    elif want is int:
+        if isinstance(val, bool) or not isinstance(val, (int, str)):
+            raise ValueError(f"{type(obj).__name__}.{name}: expected an "
+                             f"integer, got {val!r}")
+        if isinstance(val, str):
+            try:
+                val = int(val.strip())
+            except ValueError:
+                raise ValueError(f"{type(obj).__name__}.{name}: expected "
+                                 f"an integer, got {val!r}") from None
+    elif want is float:
+        if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+            raise ValueError(f"{type(obj).__name__}.{name}: expected a "
+                             f"number, got {val!r}")
+        if isinstance(val, str):
+            try:
+                val = float(val.strip())
+            except ValueError:
+                raise ValueError(f"{type(obj).__name__}.{name}: expected "
+                                 f"a number, got {val!r}") from None
+        # float() accepts "inf"/"nan"/"1e400" and JSON parses bare
+        # NaN/Infinity literals - all poison ETA math downstream (age < nan
+        # is always False; an Infinity seed reads as infinitely fast
+        # forever). Same door policy as _check_chat_shape.
+        if not math.isfinite(val):
+            raise ValueError(f"{type(obj).__name__}.{name}: expected a "
+                             f"finite number, got {val!r}")
+    elif want is list:
+        if not isinstance(val, list):
+            raise ValueError(f"{type(obj).__name__}.{name}: expected a "
+                             f"list, got {type(val).__name__}")
+        # every list field here is list[str] (models, api_keys, best_order,
+        # shadow_strategies). A non-string element reaches hot code far from
+        # the typo: api_keys=[123] makes the auth compare raise
+        # AttributeError -> 500 on EVERY authenticated request.
+        for i, item in enumerate(val):
+            if not isinstance(item, str):
+                raise ValueError(f"{type(obj).__name__}.{name}[{i}]: expected "
+                                 f"a string element, got {type(item).__name__}")
+    elif want is dict:
+        if not isinstance(val, dict):
+            raise ValueError(f"{type(obj).__name__}.{name}: expected an "
+                             f"object, got {type(val).__name__}")
+        # serves maps client-facing names -> upstream wire ids (str -> str);
+        # anything else lands on the wire in /v1/models.
+        for k, v in val.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValueError(f"{type(obj).__name__}.{name}: expected an "
+                                 f"object with string keys and values")
+    return val
+
+
+def _coerce_field_types(obj) -> None:
+    """Validate/coerce every field of a freshly built Backend/Settings."""
+    for f in fields(obj):
+        val = getattr(obj, f.name)
+        if val is None:
+            continue                      # filtered/optional-null: skip
+        new = _coerce_field(obj, f.name, val)
+        if new is not val:
+            setattr(obj, f.name, new)
+
+
 @dataclass
 class Backend:
     id: str
@@ -80,6 +181,7 @@ class Backend:
     quality: int = 0
 
     def __post_init__(self):
+        _coerce_field_types(self)
         # Which fields were set explicitly (present in the config file, or
         # sent through the dashboard). None = untracked (programmatic
         # construction, e.g. tests): is_manual() then falls back to "value
@@ -97,8 +199,15 @@ class Backend:
         return getattr(self, f) != _field_default(f)
 
     def set_manual(self, f: str, v) -> None:
-        """Set `f` and mark it manual (dashboard edit / config write)."""
+        """Set `f` and mark it manual (dashboard edit / config write).
+        Values are type-checked like a config load: a PATCH body with
+        "slots": "4" must not put a string into a running backend."""
         self._ensure_tracked()
+        if f in Backend.__dataclass_fields__ and v is not None:
+            v = _coerce_field(self, f, v)
+        # pin AFTER coercion succeeded: a rejected value must not leave the
+        # field marked manual - that would save it at its old default forever
+        # and detection could never fill it again.
         self._explicit.add(f)          # type: ignore[union-attr]
         setattr(self, f, v)
 
@@ -168,6 +277,9 @@ class Settings:
     shadow_strategies: list[str] = field(default_factory=lambda: ["round_robin", "fixed_priority"])
     best_order: list[str] = field(default_factory=list)    # backend ids, best first (rule 5)
 
+    def __post_init__(self):
+        _coerce_field_types(self)
+
 
 @dataclass
 class Config:
@@ -177,7 +289,11 @@ class Config:
     # ---------- persistence ----------
     @staticmethod
     def load(path: str) -> "Config":
-        with open(path, encoding="utf-8") as f:
+        # utf-8-sig: a config hand-edited on Windows (Notepad, some editors)
+        # carries a UTF-8 BOM, which plain utf-8 + json.load rejects - the
+        # whole service then refuses to start on an invisible character.
+        # utf-8-sig reads BOM-less files identically.
+        with open(path, encoding="utf-8-sig") as f:
             raw = json.load(f)
         return Config.from_dict(raw)
 

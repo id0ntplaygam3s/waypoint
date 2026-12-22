@@ -191,7 +191,10 @@ class Prober:
                     # deadline measured from probe START: a slow/timeout probe
                     # must not stretch the cadence (detection bound at fast
                     # pace: (strikes-1)*interval + timeout, <= 2 s rule)
-                    self._next[bid] = cycle_start + self._pace_for(self.states[bid])
+                    st = self.states.get(bid)
+                    if st is None:
+                        continue   # deleted while probes were in flight
+                    self._next[bid] = cycle_start + self._pace_for(st)
             horizon = min(self._next.values(), default=now + self.interval)
             delay = max(0.0, horizon - time.monotonic())
             if delay <= 0:
@@ -224,7 +227,9 @@ class Prober:
         return self.idle_interval
 
     async def _probe(self, backend_id: str) -> None:
-        st = self.states[backend_id]
+        st = self.states.get(backend_id)
+        if st is None:
+            return   # deleted while earlier probes in the cycle were running
         if not st.backend.enabled:
             # Disabled is a fact, not an inference: report it instead of
             # leaving the last live state on the dashboard (a box switched
@@ -367,7 +372,9 @@ class Prober:
     def note_request_failure(self, backend_id: str, error: str) -> None:
         """Called by the proxy when a real request fails at connect/HTTP level.
         Connection-level failure => immediately offline (beats the probe clock)."""
-        st = self.states[backend_id]
+        st = self.states.get(backend_id)
+        if st is None:
+            return   # backend deleted while the request was in flight
         st.last_error = error[:200]
         if isinstance(error, str) and ("connect" in error.lower() or "refused" in error.lower()
                                        or "timeout" in error.lower() or "unreachable" in error.lower()):
@@ -381,7 +388,9 @@ class Prober:
                 self._set_state(st, State.OFFLINE)
 
     def note_success(self, backend_id: str) -> None:
-        st = self.states[backend_id]
+        st = self.states.get(backend_id)
+        if st is None:
+            return   # backend deleted while the request was in flight
         if st.state == State.OFFLINE:
             st.failures = 0
             self._set_state(st, State.ONLINE_LOADED)

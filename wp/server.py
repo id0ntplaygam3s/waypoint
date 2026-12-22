@@ -24,7 +24,7 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__
 from .backends import BackendState, Prober
-from .config import AUTO_FIELDS, Backend, Config
+from .config import AUTO_FIELDS, Backend, Config, _coerce_field
 from .discovery import Detected, Discoverer
 from .proxy import Proxy
 from .router import Router
@@ -156,7 +156,14 @@ class App:
         if not auth.startswith("Bearer "):
             return False
         token = auth[7:].strip()
-        return any(hmac.compare_digest(token, k) for k in self.config.settings.api_keys)
+        # bytes, not str: hmac.compare_digest rejects non-ASCII str with
+        # TypeError, so a single non-ASCII Bearer token (easy to send by
+        # accident - any client that mis-decodes its key file) turned every
+        # /v1 request into a 500 instead of a clean 401. Encoding both sides
+        # keeps the constant-time compare and fails closed for wrong keys.
+        tb = token.encode("utf-8", "surrogatepass")
+        return any(hmac.compare_digest(tb, k.encode("utf-8", "surrogatepass"))
+                   for k in self.config.settings.api_keys)
 
     async def v1_models(self, request):
         if not self._check_api_key(request.headers):
@@ -307,6 +314,14 @@ class App:
             return False
         # sliding window: active use keeps the session alive; an idle week ends it
         self.sessions[token] = time.time() + SESSION_TTL_S
+        # lazy sweep: sessions are only popped on logout, so browsers that
+        # vanish (closed tab, dead cookie) leaked one entry each, forever.
+        # Expired entries are already treated as absent, so dropping them
+        # early changes nothing observable.
+        if len(self.sessions) > 128:
+            now = time.time()
+            for tok in [t for t, e in self.sessions.items() if e <= now]:
+                del self.sessions[tok]
         return True
 
     async def admin_api(self, request):
@@ -314,7 +329,12 @@ class App:
             return JSONResponse({"error": "auth required"}, status_code=401)
         if request.method in ("POST", "PATCH", "DELETE"):
             csrf = request.headers.get("x-csrf-token", "")
-            if not hmac.compare_digest(csrf, request.cookies.get("wp_session", "")):
+            # bytes on both sides: a non-ASCII header would otherwise raise
+            # TypeError (500) instead of the intended 403 - same bug class
+            # as the Bearer-key fix above.
+            if not hmac.compare_digest(csrf.encode("utf-8", "surrogatepass"),
+                                       request.cookies.get("wp_session", "")
+                                       .encode("utf-8", "surrogatepass")):
                 return JSONResponse({"error": "csrf token required"}, status_code=403)
         path = request.path_params.get("sub", "")
         try:
@@ -349,7 +369,7 @@ class App:
                 # constructor default, not None
                 b = Backend(**{k: v for k, v in data.items()
                                if k in Backend.__dataclass_fields__ and v is not None})
-            except TypeError as e:
+            except (TypeError, ValueError) as e:   # ValueError = bad field type
                 return JSONResponse({"error": str(e)}, status_code=400)
             # every field sent with a value is a deliberate manual pin; an
             # auto-toggled field arrives as null and stays on auto
@@ -381,6 +401,14 @@ class App:
                     return JSONResponse(
                         {"error": "backend id cannot be changed (delete and re-add)"},
                         status_code=400)
+                # validate EVERY value before applying any: a half-applied
+                # PATCH would leave memory diverged from the saved file
+                try:
+                    for k, v in data.items():
+                        if k in Backend.__dataclass_fields__ and v is not None:
+                            _coerce_field(b, k, v)
+                except ValueError as e:
+                    return JSONResponse({"error": str(e)}, status_code=400)
                 for k, v in data.items():
                     if k not in Backend.__dataclass_fields__:
                         continue
@@ -398,9 +426,20 @@ class App:
             return JSONResponse({"ok": True})
         if path == "settings" and request.method == "PATCH":
             data = _as_obj(await request.json())
-            for k, v in data.items():
-                if k in ("best_order", "default_model", "shadow_strategies"):
-                    setattr(cfg.settings, k, v)
+            # same contract as the backend PATCH above: coerce EVERY value
+            # first, apply only if the whole body is valid. A 400 mid-loop
+            # would leave earlier keys mutated in memory while the saved file
+            # keeps the old ones - and the next unrelated save (password
+            # change, backend edit) would persist the half-applied body.
+            staged: dict = {}
+            try:
+                for k, v in data.items():
+                    if k in ("best_order", "default_model", "shadow_strategies"):
+                        staged[k] = _coerce_field(cfg.settings, k, v)
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, status_code=400)
+            for k, v in staged.items():
+                setattr(cfg.settings, k, v)
             cfg.save(self._config_path)
             return JSONResponse({"ok": True})
         if path == "password" and request.method == "POST":

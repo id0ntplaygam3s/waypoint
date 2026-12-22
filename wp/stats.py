@@ -31,6 +31,11 @@ class BackendStats:
     gen_tokens_mean: float = 0.0   # EWMA predicted TOTAL generated length
                                    # (reasoning included - the ETA scale:
                                    # gen_tokens_mean / decode_tps)
+    n_decode_obs: int = 0          # samples that taught decode_tps (subset
+                                   # of samples - same per-metric pattern as
+                                   # n_cold_obs above)
+    n_prefill_obs: int = 0         # samples that taught prefill_tps (subset
+                                   # of samples - same per-metric pattern)
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -39,6 +44,14 @@ class BackendStats:
 # timing floor recorded ~1.2M tok/s and the router believed prompts were free
 # forever. Such samples teach nothing and are dropped, not averaged in.
 MAX_PLAUSIBLE_PREFILL_TPS = 50_000.0
+
+# Same disease, decode side: tiny responses finish inside the 1 ms timing
+# floor, so their measured rate is 1000 x token count - pure noise. One
+# 1-token "ok" reply read 1000 tok/s and dragged a real 85 tok/s machine's
+# EWMA to 268 in a single sample, sending the router to the wrong box.
+# Below this size the sample still counts (lengths, totals, cold load) but
+# teaches nothing about decode speed, so the rate EWMA skips it.
+MIN_DECODE_SAMPLE_TOKENS = 16
 
 
 class Learner:
@@ -51,7 +64,8 @@ class Learner:
                         "out_mean REAL, out_var REAL, n INTEGER, "
                         "total_requests INTEGER, total_tokens_out INTEGER, "
                         "last_seen REAL, n_cold_obs INTEGER, "
-                        "gen_mean REAL)")
+                        "gen_mean REAL, n_decode_obs INTEGER, "
+                        "n_prefill_obs INTEGER)")
         # migration: databases written before gen_mean existed keep every
         # learned value; the new column is backfilled from the visible-output
         # mean (a lower bound - total generated >= visible - so ETAs stay sane
@@ -60,13 +74,39 @@ class Learner:
         if "gen_mean" not in cols:
             self.db.execute("ALTER TABLE stats ADD COLUMN gen_mean REAL DEFAULT 0")
             self.db.execute("UPDATE stats SET gen_mean = out_mean")
+        # migration: databases written before the per-metric decode counter
+        # existed fed every sample into the decode EWMA, so their EWMA
+        # position is the full sample count - except rows that never learned
+        # a rate (decode_tps still 0, e.g. all-sub-floor traffic), which
+        # start from scratch so the first real sample is treated as first.
+        if "n_decode_obs" not in cols:
+            self.db.execute("ALTER TABLE stats ADD COLUMN "
+                            "n_decode_obs INTEGER DEFAULT 0")
+            self.db.execute("UPDATE stats SET n_decode_obs = "
+                            "CASE WHEN decode_tps > 0 THEN n ELSE 0 END")
+        # migration: same per-metric treatment for the prefill EWMA - rows
+        # that learned a prefill rate sit at their sample-count position;
+        # rows that never learned one (prefill_tps still 0, e.g. all-tiny
+        # prompts) start from scratch so the first real sample blends with
+        # the seed instead of diluting against 0.
+        if "n_prefill_obs" not in cols:
+            self.db.execute("ALTER TABLE stats ADD COLUMN "
+                            "n_prefill_obs INTEGER DEFAULT 0")
+            self.db.execute("UPDATE stats SET n_prefill_obs = "
+                            "CASE WHEN prefill_tps > 0 THEN n ELSE 0 END")
         self.db.commit()
         self._cache: dict[str, BackendStats] = {}
         # column order MUST match BackendStats field order (dataclass is positional)
         for row in self.db.execute("SELECT backend_id, decode_tps, prefill_tps, cold_load_s, "
                                    "out_mean, out_var, n, last_seen, total_requests, "
-                                   "total_tokens_out, n_cold_obs, gen_mean FROM stats"):
-            self._cache[row[0]] = BackendStats(*row[1:])
+                                   "total_tokens_out, n_cold_obs, gen_mean, "
+                                   "n_decode_obs, n_prefill_obs FROM stats"):
+            # NULL columns (hand-edited rows, partially migrated files) become
+            # the dataclass defaults - not None. A single None left in the
+            # stats crashes every later EWMA with TypeError and takes each
+            # proxied request down with it.
+            self._cache[row[0]] = BackendStats(*(0 if v is None else v
+                                                 for v in row[1:]))
 
     def get(self, backend_id: str) -> BackendStats:
         return self._cache.setdefault(backend_id, BackendStats())
@@ -110,11 +150,26 @@ class Learner:
         if prefill_s > 0 and prompt_tokens > 0:
             rate = prompt_tokens / prefill_s
             if rate <= MAX_PLAUSIBLE_PREFILL_TPS:
+                # per-metric counter (like n_decode_obs): plausibility-gated
+                # samples (prompt-cache hits inside the timing floor measure
+                # >50_000 tok/s and teach nothing) must NOT consume the
+                # "first observation" slot - keyed off n_samples they made
+                # the next real sample dilute against the 0 default and skip
+                # the seed prior: a seeded box read 6x slower on prefill and
+                # the router avoided it.
                 st.prefill_tps = self._ewma(st.prefill_tps, rate,
-                                            n_prior, seed_prefill_tps)
-        if decode_s > 0 and output_tokens > 0:
+                                            st.n_prefill_obs, seed_prefill_tps)
+                st.n_prefill_obs += 1
+        if decode_s > 0 and output_tokens >= MIN_DECODE_SAMPLE_TOKENS:
+            # per-metric counter (like n_cold_obs): a sub-floor sample must
+            # NOT consume the "first observation" slot. Gated samples still
+            # advance n_samples, so keying the EWMA off it would make the
+            # next real sample look like a later one: it would dilute against
+            # the 0 default and skip the seed prior, silently trusting a
+            # fresh box at a fraction of its real speed.
             st.decode_tps = self._ewma(st.decode_tps, output_tokens / decode_s,
-                                       n_prior, seed_decode_tps)
+                                       st.n_decode_obs, seed_decode_tps)
+            st.n_decode_obs += 1
         if cold_load_s is not None and cold_load_s > 0:
             # per-metric counter: early warm requests must not dilute the
             # first cold-load observation
@@ -158,11 +213,12 @@ class Learner:
     def _persist(self, backend_id: str) -> None:
         st = self.get(backend_id)
         self.db.execute(
-            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
              st.out_tokens_mean, st.out_tokens_var, st.n_samples,
              st.total_requests, st.total_tokens_out, st.last_seen,
-             st.n_cold_obs, st.gen_tokens_mean))
+             st.n_cold_obs, st.gen_tokens_mean, st.n_decode_obs,
+             st.n_prefill_obs))
         self.db.commit()
 
     def snapshot(self) -> dict[str, dict]:

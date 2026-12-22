@@ -17,7 +17,7 @@ from wp.config import Config, Settings
 from wp.proxy import (_generated_token_counts, estimate_tokens,
                       needs_vision, predict_output_len, session_key,
                       _sse_chunk_content, _sse_chunk_finished,
-                      _sse_chunk_reasoning)
+                      _sse_chunk_reasoning, _usage_counts)
 from wp.router import Router
 from wp.stats import Learner
 
@@ -74,6 +74,21 @@ def test_estimate_tokens_and_vision():
     assert estimate_tokens(body) == 400 // 4 + 40 // 4 + 768 // 4
     assert needs_vision(body)
     assert not needs_vision({"messages": [{"role": "user", "content": "hi"}]})
+
+
+def test_usage_counts_rejects_nonfinite():
+    """Hunter finding D: Python json.loads parses the bare Infinity literal
+    (Python engines emit json.dumps(float("inf")) that way). int(inf) raises
+    OverflowError - NaN was already caught (ValueError) but Infinity escaped
+    every guard downstream: bare 500 raised past router.finish, a leaked
+    in-flight slot and follow-on 502s after the full queue wait. Junk in,
+    None out."""
+    total, visible, prompt = _usage_counts({"completion_tokens": float("inf"),
+                                            "prompt_tokens": 10})
+    assert (total, visible, prompt) == (None, None, 10)
+    assert _usage_counts({"completion_tokens": float("nan")}) == (None, None, None)
+    # the exact wire shape: Infinity literal parsed by json.loads
+    assert _usage_counts(json.loads('{"completion_tokens": Infinity}')) == (None, None, None)
 
 
 def test_session_key_explicit_header_wins():
@@ -1041,6 +1056,38 @@ async def test_nonstream_without_usage_keeps_token_accounting(fake_launcher,
     await proxy.aclose()
 
 
+async def test_infinite_usage_is_junk_not_a_crash(fake_launcher, tmp_path,
+                                                  http_client):
+    """Hunter finding D end-to-end: an engine reporting usage.completion_tokens
+    as Infinity (the bare JSON literal Python's json.dumps writes) used to
+    raise OverflowError outside every guard - the non-stream path died before
+    router.finish, so the client got a bare 500 AND the in-flight slot leaked
+    (the box looked full; follow-on requests 502'd after the full queue
+    wait). The usage must be treated as junk: estimate from the text like
+    the no-usage path, keep the slot, keep serving."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ], queue_max_wait_s=2.0)
+    await a.lever(http_client, infinite_usage=True)
+    # self-verification: the wire really carries the non-finite literal
+    raw = await http_client.post(a.base_url + "/v1/chat/completions",
+                                 json=chat_body())
+    assert b"Infinity" in raw.content
+    res = await proxy.chat(chat_body(), {})
+    assert res.status_code == 200, "Infinity usage turned a served completion into a 500"
+    assert states["a"].active == [], "in-flight slot leaked"
+    # the slot came back: the next request is served promptly, no queue
+    # stall behind a zombie handle
+    t0 = time.time()
+    res = await proxy.chat(chat_body(), {})
+    assert res.status_code == 200
+    assert time.time() - t0 < 1.5, "second request stalled behind a leaked slot"
+    # learning survived on the estimation fallback, for both requests
+    assert proxy.learner.get("a").total_requests == 2
+    await proxy.aclose()
+
+
 def test_estimate_response_tokens_shapes():
     """Unit: the non-stream estimator reads message.content (visible),
     message.reasoning_content (generated-only), tool_calls / legacy
@@ -1116,6 +1163,28 @@ async def test_explicit_session_header_routes_to_same_backend(fake_launcher, tmp
     await proxy.aclose()
 
 
+async def test_session_store_sweeps_expired_entries(tmp_path):
+    """Regression (audit F5): remember_session grew the stickiness dict by
+    one entry per conversation forever - expired entries were ignored by
+    sticky_backend but never dropped. Once the store grows, expired entries
+    must be swept; live entries and TTL semantics are untouched."""
+    states = {"a": mk_state("a")}
+    proxy = mk_proxy(states, tmp_path)
+    now = time.time()
+    proxy.sessions["live"] = ("a", now)
+    for i in range(300):
+        proxy.sessions[f"dead-{i}"] = ("a", now - 2000)   # older than the 900 s TTL
+    # expired-but-unswept entries were ALREADY ignored before the fix;
+    # that behaviour must not change
+    assert proxy.sticky_backend("dead-0") == ""
+    proxy.remember_session("fresh", "a")                  # triggers the sweep
+    assert "fresh" in proxy.sessions
+    assert "live" in proxy.sessions
+    assert not any(k.startswith("dead-") for k in proxy.sessions)
+    assert proxy.sticky_backend("live") == "a"
+    await proxy.aclose()
+
+
 # ---------- aliases ----------
 
 async def test_alias_fast_picks_fastest(fake_launcher, tmp_path):
@@ -1183,4 +1252,24 @@ async def test_client_cancel_while_queued_cleans_up(fake_launcher, tmp_path):
     await asyncio.sleep(0.05)
     assert proxy.router.waiting == [], "cancelled chat leaked a queued job"
     assert len(states["a"].active) == 1, "must not touch the other in-flight job"
+    await proxy.aclose()
+
+# ---------- upstream status honesty (full-codebase audit F6) ----------
+
+async def test_redirect_response_is_relayed_not_rewritten(fake_launcher, tmp_path,
+                                                          http_client):
+    """Regression (audit F6): a 3xx from upstream (base_url typo pointing at
+    a redirecting endpoint) slipped past both error guards and returned the
+    redirect page as a 200 completion - silent success. The status must be
+    relayed untouched, the slot released, and no learning recorded."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    await a.lever(http_client, redirect_status=302)
+    res = await proxy.chat(chat_body(), {})
+    assert res.status_code == 302, f"redirect rewritten to {res.status_code}"
+    assert b"Moved" in (res.body or b"")
+    assert states["a"].active == [], "redirect leaked an InFlightHandle"
+    assert proxy.learner.get("a").n_samples == 0
     await proxy.aclose()
