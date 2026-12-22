@@ -9,13 +9,16 @@
     "default_model": "my-model",
     "best_order": [],
     "probe_interval_s": 0.5,
+    "probe_idle_interval_s": 4.0,
     "probe_timeout_s": 0.9,
     "probe_fail_strikes": 2,
     "discover_interval_s": 60,
     "queue_max_wait_s": 120,
     "stickiness_ttl_s": 900,
     "output_len_default": 400,
-    "request_timeout_s": 600
+    "request_timeout_s": 600,
+    "_shadow_comment": "Comparison only: these strategies are simulated beside the real ETA router so the dashboard can show what they would have done - traffic never follows them. Editable live from the dashboard.",
+    "shadow_strategies": ["round_robin", "fixed_priority"]
   },
   "backends": [
     {
