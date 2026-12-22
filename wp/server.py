@@ -486,6 +486,13 @@ class App:
         routes = [
             Route("/v1/models", self.v1_models),
             Route("/v1/chat/completions", self.v1_chat, methods=["POST"]),
+            # Bare-path compat (0.4.1): clients that configure the baseURL
+            # WITHOUT the /v1 suffix used to hit Starlette's default 404
+            # ("The model couldn't respond") on every request. Same handlers,
+            # so auth and semantics are identical - the /v1 prefix is
+            # optional, never a second behaviour.
+            Route("/models", self.v1_models),
+            Route("/chat/completions", self.v1_chat, methods=["POST"]),
             Route("/_status", self.status),
             Route("/_view", self.view),
             Route("/admin/login", self.admin_login, methods=["POST"]),

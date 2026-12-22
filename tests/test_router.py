@@ -575,3 +575,40 @@ async def test_flapping_backend_no_leak_no_stall(tmp_path):
         assert bid == "a"
         await r.finish(jf)
     assert r.waiting == []
+
+
+# ---------- 0.4.1 fix 5: phantom-cold hedge ----------
+
+def test_phantom_cold_priced_when_unload_timer_should_have_fired(tmp_path):
+    """The engine unloads its model after idle_unload_s without traffic, but
+    Waypoint's state machine only learns that at the next probe. A dispatch
+    into the gap must be priced as cold: the warm-TTFT promise it would get
+    otherwise folds the load into the prefill window and the watchdog kills
+    every request (the live 0.4.0 pattern behind the s2 cancel storm)."""
+    st = _loaded(mk_state("a", idle_unload_s=120.0, seed_cold_load_s=8.0))
+    st.last_busy = time.time() - 300        # idle 5 min > the 120 s timer
+    r = mk_router({"a": st}, tmp_path)
+    br = r._backend_eta(st, mk_job("j"))
+    assert br.load_wait == 8.0
+    assert "cold load" in br.reason
+    # traffic through Waypoint restarts the engine's timer: warm again
+    st.last_busy = time.time()
+    br = r._backend_eta(st, mk_job("j"))
+    assert br.load_wait == 0.0
+
+
+def test_phantom_cold_guards(tmp_path):
+    """Guards on the hedge: idle_unload_s=0 (never unload) keeps a loaded
+    box warm regardless of age; a box never dispatched through Waypoint
+    falls back to last_change (state transitions) as the idle clock."""
+    st_a = _loaded(mk_state("a", idle_unload_s=0.0, seed_cold_load_s=8.0))
+    st_a.last_busy = time.time() - 100000      # age irrelevant: never unloads
+    st_b = _loaded(mk_state("b", idle_unload_s=120.0, seed_cold_load_s=8.0))
+    assert st_b.last_busy is None              # never dispatched via Waypoint
+    st_b.last_change = time.time() - 300
+    r = mk_router({"a": st_a, "b": st_b}, tmp_path)
+    assert r._backend_eta(st_a, mk_job("j")).load_wait == 0.0
+    assert r._backend_eta(st_b, mk_job("j")).load_wait == 8.0
+    # recently transitioned: warm
+    st_b.last_change = time.time()
+    assert r._backend_eta(st_b, mk_job("j")).load_wait == 0.0

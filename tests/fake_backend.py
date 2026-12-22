@@ -37,6 +37,11 @@ Fault levers (for tests, via REST control API on the same port):
   POST /_lever {"no_usage_nonstream": true}
                                           -> non-stream responses omit usage
                                               (some engines/wrappers do)
+  POST /_lever {"cached_tokens": 31}      -> usage reports 31 prompt-cache-
+                                              hit tokens (usage.
+                                              prompt_tokens_details.
+                                              cached_tokens, clamped to the
+                                              prompt size; Strata shape)
   POST /_lever {"infinite_usage": true}   -> non-stream usage reports
                                               completion_tokens: Infinity
                                               (Python engines emit the bare
@@ -164,6 +169,9 @@ class FakeEngine:
         self.done_marker = False
         self.junk_lines = False
         self.no_usage_nonstream = False
+        # prompt-cache reporting (Strata 0.1.79 wire shape): N prompt tokens
+        # served from the engine's prefix cache, reported in usage
+        self.cached_tokens = 0
         # misconfigured-base_url emulation: chat answers with this 3xx +
         # redirect body instead of a completion (audit F6)
         self.redirect_status = 0
@@ -273,7 +281,8 @@ class FakeEngine:
             self._complete(fin)
             resp = _chat_completion(
                 body, content_tokens, reasoning=self.reasoning_tokens,
-                exhausted=self.exhausted_by_reasoning)
+                exhausted=self.exhausted_by_reasoning,
+                cached=self.cached_tokens)
             if self.infinite_usage:
                 # json.dumps writes the bare Infinity literal (allow_nan
                 # default) - exactly what a Python engine bug emits
@@ -337,7 +346,8 @@ class FakeEngine:
                         # budget eaten by thinking: no content, finish=length
                         yield _sse(chunk_id, {}, finish="length")
                         if self.usage_in_stream:
-                            yield _usage_sse(chunk_id, body, self.reasoning_tokens, 0)
+                            yield _usage_sse(chunk_id, body, self.reasoning_tokens,
+                                             0, cached=self.cached_tokens)
                         if self.junk_lines:
                             yield 'data: {"truncated": true\n\n'
                         if self.done_marker:
@@ -421,7 +431,8 @@ class FakeEngine:
                 if self.usage_in_stream:
                     # engines that report usage in-stream send it as a final
                     # chunk with empty choices (OpenAI shape)
-                    yield _usage_sse(chunk_id, body, self.reasoning_tokens, fin.tokens)
+                    yield _usage_sse(chunk_id, body, self.reasoning_tokens,
+                                     fin.tokens, cached=self.cached_tokens)
                 if self.junk_lines:
                     # an incomplete frame right before the terminator
                     yield 'data: {"truncated": true\n\n'
@@ -515,7 +526,7 @@ def _sse(chunk_id: str, delta: dict, role: str | None = None, finish: str | None
 
 
 def _usage_sse(chunk_id: str, body: dict, reasoning_tokens: int,
-               content_tokens: int) -> str:
+               content_tokens: int, cached: int = 0) -> str:
     """Final in-stream usage chunk (OpenAI shape: empty choices + usage).
     completion_tokens counts ALL generated tokens, reasoning included."""
     ptok = _count_prompt_tokens(body)
@@ -524,6 +535,9 @@ def _usage_sse(chunk_id: str, body: dict, reasoning_tokens: int,
              "total_tokens": ptok + total}
     if reasoning_tokens:
         usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    if cached > 0:
+        usage["prompt_tokens_details"] = {
+            "cached_tokens": min(cached, ptok)}
     payload = {"id": chunk_id, "object": "chat.completion.chunk",
                "created": int(time.time()), "model": "fake-model",
                "choices": [], "usage": usage}
@@ -535,13 +549,16 @@ class _StreamAbort(Exception):
 
 
 def _chat_completion(body: dict, tokens: int, reasoning: int = 0,
-                     exhausted: bool = False) -> dict:
+                     exhausted: bool = False, cached: int = 0) -> dict:
     ptok = _count_prompt_tokens(body)
     completion = tokens + reasoning
     usage = {"prompt_tokens": ptok, "completion_tokens": completion,
              "total_tokens": ptok + completion}
     if reasoning:
         usage["completion_tokens_details"] = {"reasoning_tokens": reasoning}
+    if cached > 0:
+        usage["prompt_tokens_details"] = {
+            "cached_tokens": min(cached, ptok)}
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:8]}", "object": "chat.completion",
         "created": int(time.time()), "model": body.get("model", "fake-model"),

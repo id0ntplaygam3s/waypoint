@@ -169,6 +169,34 @@ async def test_models_and_chat_require_key(fake_launcher, waypoint_launcher, tmp
         assert r.status_code == 400
 
 
+async def test_bare_path_compat_routes_enforce_same_auth(fake_launcher,
+                                                         waypoint_launcher,
+                                                         tmp_path):
+    """0.4.1: clients that configure the baseURL WITHOUT the /v1 suffix hit
+    /models and /chat/completions directly. The old app answered Starlette's
+    default 404 - the client-side "The model couldn't respond" - on every
+    request. The bare paths are the same handlers: identical auth, identical
+    semantics."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        assert (await c.get("/models")).status_code == 401
+        assert (await c.get("/models",
+                            headers={"Authorization": "Bearer wrong"}
+                            )).status_code == 401
+        assert (await c.post("/chat/completions",
+                             json=chat_body())).status_code == 401
+        r = await c.get("/models", headers=auth())
+        assert r.status_code == 200
+        assert MODEL in [m["id"] for m in r.json()["data"]]
+        r = await c.post("/chat/completions", json=chat_body(), headers=auth())
+        assert r.status_code == 200
+        assert r.headers["x-waypoint-backend"] == "a"
+        assert r.json()["choices"][0]["finish_reason"] == "stop"
+
+
 async def test_stream_via_server(fake_launcher, waypoint_launcher, tmp_path):
     a = fake_launcher(decode_tps=200)
     cfg = make_config([H("a", a, 200)])

@@ -38,10 +38,45 @@ log = logging.getLogger("waypoint.proxy")
 MAX_RETRIES = 2
 OVERRUN_GRACE_S = 3.0
 DEFAULT_TTFT_S = 30.0
+# Proportional watchdog slack: the grace above is a FLOOR, and the real
+# grace grows with the predicted window - see _ttft_deadline.
+TTFT_SLACK_FRACTION = 0.30
 
 
 class _PreOutputError(Exception):
-    """Failure before any output reached the client: failover allowed."""
+    """Failure before any output reached the client: failover allowed.
+
+    window_s/was_idle carry the overrun verdict's learning context (0.4.1):
+    a TTFT-watchdog kill sets window_s to the deadline window it tripped on
+    and was_idle to whether the backend was cold at dispatch, so chat() can
+    teach the learner from censored overruns (warm dispatches only - an
+    idle backend's kill conflates cold load with prefill). Every other
+    pre-output failure leaves window_s at 0: nothing to learn."""
+
+    def __init__(self, message: str, window_s: float = 0.0,
+                 was_idle: bool = False):
+        super().__init__(message)
+        self.window_s = window_s
+        self.was_idle = was_idle
+
+
+def _ttft_deadline(handle: InFlightHandle, t_start: float) -> float:
+    """Absolute watchdog deadline for the first GENERATED token.
+
+    The predicted TTFT is a forecast, not a promise, and its error grows
+    with the window itself: queue jitter, cache eviction and load-time
+    variance are all proportional to size. A fixed grace (the old flat
+    OVERRUN_GRACE_S) is generous for a 2 s prediction and fatal for a 30 s
+    one - the live 0.4.0 fleet killed healthy 500 tok/s prefills at a 28.4 s
+    deadline because s2 ran ~15% slower than the learned rate. Charge
+    proportional slack instead: max(fixed grace, 30% of the predicted
+    window). Small predictions keep the old behaviour exactly (the floor
+    dominates); big predictions get room for their own variance. Trips that
+    still happen under the wider window feed record_overrun() - a kill is
+    information, not just a failover."""
+    base = handle.first_token_expected_at or (t_start + DEFAULT_TTFT_S)
+    window = max(base - t_start, 0.0)
+    return base + max(OVERRUN_GRACE_S, TTFT_SLACK_FRACTION * window)
 
 
 class _PostOutputError(Exception):
@@ -220,6 +255,26 @@ def _usage_counts(usage) -> tuple[int | None, int | None, int | None]:
         if r is not None and total is not None:
             visible = max(total - r, 0)
     return total, visible, prompt
+
+
+def _cached_prompt_tokens(usage) -> int | None:
+    """Prompt tokens the engine served from its prompt cache, or None when
+    the engine does not report it. OpenAI-standard location:
+    usage.prompt_tokens_details.cached_tokens (verified on Strata 0.1.79:
+    0 on a cold prompt, 31/35 on an identical repeat). Kept separate from
+    _usage_counts so the three-value contract every caller unpacks stays
+    stable. Junk shapes yield None - the learner then falls back to its
+    plausibility cap instead of guessing."""
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("prompt_tokens_details")
+    if not isinstance(details, dict):
+        return None
+    try:
+        n = int(details.get("cached_tokens"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return n if n >= 0 else None
 
 
 def _estimate_response_tokens(obj) -> tuple[int, int]:
@@ -487,6 +542,23 @@ class Proxy:
                     if self.prober:
                         self.prober.note_request_failure(backend_id, str(e))
                     await self.router.finish(job)
+                    if (e.window_s > 0 and not e.was_idle
+                            and self.states.get(st.id) is st):
+                        # Censored-overrun learning (0.4.1 fix 3): a TTFT
+                        # watchdog kill on a WARM dispatch bounds this
+                        # backend's prefill speed from above. The kill was
+                        # information the old code threw away - the poisoned
+                        # priors never self-corrected because killed attempts
+                        # never reach record_request. Idle dispatches are
+                        # excluded: their window conflates cold load with
+                        # prefill, so a wake-slow kill must not teach a
+                        # prefill rate. prompt_tokens is the chars/4 estimate
+                        # (job.input_tokens): the engine never answered, so
+                        # its real count is unknowable - the estimate is
+                        # learner-corrected over time like every prediction.
+                        self.learner.record_overrun(backend_id,
+                                                    prompt_tokens=job.input_tokens,
+                                                    window_s=e.window_s)
                     # The job is re-queued on the next attempt and must look
                     # FRESH to the router: with the old dispatch still attached
                     # (event set, backend_id/handle pointing at the failed
@@ -544,8 +616,7 @@ class Proxy:
                 # predicted-first-token clock is the right watchdog for the
                 # connect+headers wait: a black-holed stream must fail over
                 # here, not at the global request timeout.
-                deadline = ((handle.first_token_expected_at or (t_start + DEFAULT_TTFT_S))
-                            + OVERRUN_GRACE_S)
+                deadline = _ttft_deadline(handle, t_start)
                 resp = await asyncio.wait_for(self.client.send(req, stream=True),
                                               timeout=max(deadline - time.time(), 0.1))
             else:
@@ -556,7 +627,8 @@ class Proxy:
         except asyncio.TimeoutError as e:
             raise _PreOutputError(
                 f"overrun: no response within predicted TTFT "
-                f"({deadline - t_start:.1f}s window)") from e
+                f"({deadline - t_start:.1f}s window)",
+                window_s=deadline - t_start, was_idle=was_idle) from e
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError, OSError) as e:
             raise _PreOutputError(f"connect failed: {type(e).__name__}: {e}") from e
         except httpx.TimeoutException as e:
@@ -620,7 +692,8 @@ class Proxy:
                                                or "usage" in resp_obj):
                 self._record_learning(st, job, t_start, was_idle,
                                       prompt=prompt_u, completion=total_u,
-                                      visible=vis_u if vis_u is not None else total_u)
+                                      visible=vis_u if vis_u is not None else total_u,
+                                      cached_tokens=_cached_prompt_tokens(usage))
             await self.router.finish(job)
             self.remember_session(skey, b.id)
             return ProxyResult(200, r)
@@ -644,7 +717,7 @@ class Proxy:
         # chunk. Reasoning deltas ARE generation: a thinking model emits
         # them before any visible content, and the old content-only check
         # mistook a healthy reasoning phase for a stall (false failover).
-        deadline = (handle.first_token_expected_at or (t_start + DEFAULT_TTFT_S)) + OVERRUN_GRACE_S
+        deadline = _ttft_deadline(handle, t_start)
         pending: list[str] = []
         first_line: str | None = None
         first_token_at: float | None = None
@@ -659,7 +732,8 @@ class Proxy:
                     raise _PreOutputError(
                         f"overrun: no first token within predicted TTFT "
                         f"({deadline - t_start:.1f}s window; upstream sent "
-                        f"only keep-alive/role-only lines)")
+                        f"only keep-alive/role-only lines)",
+                        window_s=deadline - t_start, was_idle=was_idle)
                 line = await asyncio.wait_for(it.__anext__(), timeout=remaining)
                 handle.last_tick = time.time()
                 if (_sse_chunk_content(line) or _sse_chunk_reasoning(line)
@@ -676,7 +750,8 @@ class Proxy:
             await resp.aclose()
             raise _PreOutputError(
                 f"overrun: no first token within predicted TTFT "
-                f"({deadline - t_start:.1f}s window)") from e
+                f"({deadline - t_start:.1f}s window)",
+                window_s=deadline - t_start, was_idle=was_idle) from e
         except StopAsyncIteration as e:
             # bind e: this used to reference an unbound name (the other
             # handlers' `as e` are gone by now), so every upstream that
@@ -723,7 +798,8 @@ class Proxy:
                     stream_usage, content_chunks, reasoning_chunks)
                 self._record_learning(st, job, t_start, was_idle, prompt=prompt,
                                       completion=total, visible=visible,
-                                      first_token_at=first_token_at)
+                                      first_token_at=first_token_at,
+                                      cached_tokens=_cached_prompt_tokens(stream_usage))
                 self.remember_session(skey, b.id)
             except (httpx.HTTPError, OSError) as e:
                 log.error("stream error from %s after output started: %s", b.id, e)
@@ -753,13 +829,16 @@ class Proxy:
     def _record_learning(self, st: BackendState, job: Job, t_start: float, was_idle: bool,
                          prompt: int | None = None, completion: int | None = None,
                          visible: int | None = None,
-                         first_token_at: float | None = None) -> None:
+                         first_token_at: float | None = None,
+                         cached_tokens: int | None = None) -> None:
         """completion = ALL generated tokens (reasoning included); visible =
         the client-visible part (None = unknown, assumed equal to completion).
         first_token_at = the first GENERATED delta (reasoning or content):
         prefill ends there and the decode window starts there, so reasoning
         time is never charged to prompt processing (§2.2 of the
-        2026-12-22 investigation)."""
+        2026-12-22 investigation). cached_tokens = engine-reported prompt-cache
+        hit (None = unreported): cache-dominated samples are excluded from
+        prefill learning (§2.3 - the s2 overprediction)."""
         if self.states.get(st.id) is not st:
             # backend deleted while this request was in flight: the DELETE
             # handler already purged its learned stats - recording now would
@@ -809,6 +888,7 @@ class Proxy:
                 seed_prefill_tps=st.backend.seed_prefill_tps,
                 seed_cold_load_s=st.backend.seed_cold_load_s,
                 visible_tokens=visible,
+                cached_tokens=cached_tokens,
             )
         except Exception:  # noqa: BLE001 - learning must never break serving
             log.exception("learning failed")
