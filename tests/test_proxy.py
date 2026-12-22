@@ -16,7 +16,8 @@ from wp.backends import InFlightHandle, Prober, State
 from wp.config import Config, Settings
 from wp.proxy import (_generated_token_counts, estimate_tokens,
                       needs_vision, predict_output_len, session_key,
-                      _sse_chunk_content, _sse_chunk_reasoning)
+                      _sse_chunk_content, _sse_chunk_finished,
+                      _sse_chunk_reasoning)
 from wp.router import Router
 from wp.stats import Learner
 
@@ -553,6 +554,20 @@ def test_sse_reasoning_detection():
         assert not _sse_chunk_content(junk)
 
 
+def test_sse_chunk_finished_junk():
+    """The watchdog's finish check runs on EVERY line until the first
+    generated delta arrives: a malformed choices shape from a buggy engine
+    must not crash the request (it is checked before content/reasoning
+    guards get a chance). Junk -> not finished; real finish -> finished."""
+    assert not _sse_chunk_finished('data: {"choices": ["x"]}')
+    assert not _sse_chunk_finished(
+        'data: {"choices": {"0": {"finish_reason": "stop"}}}')
+    assert not _sse_chunk_finished('data: {"choices": [{"delta": {}}]}')
+    assert not _sse_chunk_finished('data: {"choices": [null]}')
+    assert _sse_chunk_finished('data: {"choices": [{"finish_reason": "stop"}]}')
+    assert _sse_chunk_finished('data: {"choices": [{"finish_reason": "length"}]}')
+
+
 def test_generated_token_counts_defensive():
     """Usage metadata wins when reliable; chunk counts are the fallback;
     junk usage shapes must never corrupt the numbers."""
@@ -865,6 +880,206 @@ async def test_reasoning_then_tool_call_stream(fake_launcher, tmp_path,
     assert learned.gen_tokens_mean == pytest.approx(8)
     assert learned.out_tokens_mean == pytest.approx(2)
     await proxy.aclose()
+
+
+# ---------- tool-call stream validity + malformed SSE (compatibility
+# matrix, Phase 2/4): the client-visible stream must stay VALID, not merely
+# avoid the watchdog. Reconstruction below mimics what an OpenAI SDK client
+# does with the deltas. ----------
+
+def _iter_sse(text: str):
+    """Yield (payload|None, raw_line) for every data: line; None payload =
+    not parseable JSON (junk the engine emitted)."""
+    for ln in text.split("\n"):
+        ln = ln.strip()
+        if not ln.startswith("data:"):
+            continue
+        payload = ln[5:].strip()
+        if not payload or payload == "[DONE]":
+            yield None, ln
+            continue
+        try:
+            yield json.loads(payload), ln
+        except ValueError:
+            yield None, ln
+
+
+async def test_torn_parallel_tool_calls_relay_valid(fake_launcher, tmp_path,
+                                                    http_client):
+    """Phase 4: function names and arguments torn across SSE chunks and TWO
+    parallel tool calls with distinct indexes/ids. Waypoint must relay every
+    fragment in order - the client reconstructs the calls exactly - and the
+    fragments must count as visible output, never as reasoning."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100, "tools": True},
+    ])
+    await a.lever(http_client, tool_tearing=True, done_marker=True)
+    tools = [{"type": "function",
+              "function": {"name": n, "parameters": {"type": "object"}}}
+             for n in ("get_weather", "get_time")]
+    body = chat_body(stream=True, tools=tools,
+                     messages=[{"role": "user", "content": "%%TOOLS2%%"}])
+    res = await proxy.chat(body, {})
+    assert res.status_code == 200
+    text = (await collect(res.stream)).decode()
+    assert text.rstrip().endswith("data: [DONE]")
+    # client-side reconstruction (OpenAI SDK style)
+    names, args, ids, indexes = {}, {}, {}, set()
+    finish = None
+    for payload, _ln in _iter_sse(text):
+        if payload is None:
+            continue
+        for ch in payload.get("choices") or []:
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+            for tc in (ch.get("delta") or {}).get("tool_calls") or []:
+                i = tc.get("index", 0)
+                indexes.add(i)
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    names[i] = names.get(i, "") + fn["name"]
+                if "arguments" in fn:
+                    args[i] = args.get(i, "") + fn["arguments"]
+                if tc.get("id"):
+                    ids[i] = tc["id"]
+    assert finish == "tool_calls"
+    assert names == {0: "get_weather", 1: "get_time"}, names
+    assert args == {0: '{"city": "London"}', 1: '{"tz": "UTC"}'}, args
+    assert indexes == {0, 1}
+    assert len(ids) == 2 and all(ids.values()), "each call needs its own id"
+    assert ids[0] != ids[1]
+    # every torn fragment counted as visible output:
+    # call 0 (get_weather, 18-char args): 1 head + 2 name frags + 5 arg
+    #   frags = 8; call 1 (get_time, 13-char args): 1 + 2 + 4 = 7 -> 15
+    learned = proxy.learner.get("a")
+    assert learned.out_tokens_mean == pytest.approx(15)
+    assert learned.gen_tokens_mean == pytest.approx(15)
+    await proxy.aclose()
+
+
+async def test_legacy_function_call_stream(fake_launcher, tmp_path, http_client):
+    """Old-shape engines emit delta.function_call fragments with finish
+    reason "function_call" (no tool_calls anywhere). Regression anchor for
+    commit 1d2985d: before legacy function_call counted as visible output,
+    such a stream looked stalled to the watchdog. The relay must stay
+    byte-faithful and the fragments must count."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    await a.lever(http_client, legacy_function_call=True, done_marker=True)
+    res = await proxy.chat(
+        chat_body(stream=True,
+                  messages=[{"role": "user", "content": "weather? %%TOOL%%"}]),
+        {})
+    assert res.status_code == 200
+    assert res.backend_id == "a", "legacy tool call must not fail over"
+    text = (await collect(res.stream)).decode()
+    assert '"function_call"' in text
+    assert '"finish_reason": "function_call"' in text
+    assert '"tool_calls"' not in text
+    # 1 name chunk + 3 argument fragments = 4 visible chunks
+    learned = proxy.learner.get("a")
+    assert learned.out_tokens_mean == pytest.approx(4)
+    assert learned.gen_tokens_mean == pytest.approx(4)
+    await proxy.aclose()
+
+
+async def test_junk_lines_and_done_marker_relayed_safely(fake_launcher, tmp_path,
+                                                         http_client):
+    """Malformed/incomplete SSE frames from a buggy engine (broken JSON,
+    unknown shapes, null-content deltas, a truncated frame before the
+    terminator): relayed or ignored safely, never crash the pipeline, never
+    counted as tokens, and the [DONE] marker passes through."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    await a.lever(http_client, junk_lines=True, done_marker=True)
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    assert res.backend_id == "a"
+    text = (await collect(res.stream)).decode()
+    assert "data: {not json" in text, "junk must be relayed untouched"
+    assert '{"truncated": true' in text
+    assert text.rstrip().endswith("data: [DONE]")
+    # junk frames changed nothing about the accounting
+    learned = proxy.learner.get("a")
+    expected = len(("lorem ipsum " * 32).split(" "))
+    assert learned.out_tokens_mean == pytest.approx(expected)
+    assert learned.gen_tokens_mean == pytest.approx(expected)
+    assert states["a"].active == []
+    await proxy.aclose()
+
+
+# ---------- non-stream usage accounting ----------
+
+async def test_nonstream_without_usage_keeps_token_accounting(fake_launcher,
+                                                              tmp_path,
+                                                              http_client):
+    """Accounting audit (compatibility matrix, Phase 3): engines that omit
+    `usage` on non-stream responses. Before the fix, completion was unknown
+    -> zero output tokens recorded AND the whole wall time charged to
+    prefill (decode window collapsed to the 1 ms floor), poisoning
+    prefill_tps. The response text must be estimated (chars/4, the same
+    heuristic used for prompts) so totals and the time split stay sane."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100,
+         "seed_prefill_tps": 1000},
+    ])
+    await a.lever(http_client, no_usage_nonstream=True)
+    res = await proxy.chat(chat_body(), {})     # non-stream, 32 fake tokens
+    assert res.status_code == 200
+    learned = proxy.learner.get("a")
+    assert learned.total_tokens_out > 0, "output tokens lost without usage"
+    assert learned.gen_tokens_mean > 0
+    assert learned.out_tokens_mean > 0
+    # decode window must not have collapsed: a measured decode rate exists
+    assert learned.decode_tps > 0
+    await proxy.aclose()
+
+
+def test_estimate_response_tokens_shapes():
+    """Unit: the non-stream estimator reads message.content (visible),
+    message.reasoning_content (generated-only), tool_calls / legacy
+    function_call fragments (generated) - and tolerates junk shapes."""
+    from wp.proxy import _estimate_response_tokens
+    # plain text: 40 chars -> 10 tokens visible
+    obj = {"choices": [{"message": {"role": "assistant",
+                                    "content": "a" * 40}}]}
+    assert _estimate_response_tokens(obj) == (10, 10)
+    # reasoning adds to the total only: 20 chars -> 5 generated-only
+    obj["choices"][0]["message"]["reasoning_content"] = "b" * 20
+    assert _estimate_response_tokens(obj) == (15, 10)
+    # Ollama/vLLM non-stream shape names the field `reasoning` instead
+    # (docs.ollama.com openai-chat-completions; vLLM reasoning outputs).
+    # The stream normaliser already accepts both names; the estimator
+    # must not silently drop one.
+    obj = {"choices": [{"message": {"role": "assistant",
+                                    "content": "a" * 40,
+                                    "reasoning": "b" * 20}}]}
+    assert _estimate_response_tokens(obj) == (15, 10)
+    # tool-call name + arguments count as generated
+    obj = {"choices": [{"message": {
+        "content": "",
+        "tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                        "function": {"name": "get_weather",
+                                     "arguments": '{"city": "London"}'}}]}}]}
+    total, vis = _estimate_response_tokens(obj)
+    assert vis == 0 and total == 11 // 4 + 18 // 4
+    # legacy function_call shape
+    obj = {"choices": [{"message": {
+        "content": "", "function_call": {"name": "f", "arguments": "x" * 8}}}]}
+    assert _estimate_response_tokens(obj) == (8 // 4, 0)
+    # junk shapes never raise
+    for junk in (None, [], {}, {"choices": "x"}, {"choices": [None]},
+                 {"choices": [{"message": None}]},
+                 {"choices": [{"message": {"content": None,
+                                           "tool_calls": "x"}}]}):
+        t, v = _estimate_response_tokens(junk)
+        assert t >= 0 and v >= 0
 
 
 # ---------- stickiness ----------

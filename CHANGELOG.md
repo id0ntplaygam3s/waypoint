@@ -33,6 +33,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
 - **Legacy `function_call` deltas count as visible output.** Engines still
   emitting the pre-tools OpenAI shape (`delta.function_call`) no longer
   look stalled during a tool call, matching `tool_calls` handling.
+- **Watchdog no longer crashes on malformed SSE frames.** `_sse_chunk_finished`
+  (run on every line before the first generated delta) now tolerates junk
+  `choices` shapes instead of raising `AttributeError` and killing the stream
+  task. Regression: `test_sse_chunk_finished_junk` + end-to-end
+  `test_junk_lines_and_done_marker_relayed_safely`.
+- **Non-stream responses without `usage` keep token accounting.** Previously
+  completion was unknown, so zero output tokens were recorded and the whole
+  wall time was charged to prefill (collapsing the decode window). A
+  chars/4 estimator (`_estimate_response_tokens`) now fills the gap - but
+  only when the engine sent no usage. `content` counts as visible;
+  reasoning (`reasoning_content` or `reasoning`), tool-call names/arguments
+  and the legacy `function_call` shape count as generated-only. Regression:
+  `test_nonstream_without_usage_keeps_token_accounting`,
+  `test_estimate_response_tokens_shapes`.
+- **Non-stream estimator accepts both reasoning field names.** The stream
+  normaliser already recognised `reasoning_content` and `reasoning` (vLLM /
+  Ollama conventions); the estimator now mirrors that instead of silently
+  under-counting `reasoning`-shaped bodies.
+
+### Added (compatibility work)
+
+- Backend compatibility matrix investigation (2026-12-22): live wire-shape
+  verification of both production Strata engines (reasoning fields, usage
+  incl. `reasoning_tokens` split, streamed + non-stream tool calls, vision,
+  `[DONE]`), protocol-level fixtures for torn parallel tool calls, legacy
+  `function_call` streams and junk SSE lines, and fake-backend levers
+  (`tool_tearing`, `legacy_function_call`, `done_marker`, `junk_lines`,
+  `no_usage_nonstream`). Ollama/vLLM/SGLang/LM Studio rows are
+  documentation-based; vanilla llama.cpp live verification blocked by GPU
+  contention (see investigation report).
 
 ### Added
 

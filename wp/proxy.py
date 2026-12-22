@@ -217,6 +217,49 @@ def _usage_counts(usage) -> tuple[int | None, int | None, int | None]:
     return total, visible, prompt
 
 
+def _estimate_response_tokens(obj) -> tuple[int, int]:
+    """(total_generated, visible) estimated from a parsed non-stream chat
+    completion body, for engines that omit `usage` there. Same chars/4
+    heuristic as prompt estimation: message.content is the visible part;
+    message.reasoning_content (thinking engines), tool-call names/arguments
+    and the legacy function_call shape are generated but not visible.
+    Junk shapes yield (0, 0) - the caller keeps its unknown-usage path."""
+    if not isinstance(obj, dict):
+        return 0, 0
+    choices = obj.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return 0, 0
+    ch = choices[0]
+    if not isinstance(ch, dict):
+        return 0, 0
+    msg = ch.get("message")
+    if not isinstance(msg, dict):
+        return 0, 0
+
+    def _n(v) -> int:
+        return len(v) // 4 if isinstance(v, str) else 0
+
+    visible = _n(msg.get("content"))
+    # reasoning field name varies by engine: reasoning_content (Strata,
+    # DeepSeek, llama.cpp deepseek format) vs reasoning (Ollama, vLLM).
+    # The stream normaliser (_sse_line_info) accepts both; mirror that
+    # here so a thinking engine's non-stream body is not under-counted.
+    reasoning = msg.get("reasoning_content")
+    if not isinstance(reasoning, str):
+        reasoning = msg.get("reasoning")
+    total = visible + _n(reasoning)
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                fn = tc["function"]
+                total += _n(fn.get("name")) + _n(fn.get("arguments"))
+    fc = msg.get("function_call")
+    if isinstance(fc, dict):
+        total += _n(fc.get("name")) + _n(fc.get("arguments"))
+    return total, visible
+
+
 def _generated_token_counts(usage: dict | None, content_chunks: int,
                             reasoning_chunks: int) -> tuple[int, int, int | None]:
     """(total_generated, visible, prompt|None) for learning from a stream.
@@ -240,7 +283,10 @@ def _generated_token_counts(usage: dict | None, content_chunks: int,
 
 
 def _sse_chunk_finished(line: str) -> bool:
-    """True for the terminal chunk carrying a finish_reason (even if empty)."""
+    """True for the terminal chunk carrying a finish_reason (even if empty).
+    Junk-tolerant like the rest of the normaliser: this runs on every line
+    before the first generated delta, so a malformed engine frame must not
+    crash the watchdog loop."""
     if not line.startswith("data:"):
         return False
     data = line[5:].strip()
@@ -250,8 +296,13 @@ def _sse_chunk_finished(line: str) -> bool:
         obj = json.loads(data)
     except ValueError:
         return False
-    for ch in obj.get("choices") or []:
-        if ch.get("finish_reason"):
+    if not isinstance(obj, dict):
+        return False
+    choices = obj.get("choices")
+    if not isinstance(choices, list):
+        return False
+    for ch in choices:
+        if isinstance(ch, dict) and ch.get("finish_reason"):
             return True
     return False
 
@@ -513,14 +564,23 @@ class Proxy:
             r = await resp.aread()
             await resp.aclose()
             try:
-                usage = (json.loads(r).get("usage") or {})
+                resp_obj = json.loads(r)
             except Exception:  # noqa: BLE001
-                usage = {}
+                resp_obj = {}
+            usage = ((resp_obj.get("usage") or {})
+                     if isinstance(resp_obj, dict) else {})
             # usage.completion_tokens counts ALL generated tokens (reasoning
             # included); the reasoning split comes from the details object
             # when the engine reports it. No usage / no split: the completion
             # count is all we have (old semantics: it fed the length means).
             total_u, vis_u, prompt_u = _usage_counts(usage)
+            if total_u is None:
+                # engines that omit usage on non-stream responses: estimate
+                # from the response text (chars/4) instead of recording zero
+                # tokens and charging the whole wall time to prefill.
+                est_total, est_vis = _estimate_response_tokens(resp_obj)
+                if est_total > 0:
+                    total_u, vis_u = est_total, est_vis
             self._record_learning(st, job, t_start, was_idle,
                                   prompt=prompt_u, completion=total_u,
                                   visible=vis_u if vis_u is not None else total_u)
