@@ -3,6 +3,14 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.3.2 — 2026-12-22
+
+### Changed
+
+- Dashboard: the "Recent routing decisions" table now shows the newest 25
+  rows with a "Show all N decisions" button underneath to expand (and
+  collapse back). The retained log itself is unchanged.
+
 ## 0.3.1 — 2026-12-22
 
 Live-fleet bugfix release: three defects found in production (a stuck queue,
