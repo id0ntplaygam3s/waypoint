@@ -58,43 +58,62 @@ class Learner:
     def __init__(self, db_path: str, alpha: float = 0.2):
         self.alpha = alpha
         self.db = sqlite3.connect(db_path, check_same_thread=False)
-        self.db.execute("CREATE TABLE IF NOT EXISTS stats ("
-                        "backend_id TEXT PRIMARY KEY, "
-                        "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
-                        "out_mean REAL, out_var REAL, n INTEGER, "
-                        "total_requests INTEGER, total_tokens_out INTEGER, "
-                        "last_seen REAL, n_cold_obs INTEGER, "
-                        "gen_mean REAL, n_decode_obs INTEGER, "
-                        "n_prefill_obs INTEGER)")
-        # migration: databases written before gen_mean existed keep every
-        # learned value; the new column is backfilled from the visible-output
-        # mean (a lower bound - total generated >= visible - so ETAs stay sane
-        # until total-scale samples arrive). No sample is ever dropped.
-        cols = {r[1] for r in self.db.execute("PRAGMA table_info(stats)")}
-        if "gen_mean" not in cols:
-            self.db.execute("ALTER TABLE stats ADD COLUMN gen_mean REAL DEFAULT 0")
-            self.db.execute("UPDATE stats SET gen_mean = out_mean")
-        # migration: databases written before the per-metric decode counter
-        # existed fed every sample into the decode EWMA, so their EWMA
-        # position is the full sample count - except rows that never learned
-        # a rate (decode_tps still 0, e.g. all-sub-floor traffic), which
-        # start from scratch so the first real sample is treated as first.
-        if "n_decode_obs" not in cols:
-            self.db.execute("ALTER TABLE stats ADD COLUMN "
-                            "n_decode_obs INTEGER DEFAULT 0")
-            self.db.execute("UPDATE stats SET n_decode_obs = "
-                            "CASE WHEN decode_tps > 0 THEN n ELSE 0 END")
-        # migration: same per-metric treatment for the prefill EWMA - rows
-        # that learned a prefill rate sit at their sample-count position;
-        # rows that never learned one (prefill_tps still 0, e.g. all-tiny
-        # prompts) start from scratch so the first real sample blends with
-        # the seed instead of diluting against 0.
-        if "n_prefill_obs" not in cols:
-            self.db.execute("ALTER TABLE stats ADD COLUMN "
-                            "n_prefill_obs INTEGER DEFAULT 0")
-            self.db.execute("UPDATE stats SET n_prefill_obs = "
-                            "CASE WHEN prefill_tps > 0 THEN n ELSE 0 END")
-        self.db.commit()
+        # The create+migrate block below must be all-or-nothing. SQLite DDL
+        # is transactional, but Python's sqlite3 only opens implicit
+        # transactions for DML - each ALTER TABLE would autocommit, and a
+        # crash between an ALTER and its backfill UPDATE would leave the
+        # column present-but-unbackfilled forever (the `if col not in
+        # cols` guard then skips the fix and the rows keep DEFAULT 0
+        # instead of the backfilled value). One explicit transaction makes
+        # the whole migration atomic; afterwards the legacy implicit-DML
+        # mode is restored for the rest of the class.
+        self.db.isolation_level = None
+        try:
+            self.db.execute("BEGIN")
+            self.db.execute("CREATE TABLE IF NOT EXISTS stats ("
+                            "backend_id TEXT PRIMARY KEY, "
+                            "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                            "out_mean REAL, out_var REAL, n INTEGER, "
+                            "total_requests INTEGER, total_tokens_out INTEGER, "
+                            "last_seen REAL, n_cold_obs INTEGER, "
+                            "gen_mean REAL, n_decode_obs INTEGER, "
+                            "n_prefill_obs INTEGER)")
+            # migration: databases written before gen_mean existed keep every
+            # learned value; the new column is backfilled from the visible-output
+            # mean (a lower bound - total generated >= visible - so ETAs stay sane
+            # until total-scale samples arrive). No sample is ever dropped.
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(stats)")}
+            if "gen_mean" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN gen_mean REAL DEFAULT 0")
+                self.db.execute("UPDATE stats SET gen_mean = out_mean")
+            # migration: databases written before the per-metric decode counter
+            # existed fed every sample into the decode EWMA, so their EWMA
+            # position is the full sample count - except rows that never learned
+            # a rate (decode_tps still 0, e.g. all-sub-floor traffic), which
+            # start from scratch so the first real sample is treated as first.
+            if "n_decode_obs" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_decode_obs INTEGER DEFAULT 0")
+                self.db.execute("UPDATE stats SET n_decode_obs = "
+                                "CASE WHEN decode_tps > 0 THEN n ELSE 0 END")
+            # migration: same per-metric treatment for the prefill EWMA - rows
+            # that learned a prefill rate sit at their sample-count position;
+            # rows that never learned one (prefill_tps still 0, e.g. all-tiny
+            # prompts) start from scratch so the first real sample blends with
+            # the seed instead of diluting against 0.
+            if "n_prefill_obs" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_prefill_obs INTEGER DEFAULT 0")
+                self.db.execute("UPDATE stats SET n_prefill_obs = "
+                                "CASE WHEN prefill_tps > 0 THEN n ELSE 0 END")
+            self.db.execute("COMMIT")
+        except BaseException:
+            try:
+                self.db.execute("ROLLBACK")
+            except Exception:   # noqa: BLE001 - no transaction to roll back
+                pass
+            raise
+        self.db.isolation_level = ""
         self._cache: dict[str, BackendStats] = {}
         # column order MUST match BackendStats field order (dataclass is positional)
         for row in self.db.execute("SELECT backend_id, decode_tps, prefill_tps, cold_load_s, "

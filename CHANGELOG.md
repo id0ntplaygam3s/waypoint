@@ -155,6 +155,68 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   `test_tiny_prefill_sample_does_not_consume_first_slot`,
   `test_prefill_counter_backfill_on_legacy_db`.
 
+Final-review round (independent pre-deployment audit - eight more
+confirmed bugs, each reproduced before fixing):
+
+- **A keep-alive storm can no longer hold a request past its TTFT
+  deadline.** The phase-1 watchdog waited on a single `wait_for` covering
+  the whole first-output window; an upstream that dribbles SSE comments /
+  keep-alive lines wakes the waiter on every line, so a genuine hang
+  behind a chatty keep-alive could sit past the deadline without ever
+  tripping. The deadline is now re-checked before every wait, and a
+  pre-output failure takes the same failover path as a timeout (the
+  `_PreOutputError` teardown closes the upstream cleanly). Regression:
+  `test_keepalive_storm_trips_ttft_watchdog`.
+- **A junk HTTP 200 body is relayed to the client but no longer taught to
+  the learner.** A 200 whose body is not a chat-completions object (HTML
+  error page, proxy captive portal, binary junk) used to feed its "token
+  counts" into the EWMA. Learning now requires a dict with `choices` or
+  `usage`; the body itself is still relayed untouched. Regression:
+  `test_junk_200_body_is_relayed_but_not_learned`.
+- **The zombie reaper spares a stream that is still ticking.** The reaper
+  aged in-flight handles from dispatch time only, so a legitimately long
+  generation (past `request_timeout_s`) could be reaped mid-stream while
+  bytes were still flowing. Handles now carry a `last_tick` updated per
+  generated chunk (both before and during the relay); the reaper ages
+  from the last tick and still reaps true orphans (never ticked) after
+  `request_timeout_s + 60`. Regression:
+  `test_reaper_spares_a_stream_that_is_still_ticking`.
+- **Dispatching to a backend deleted mid-request is a clean 502, not a
+  crash.** `Router.submit()` indexed the state map directly; a DELETE
+  between dispatch and submit resumed the retry loop into a `KeyError`.
+  `submit()` now raises `RuntimeError` when the backend vanished, which
+  the existing chat() handler turns into a clean 502 exhausted-retries.
+  Regression: `test_submit_after_backend_removed_raises_runtime_error`.
+- **The stats schema migration is atomic.** Python's `sqlite3` autocommits
+  DDL outside an explicit transaction: a crash between an `ALTER TABLE`
+  and its backfill `UPDATE` left the column present-but-unbackfilled, and
+  the `if column not in cols` guard then skipped the fix on every later
+  open (rows kept `DEFAULT 0` instead of the backfilled value). Create +
+  migrate now run inside one explicit transaction; a mid-migration crash
+  leaves the legacy DB completely untouched. Regression:
+  `test_migration_is_atomic_on_crash_midway`.
+- **Huge integer literals are rejected at the config door.** JSON parses
+  a 309+ digit integer as an exact `int`; `math.isfinite()` on it raises
+  `OverflowError`, which escaped the coercion door as a raw traceback at
+  startup and a bare 500 on the admin routes instead of the promised
+  field-named 400. Regression:
+  `test_huge_integer_literal_rejected_as_finite_violation`.
+- **A `null` in the settings block means "unset", like a backend's auto
+  fields.** It used to skip validation entirely and land in runtime
+  consumers (`probe_interval_s=None` wedges the prober pace,
+  `default_model=None` breaks alias resolution). Regression:
+  `test_null_settings_field_falls_back_to_default`.
+- **The config file's own structure is validated at the door.**
+  `"settings": null`, `"backends": 5`, a JSON list at the top level, a
+  string backend entry, or a backend entry with a required field
+  (`id`/`name`/`base_url`) missing or nulled all escaped
+  `Config.from_dict` as raw `AttributeError`/`TypeError` tracebacks -
+  startup refused with no readable reason, admin routes a bare 500.
+  Each is now a located `ValueError` ("Config.backends[0]: expected an
+  object, got str"); `null` for `settings`/`backends` means "unset" and
+  loads the defaults, consistent with the backend auto-field policy.
+  Regression: `test_hostile_top_level_config_gets_named_value_error`.
+
 ### Added (compatibility work)
 
 - Backend compatibility matrix investigation (2026-12-22): live wire-shape

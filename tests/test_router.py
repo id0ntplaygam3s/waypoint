@@ -336,6 +336,41 @@ async def test_reaper_detaches_zombie_handles(tmp_path):
     assert not fresh.done and fresh in states["a"].active
 
 
+async def test_reaper_spares_a_stream_that_is_still_ticking(tmp_path):
+    """Regression (final review N5): the reaper aged handles from dispatch
+    time, so a healthy stream running longer than request_timeout_s +
+    margin (httpx bounds idle gaps, not total stream time) had its slot
+    freed mid-flight -> phantom slot -> oversubscription. Age from the
+    last tick instead: a ticking handle survives, a silent one is reaped."""
+    states = {"a": _loaded(mk_state("a", seed_decode_tps=100))}
+    r = mk_router(states, tmp_path)
+    live = InFlightHandle("live", time.time() - 99_999, 5.0)
+    live.last_tick = time.time() - 1.0            # still producing chunks
+    silent = InFlightHandle("silent", time.time() - 99_999, 5.0)
+    states["a"].active.extend([live, silent])
+    await r.on_event("state_change")
+    assert not live.done and live in states["a"].active, \
+        "a ticking stream was reaped mid-flight"
+    assert silent.done and silent not in states["a"].active
+
+
+async def test_submit_after_backend_removed_raises_runtime_error(tmp_path):
+    """Regression (final review N3): an admin DELETE landing between
+    dispatch and the waiter's resume made submit() index states directly -
+    KeyError escaped past chat()'s (TimeoutError, RuntimeError) guard as a
+    bare 500. A vanished backend must surface as RuntimeError (clean 502),
+    mirroring the cancelled-dispatch verdict."""
+    states = {"a": _loaded(mk_state("a"))}
+    r = mk_router(states, tmp_path)
+    job = mk_job("j")
+    job.backend_id = "a"
+    job.handle = InFlightHandle("j", time.time(), 5.0)
+    job._event.set()                    # dispatched; resume window open
+    states.clear()                      # admin DELETE /admin/api/backends/a
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(r.submit(job), timeout=2.0)
+
+
 # ---------- anti-starvation aging ----------
 
 def test_aging_shrinks_priority_of_waiters(tmp_path):

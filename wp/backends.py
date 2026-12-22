@@ -123,6 +123,11 @@ class InFlightHandle:
         self.first_token_at: float | None = None
         self.tokens_out: int = 0
         self.done: bool = False
+        # last sign of life: the proxy ticks this on every chunk it reads.
+        # The zombie reaper ages handles from here, so a stream that is still
+        # producing output is never mistaken for an orphan - httpx bounds
+        # idle gaps, not total stream time.
+        self.last_tick: float | None = None
 
 
 class Prober:

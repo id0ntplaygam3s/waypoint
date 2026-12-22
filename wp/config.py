@@ -110,8 +110,16 @@ def _coerce_field(obj, name: str, val):
         # float() accepts "inf"/"nan"/"1e400" and JSON parses bare
         # NaN/Infinity literals - all poison ETA math downstream (age < nan
         # is always False; an Infinity seed reads as infinitely fast
-        # forever). Same door policy as _check_chat_shape.
-        if not math.isfinite(val):
+        # forever). Same door policy as _check_chat_shape. A huge INT
+        # literal (309+ digits - json parses it as an exact int, not a
+        # float) overflows isfinite() itself: just as unusable, and the
+        # door must still say ValueError naming the field, not let
+        # OverflowError escape as a raw traceback / bare 500.
+        try:
+            ok = math.isfinite(val)
+        except OverflowError:
+            ok = False
+        if not ok:
             raise ValueError(f"{type(obj).__name__}.{name}: expected a "
                              f"finite number, got {val!r}")
     elif want is list:
@@ -299,15 +307,50 @@ class Config:
 
     @staticmethod
     def from_dict(raw: dict[str, Any]) -> "Config":
-        s_raw = raw.get("settings", {})
-        settings = Settings(**{k: v for k, v in s_raw.items() if k in Settings.__dataclass_fields__})
+        # Door contract, same policy as _coerce_field: a hand-edited
+        # config.json must fail with a named ValueError - a readable
+        # reason at load, a clean 400 on the admin routes - never a raw
+        # AttributeError/TypeError traceback from a structure assumption
+        # ("settings": null, "backends": 5, a JSON list at the top level
+        # and a string backend entry all used to escape as tracebacks).
+        if not isinstance(raw, dict):
+            raise ValueError(f"Config: expected a JSON object, got "
+                             f"{type(raw).__name__}")
+        s_raw = raw.get("settings")
+        if s_raw is None:
+            s_raw = {}                     # absent/null = unset, use defaults
+        if not isinstance(s_raw, dict):
+            raise ValueError(f"Config.settings: expected an object, got "
+                             f"{type(s_raw).__name__}")
+        # null = "unset, use the default" - same as for a backend's auto
+        # fields below. No Settings field accepts null (every one has a
+        # real default) and _coerce_field_types skips None, so an
+        # unfiltered null would sail through the door into runtime
+        # consumers: probe_interval_s=None wedges the prober's pace,
+        # default_model=None breaks alias resolution far from the typo.
+        settings = Settings(**{k: v for k, v in s_raw.items()
+                               if k in Settings.__dataclass_fields__
+                               and v is not None})
         backends = []
-        for b in raw.get("backends", []):
+        b_raw = raw.get("backends")
+        if b_raw is None:
+            b_raw = []                     # absent/null = no backends yet
+        if not isinstance(b_raw, list):
+            raise ValueError(f"Config.backends: expected a list, got "
+                             f"{type(b_raw).__name__}")
+        for i, b in enumerate(b_raw):
+            if not isinstance(b, dict):
+                raise ValueError(f"Config.backends[{i}]: expected an "
+                                 f"object, got {type(b).__name__}")
             # A key present in the file is MANUAL; a key absent (or null) is
             # auto - detection may fill it, the default is the last resort.
             known = {k: v for k, v in b.items()
                      if k in Backend.__dataclass_fields__ and v is not None}
-            be = Backend(**known)
+            try:
+                be = Backend(**known)
+            except TypeError as e:
+                # a required field (id/name/base_url) missing or nulled
+                raise ValueError(f"Config.backends[{i}]: {e}") from None
             be._explicit = set(known.keys())
             backends.append(be)
         return Config(settings=settings, backends=backends)
