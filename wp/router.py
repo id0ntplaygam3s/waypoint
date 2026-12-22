@@ -23,6 +23,7 @@ best backend with a free slot right now.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -30,6 +31,8 @@ from dataclasses import dataclass, field
 from .backends import BackendState, InFlightHandle, State
 from .config import Config
 from .stats import Learner
+
+log = logging.getLogger("waypoint.router")
 
 INF = float("inf")
 
@@ -235,7 +238,7 @@ class Router:
                 if job in self.waiting:
                     self.waiting.remove(job)
                 elif job.backend_id and job.handle and not job.handle.done:
-                    self._detach_handle(job)
+                    self.release_slot(job)
             raise
         finally:
             if timer is not None:
@@ -280,6 +283,7 @@ class Router:
         while True:
             dispatched = False
             async with self._lock:
+                self._reap_zombies()
                 if not self.waiting:
                     return
                 # sort by priority (aging-adjusted ETA)
@@ -348,7 +352,7 @@ class Router:
             st = self.states.get(job.backend_id)
             if st is not None:
                 st.last_busy = time.time()   # engine idle timer restarts on output
-            self._detach_handle(job)
+            self.release_slot(job)
             await self._stamp_actual(job)
         await self.on_event("slot_freed")
 
@@ -364,17 +368,46 @@ class Router:
                         d["ttft_s"] = round(job.handle.first_token_at - d["ts"], 2)
                     break
 
-    def _detach_handle(self, job: Job) -> None:
-        """Release a dispatched-but-unfinished job's slot. Tolerates the
-        backend having been hot-removed (admin DELETE) from states mid-flight:
-        a dead bookkeeping reference must never stall the dispatch queue."""
-        job.handle.done = True
-        st = self.states.get(job.backend_id)
-        if st is not None:
-            try:
-                st.active.remove(job.handle)
-            except ValueError:
-                pass
+    def release_slot(self, job: Job) -> None:
+        """Synchronously free the slot a dispatched job holds. Idempotent and
+        safe from ANY context: cancellation can interrupt an await, so a
+        teardown path that must not lose the slot (stream closing under a
+        client disconnect) releases first, then calls finish() for the async
+        bookkeeping. Tolerates the backend having been hot-removed (admin
+        DELETE) from states mid-flight: a dead bookkeeping reference must
+        never stall the dispatch queue."""
+        if job.backend_id and job.handle:
+            job.handle.done = True
+            st = self.states.get(job.backend_id)
+            if st is not None:
+                try:
+                    st.active.remove(job.handle)
+                except ValueError:
+                    pass
+
+    def _reap_zombies(self) -> None:
+        """Detach in-flight handles whose request must already be dead.
+
+        Every teardown path releases its slot; if one ever misses it (a task
+        cancelled between awaits, a stream generator garbage-collected before
+        it was ever iterated), the orphaned handle keeps the box "full"
+        forever - active=1 on an idle machine, and the whole dispatch queue
+        deadlocks behind the phantom (the live 0.3.0 incident).
+        request_timeout_s is the upstream ceiling (httpx kills stalled
+        streams), so a handle older than that plus a margin cannot belong to
+        a live request. Every pump pass sweeps: each arrival, completion or
+        state change triggers it.
+        """
+        limit_s = self.config.settings.request_timeout_s + 60.0
+        now = time.time()
+        for bid, st in self.states.items():
+            for h in [h for h in st.active if not h.done]:
+                age_s = now - h.dispatched_at
+                if age_s > limit_s:
+                    st.active.remove(h)
+                    h.done = True
+                    log.warning("reaped zombie handle %s on %s: alive %.0fs "
+                                "> %.0fs limit", h.rid, bid, age_s, limit_s)
 
     @staticmethod
     def _dispatch_reason(job: Job, br: EtaBreakdown) -> str:

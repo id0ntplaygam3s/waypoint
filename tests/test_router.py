@@ -288,6 +288,21 @@ async def test_young_job_keeps_waiting_for_best_machine(tmp_path):
     assert r.waiting == []
 
 
+async def test_reaper_detaches_zombie_handles(tmp_path):
+    """Handles older than request_timeout_s + margin cannot belong to a live
+    request: every pump pass must detach them, or one leaked handle
+    deadlocks the whole queue behind a phantom slot (the live 0.3.0
+    incident)."""
+    states = {"a": _loaded(mk_state("a", seed_decode_tps=100))}
+    r = mk_router(states, tmp_path)
+    zombie = InFlightHandle("zombie", time.time() - 99_999, 5.0)
+    fresh = InFlightHandle("fresh", time.time(), 5.0)
+    states["a"].active.extend([zombie, fresh])
+    await r.on_event("state_change")        # any pump pass sweeps
+    assert zombie.done and zombie not in states["a"].active
+    assert not fresh.done and fresh in states["a"].active
+
+
 # ---------- anti-starvation aging ----------
 
 def test_aging_shrinks_priority_of_waiters(tmp_path):
@@ -360,7 +375,7 @@ async def test_finish_tolerates_removed_backend(tmp_path):
     assert bid2 == "b", "queue must keep flowing after a hot-remove"
 
 
-def test_detach_handle_tolerates_removed_backend(tmp_path):
+def test_release_slot_tolerates_removed_backend(tmp_path):
     """The cancel/timeout cleanup path shares finish()'s bookkeeping; it too
     must survive the backend disappearing."""
     a = _loaded(mk_state("a", slots=1))
@@ -371,7 +386,7 @@ def test_detach_handle_tolerates_removed_backend(tmp_path):
     job.backend_id = "a"
     job.handle = handle
     r.states.pop("a")                      # hot-removed mid-flight
-    r._detach_handle(job)                  # must not raise
+    r.release_slot(job)                    # must not raise
     assert handle.done
 
 

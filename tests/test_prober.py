@@ -149,15 +149,20 @@ async def test_state_change_callback_async_is_awaited(fake_launcher):
 
 
 async def test_disabled_backend_not_probed(fake_launcher):
+    """Disabled backends are never polled, and report 'disabled' instead of
+    keeping their last live state (a box switched off while unhealthy would
+    otherwise stay red 'offline' forever)."""
     h = fake_launcher()
     st = _mk(h.base_url)
+    st.state = State.OFFLINE               # stale state from before the switch-off
     st.backend.enabled = False
     p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2)
     p.start()
     try:
         await asyncio.sleep(0.4)
-        assert st.state == State.UNKNOWN
+        assert st.state == State.DISABLED, "disabled must be reported, not the last live state"
         assert st.failures == 0
+        assert h.engine.health_hits == 0, "disabled backend must not be polled"
     finally:
         await p.stop()
 

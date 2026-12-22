@@ -289,8 +289,19 @@ class Proxy:
                     if self.prober:
                         self.prober.note_request_failure(backend_id, str(e))
                     await self.router.finish(job)
-                    log.warning("backend %s pre-output failure (%s); retry %d/%d",
-                                backend_id, last_err, attempt + 1, MAX_RETRIES)
+                    # The job is re-queued on the next attempt and must look
+                    # FRESH to the router: with the old dispatch still attached
+                    # (event set, backend_id/handle pointing at the failed
+                    # attempt), submit() returns instantly with the SAME
+                    # backend and a handle whose TTFT deadline already passed -
+                    # instant watchdog overrun, no failover, 502 (the live
+                    # 03:05 cascade). finish() above needs the old values, so
+                    # clear them only afterwards.
+                    job._event.clear()
+                    job.backend_id = None
+                    job.handle = None
+                    log.warning("backend %s pre-output failure (%s); attempt %d/%d",
+                                backend_id, last_err, attempt + 1, MAX_RETRIES + 1)
                     continue
                 except _PostOutputError as e:
                     await self.router.finish(job)
@@ -446,8 +457,24 @@ class Proxy:
             except (httpx.HTTPError, OSError) as e:
                 log.error("stream error from %s after output started: %s", b.id, e)
             finally:
-                await resp.aclose()
-                await self.router.finish(job)
+                # Teardown order is load-bearing (zombie-slot deadlock fix):
+                # release_slot() is synchronous - a client-disconnect
+                # cancellation lands as CancelledError at the first await
+                # below, and a handle left in st.active keeps the box "full"
+                # forever. finish() re-releases (idempotent), stamps the
+                # measured duration and re-pumps the queue. aclose() on an
+                # already-dead connection raises; it must never skip or mask
+                # the release.
+                self.router.release_slot(job)
+                try:
+                    await self.router.finish(job)
+                except Exception as e:  # noqa: BLE001 - teardown must not raise
+                    log.warning("stream teardown bookkeeping failed for %s: %s",
+                                job.rid, e)
+                try:
+                    await resp.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
 
         return ProxyResult(200, None, stream=gen())
 

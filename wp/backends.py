@@ -45,6 +45,7 @@ class State(str, Enum):
     ONLINE_IDLE = "online_idle"
     ONLINE_LOADING = "online_loading"
     OFFLINE = "offline"
+    DISABLED = "disabled"
 
 
 @dataclass
@@ -189,6 +190,10 @@ class Prober:
     async def _probe(self, backend_id: str) -> None:
         st = self.states[backend_id]
         if not st.backend.enabled:
+            # Disabled is a fact, not an inference: report it instead of
+            # leaving the last live state on the dashboard (a box switched
+            # off while unhealthy would otherwise keep showing "offline").
+            self._set_state(st, State.DISABLED)
             return
         url = st.backend.effective_health_url()
         t0 = time.time()

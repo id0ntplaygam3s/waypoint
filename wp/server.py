@@ -8,7 +8,6 @@ Auth model (approval change 8):
 """
 from __future__ import annotations
 
-import asyncio
 import hmac
 import json
 import logging
@@ -146,9 +145,17 @@ class App:
                 try:
                     async for chunk in result.stream:
                         yield chunk
-                except asyncio.CancelledError:
-                    # client disconnect: the proxy generator's finally closes upstream
-                    raise
+                finally:
+                    # The proxy generator's finally only runs when the
+                    # generator is resumed or closed - a client disconnect
+                    # cancels THIS task and would leave it suspended forever,
+                    # holding the backend slot until the router's reaper
+                    # sweeps it. Close it explicitly so the slot releases
+                    # promptly (its teardown is cancellation-proof).
+                    try:
+                        await result.stream.aclose()
+                    except Exception:  # noqa: BLE001 - teardown best-effort
+                        pass
             return StreamingResponse(wrap(), media_type="text/event-stream",
                                      headers={"cache-control": "no-cache",
                                               "x-accel-buffering": "no",
