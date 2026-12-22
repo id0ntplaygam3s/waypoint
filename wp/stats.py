@@ -14,16 +14,23 @@ from dataclasses import dataclass, field
 
 @dataclass
 class BackendStats:
-    decode_tps: float = 0.0        # EWMA tokens/sec generation
+    decode_tps: float = 0.0        # EWMA tokens/sec generation (ALL generated
+                                   # tokens, reasoning included)
     prefill_tps: float = 0.0       # EWMA tokens/sec prompt processing
     cold_load_s: float = 0.0       # EWMA seconds to load when cold
-    out_tokens_mean: float = 0.0   # EWMA predicted output length
+    out_tokens_mean: float = 0.0   # EWMA predicted VISIBLE output length
+                                   # (reasoning excluded - client-facing scale)
     out_tokens_var: float = 0.0    # EWMA variance (for risk-aware routing later)
     n_samples: int = 0
     last_seen: float = 0.0
     total_requests: int = 0
-    total_tokens_out: int = 0
+    total_tokens_out: int = 0      # cumulative ALL generated tokens
     n_cold_obs: int = 0            # cold-load observations (subset of samples)
+    # NOTE: appended fields must stay last - BackendStats is constructed
+    # positionally from the SELECT below.
+    gen_tokens_mean: float = 0.0   # EWMA predicted TOTAL generated length
+                                   # (reasoning included - the ETA scale:
+                                   # gen_tokens_mean / decode_tps)
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -43,13 +50,22 @@ class Learner:
                         "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
                         "out_mean REAL, out_var REAL, n INTEGER, "
                         "total_requests INTEGER, total_tokens_out INTEGER, "
-                        "last_seen REAL, n_cold_obs INTEGER)")
+                        "last_seen REAL, n_cold_obs INTEGER, "
+                        "gen_mean REAL)")
+        # migration: databases written before gen_mean existed keep every
+        # learned value; the new column is backfilled from the visible-output
+        # mean (a lower bound - total generated >= visible - so ETAs stay sane
+        # until total-scale samples arrive). No sample is ever dropped.
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(stats)")}
+        if "gen_mean" not in cols:
+            self.db.execute("ALTER TABLE stats ADD COLUMN gen_mean REAL DEFAULT 0")
+            self.db.execute("UPDATE stats SET gen_mean = out_mean")
         self.db.commit()
         self._cache: dict[str, BackendStats] = {}
         # column order MUST match BackendStats field order (dataclass is positional)
         for row in self.db.execute("SELECT backend_id, decode_tps, prefill_tps, cold_load_s, "
                                    "out_mean, out_var, n, last_seen, total_requests, "
-                                   "total_tokens_out, n_cold_obs FROM stats"):
+                                   "total_tokens_out, n_cold_obs, gen_mean FROM stats"):
             self._cache[row[0]] = BackendStats(*row[1:])
 
     def get(self, backend_id: str) -> BackendStats:
@@ -72,15 +88,25 @@ class Learner:
     def record_request(self, backend_id: str, prompt_tokens: int, output_tokens: int,
                        prefill_s: float, decode_s: float, cold_load_s: float | None = None,
                        seed_decode_tps: float = 0.0, seed_prefill_tps: float = 0.0,
-                       seed_cold_load_s: float = 0.0) -> None:
+                       seed_cold_load_s: float = 0.0,
+                       visible_tokens: int | None = None) -> None:
         """Record a completed request. cold_load_s=None means the model was already loaded.
-        seed_* are the config priors for this backend (0 = no prior)."""
+        seed_* are the config priors for this backend (0 = no prior).
+
+        output_tokens is ALL generated tokens (reasoning included) measured
+        over the generation window; visible_tokens is the client-visible part
+        (None = unknown, assumed equal to the total - text-only backends).
+        The split keeps thinking-model traffic from corrupting the learner:
+        decode_tps counts every generated token (reasoning time is generation,
+        not prefill), out_tokens_mean stays on the visible scale, and
+        gen_tokens_mean - the ETA scale - tracks the total."""
         st = self.get(backend_id)
         st.n_samples += 1
         st.total_requests += 1
         st.total_tokens_out += output_tokens
         st.last_seen = time.time()
         n_prior = st.n_samples - 1
+        vis = output_tokens if visible_tokens is None else max(visible_tokens, 0)
         if prefill_s > 0 and prompt_tokens > 0:
             rate = prompt_tokens / prefill_s
             if rate <= MAX_PLAUSIBLE_PREFILL_TPS:
@@ -95,10 +121,12 @@ class Learner:
             st.cold_load_s = self._ewma(st.cold_load_s, cold_load_s,
                                         st.n_cold_obs, seed_cold_load_s)
             st.n_cold_obs += 1
-        if output_tokens > 0:
-            delta = output_tokens - st.out_tokens_mean
-            st.out_tokens_mean = self._ewma(st.out_tokens_mean, output_tokens, n_prior)
+        if vis > 0:
+            delta = vis - st.out_tokens_mean
+            st.out_tokens_mean = self._ewma(st.out_tokens_mean, vis, n_prior)
             st.out_tokens_var = self._ewma(st.out_tokens_var, delta * delta, n_prior)
+        if output_tokens > 0:
+            st.gen_tokens_mean = self._ewma(st.gen_tokens_mean, output_tokens, n_prior)
         self._persist(backend_id)
 
     def record_load(self, backend_id: str, load_s: float,
@@ -130,11 +158,11 @@ class Learner:
     def _persist(self, backend_id: str) -> None:
         st = self.get(backend_id)
         self.db.execute(
-            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
              st.out_tokens_mean, st.out_tokens_var, st.n_samples,
              st.total_requests, st.total_tokens_out, st.last_seen,
-             st.n_cold_obs))
+             st.n_cold_obs, st.gen_tokens_mean))
         self.db.commit()
 
     def snapshot(self) -> dict[str, dict]:
@@ -142,6 +170,7 @@ class Learner:
                       "prefill_tps": round(s.prefill_tps, 1),
                       "cold_load_s": round(s.cold_load_s, 1),
                       "out_tokens_mean": round(s.out_tokens_mean, 1),
+                      "gen_tokens_mean": round(s.gen_tokens_mean, 1),
                       "n_samples": s.n_samples,
                       "total_requests": s.total_requests}
                 for bid, s in self._cache.items()}

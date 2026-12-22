@@ -108,8 +108,79 @@ def test_snapshot_shape(tmp_path):
     assert set(snap) == {"a"}
     row = snap["a"]
     for key in ("decode_tps", "prefill_tps", "cold_load_s",
-                 "out_tokens_mean", "n_samples", "total_requests"):
+                 "out_tokens_mean", "gen_tokens_mean",
+                 "n_samples", "total_requests"):
         assert key in row
+
+
+# ---------- reasoning-aware accounting (investigation 2026-12-22 §2.2) ----------
+
+def test_reasoning_split_accounting(tmp_path):
+    """output_tokens is ALL generated tokens (reasoning included);
+    visible_tokens is the client-visible part. decode_tps counts the total
+    over the generation window; out_tokens_mean stays visible-scale;
+    gen_tokens_mean - the ETA scale - tracks the total."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=100, output_tokens=72,
+                     prefill_s=0.05, decode_s=0.72, visible_tokens=32)
+    st = l.get("b")
+    assert st.decode_tps == pytest.approx(100.0)       # 72 tok / 0.72 s
+    assert st.prefill_tps == pytest.approx(2000.0)     # 100 tok / 0.05 s
+    assert st.out_tokens_mean == pytest.approx(32.0)   # visible scale
+    assert st.gen_tokens_mean == pytest.approx(72.0)   # total scale
+    assert st.total_tokens_out == 72
+
+
+def test_visible_tokens_default_and_junk(tmp_path):
+    """No visible split (text-only backends): total == visible. Junk visible
+    counts clamp to 0: no visible sample, totals still recorded."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=10, output_tokens=20,
+                     prefill_s=0.01, decode_s=0.2)
+    st = l.get("b")
+    assert st.out_tokens_mean == pytest.approx(20.0)
+    assert st.gen_tokens_mean == pytest.approx(20.0)
+    l.record_request("b", prompt_tokens=10, output_tokens=20,
+                     prefill_s=0.01, decode_s=0.2, visible_tokens=-5)
+    # the junk sample added no visible observation: means unmoved,
+    # sample/total counters still honest
+    assert st.out_tokens_mean == pytest.approx(20.0)
+    assert st.gen_tokens_mean == pytest.approx(20.0)
+    assert st.n_samples == 2 and st.total_tokens_out == 40
+
+
+def test_legacy_db_migrates_gen_mean(tmp_path):
+    """Stats DBs written before gen_mean existed must load unchanged:
+    ALTER + backfill from out_mean (a lower bound), every learned value
+    intact, new samples persist with the new column. No data loss."""
+    import sqlite3
+    p = str(tmp_path / "legacy.sqlite")
+    db = sqlite3.connect(p)
+    db.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+               "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+               "out_mean REAL, out_var REAL, n INTEGER, "
+               "total_requests INTEGER, total_tokens_out INTEGER, "
+               "last_seen REAL, n_cold_obs INTEGER)")
+    db.execute("INSERT INTO stats VALUES ('s2', 35.0, 100.0, 82.0, 64.0, 9.0, "
+               "4, 4, 256, 1.0, 1)")
+    db.commit()
+    db.close()
+
+    l = Learner(p)
+    st = l.get("s2")
+    assert st.decode_tps == 35.0 and st.n_samples == 4
+    assert st.out_tokens_mean == pytest.approx(64.0)
+    assert st.gen_tokens_mean == pytest.approx(64.0)   # backfilled from out_mean
+    l.record_request("s2", prompt_tokens=100, output_tokens=80,
+                     prefill_s=0.1, decode_s=1.0, visible_tokens=40)
+    l.close()
+
+    l2 = Learner(p)
+    st2 = l2.get("s2")
+    assert st2.n_samples == 5
+    assert st2.total_tokens_out == 336
+    assert st2.gen_tokens_mean > 0
+    l2.close()
 
 
 # ---------- seeds act as priors, not replaceables ----------

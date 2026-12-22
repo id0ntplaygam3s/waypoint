@@ -3,6 +3,34 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## Unreleased
+
+### Fixed
+
+- **Reasoning-aware streaming watchdog.** Backends that emit
+  `reasoning_content` deltas before any visible content (thinking models)
+  are no longer mistaken for stalls: the phase-1 watchdog treats a
+  reasoning delta as generation progress, so a thinking-heavy request is
+  not failed over mid-thought. Genuine hangs still fail over on the same
+  deadline, client disconnect/cancellation and slot cleanup are unchanged,
+  and the relay is untouched pass-through (failover only happens before
+  any line is yielded, so no visible output is ever duplicated).
+- **Reasoning-aware learning.** Thinking time is no longer charged to
+  prompt processing. The prefill window ends at the first *generated*
+  delta (reasoning or content); the decode rate counts every generated
+  token; and the learner splits visible from total output length:
+  `out_tokens_mean` stays on the visible scale while a new
+  `gen_tokens_mean` - the ETA scale, matching the all-generated
+  `decode_tps` - tracks total generated length, so reasoning-heavy
+  requests no longer under-price ETAs or pollute the prefill/decode
+  estimates. Engine-reported usage (final response or an in-stream
+  `usage` chunk) wins over the chunk-count heuristic whenever present,
+  including the `completion_tokens_details.reasoning_tokens` split.
+  The stats DB migrates in place (`ALTER TABLE ... ADD COLUMN gen_mean`,
+  backfilled from `out_mean` as a lower bound); no learned sample is
+  ever dropped. Backends without reasoning fields behave exactly as
+  before.
+
 ## 0.3.6 — 2026-12-22
 
 ### Fixed

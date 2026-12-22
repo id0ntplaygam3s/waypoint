@@ -16,6 +16,14 @@ Fault levers (for tests, via REST control API on the same port):
   POST /_lever {"unload_after": 12}       -> change idle-unload timer
   POST /_lever {"decode_tps": 40}         -> change simulated speed
   POST /_lever {"cold_load_s": 75}        -> change cold-load time
+  POST /_lever {"reasoning_tokens": 40}   -> thinking model: emit 40
+                                              reasoning_content deltas before
+                                              content (Strata/qwen4 shape)
+  POST /_lever {"reasoning_tps": 20}      -> reasoning delta rate (0=decode_tps)
+  POST /_lever {"exhausted_by_reasoning": true}
+                                          -> budget eaten by thinking: no
+                                              content, finish=length
+  POST /_lever {"usage_in_stream": true}  -> final stream chunk carries usage
   POST /_lever {"slots": 2}               -> change parallelism
   POST /_lever {"fail_next": 2}           -> fail next N requests with 500
   POST /_lever {"noise": true}            -> stream heartbeats (SSE comment +
@@ -115,6 +123,15 @@ class FakeEngine:
         self.fail_next = 0
         self.mid_stream_fail_after: int | None = None   # N chunks then abort
         self.noise = False                    # emit heartbeats before content
+        # thinking-model levers (Strata/qwen4 shape): N reasoning deltas
+        # (delta.reasoning_content) before any content, at reasoning_tps
+        # (0 = decode_tps); exhausted_by_reasoning = budget eaten by thinking
+        # (no content, finish=length); usage_in_stream = engine sends a
+        # usage object in the final stream chunk.
+        self.reasoning_tokens = 0
+        self.reasoning_tps = 0.0
+        self.exhausted_by_reasoning = False
+        self.usage_in_stream = False
         self.requests_started = 0
         self._lock = asyncio.Lock()
         self._unload_task: asyncio.Task | None = None
@@ -199,9 +216,16 @@ class FakeEngine:
                 # streaming: inflight bookkeeping is released by the generator
                 # itself (finally), so it stays visible while generating
                 return await self._stream(fin, body, prefill_s, decode_s)
-            await asyncio.sleep(prefill_s + decode_s)
+            r_tps = self.reasoning_tps if self.reasoning_tps > 0 else self.cfg.decode_tps
+            r_s = (self.reasoning_tokens / max(r_tps, 0.001)
+                   if self.reasoning_tokens else 0.0)
+            content_tokens = 0 if (self.reasoning_tokens
+                                   and self.exhausted_by_reasoning) else fin.tokens
+            await asyncio.sleep(prefill_s + decode_s + r_s)
             self._complete(fin)
-            return JSONResponse(_chat_completion(body, fin.tokens))
+            return JSONResponse(_chat_completion(
+                body, content_tokens, reasoning=self.reasoning_tokens,
+                exhausted=self.exhausted_by_reasoning))
         finally:
             if not body.get("stream"):
                 async with self._lock:
@@ -229,6 +253,26 @@ class FakeEngine:
             words = text.split(" ")
             per_tok = decode_s / max(fin.tokens, 1)
             try:
+                if self.reasoning_tokens > 0:
+                    # thinking model: reasoning deltas BEFORE any content
+                    # (verified Strata/qwen4 shape: delta.reasoning_content)
+                    per_r = 1.0 / max(self.reasoning_tps if self.reasoning_tps > 0
+                                      else self.cfg.decode_tps, 0.001)
+                    for i in range(self.reasoning_tokens):
+                        delta = {"reasoning_content": f"think{i} "}
+                        if i == 0:
+                            delta["role"] = role
+                        fin.tokens_emitted += 1
+                        yield _sse(chunk_id, delta)
+                        await asyncio.sleep(per_r)
+                    fin.tokens_emitted += 1
+                    if self.exhausted_by_reasoning:
+                        # budget eaten by thinking: no content, finish=length
+                        yield _sse(chunk_id, {}, finish="length")
+                        if self.usage_in_stream:
+                            yield _usage_sse(chunk_id, body, self.reasoning_tokens, 0)
+                        self._complete(fin)
+                        return
                 if tool_calls is not None:
                     # stream tool-call deltas (mimic OpenAI shape)
                     for i, (name, args) in enumerate(tool_calls):
@@ -255,6 +299,10 @@ class FakeEngine:
                         yield _sse(chunk_id, delta)
                         await asyncio.sleep(per_tok)
                     yield _sse(chunk_id, {}, finish="stop")
+                if self.usage_in_stream:
+                    # engines that report usage in-stream send it as a final
+                    # chunk with empty choices (OpenAI shape)
+                    yield _usage_sse(chunk_id, body, self.reasoning_tokens, fin.tokens)
                 self._complete(fin)
             except asyncio.CancelledError:
                 # client disconnected mid-stream: stop generating, record partial
@@ -336,18 +384,42 @@ def _sse(chunk_id: str, delta: dict, role: str | None = None, finish: str | None
     return f"data: {json.dumps(payload)}\n\n"
 
 
+def _usage_sse(chunk_id: str, body: dict, reasoning_tokens: int,
+               content_tokens: int) -> str:
+    """Final in-stream usage chunk (OpenAI shape: empty choices + usage).
+    completion_tokens counts ALL generated tokens, reasoning included."""
+    ptok = _count_prompt_tokens(body)
+    total = reasoning_tokens + content_tokens
+    usage = {"prompt_tokens": ptok, "completion_tokens": total,
+             "total_tokens": ptok + total}
+    if reasoning_tokens:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    payload = {"id": chunk_id, "object": "chat.completion.chunk",
+               "created": int(time.time()), "model": "fake-model",
+               "choices": [], "usage": usage}
+    return f"data: {json.dumps(payload)}\n\n"
+
+
 class _StreamAbort(Exception):
     """Internal: simulate upstream dying mid-stream."""
 
 
-def _chat_completion(body: dict, tokens: int) -> dict:
+def _chat_completion(body: dict, tokens: int, reasoning: int = 0,
+                     exhausted: bool = False) -> dict:
+    ptok = _count_prompt_tokens(body)
+    completion = tokens + reasoning
+    usage = {"prompt_tokens": ptok, "completion_tokens": completion,
+             "total_tokens": ptok + completion}
+    if reasoning:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning}
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:8]}", "object": "chat.completion",
         "created": int(time.time()), "model": body.get("model", "fake-model"),
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "lorem ipsum " * tokens},
-                     "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": _count_prompt_tokens(body), "completion_tokens": tokens,
-                  "total_tokens": _count_prompt_tokens(body) + tokens},
+        "choices": [{"index": 0,
+                     "message": {"role": "assistant",
+                                 "content": "" if exhausted else "lorem ipsum " * tokens},
+                     "finish_reason": "length" if exhausted else "stop"}],
+        "usage": usage,
     }
 
 
