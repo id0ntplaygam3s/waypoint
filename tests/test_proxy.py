@@ -348,6 +348,69 @@ async def test_stream_overrun_watchdog_fails_over(fake_launcher, tmp_path, http_
     await proxy.aclose()
 
 
+async def test_retry_waits_for_slot_instead_of_reusing_stale_dispatch(
+        fake_launcher, tmp_path, http_client):
+    """Regression (live 03:05 cascade + queue deadlock): when the best
+    backend fails pre-output and no other slot is free at that instant, the
+    retry must WAIT in the router queue and dispatch elsewhere when a slot
+    frees. The buggy version re-attached the stale dispatch (same backend,
+    already-expired TTFT handle) => instant watchdog overrun, no failover,
+    502 after attempts ~170ms apart."""
+    a = fake_launcher(decode_tps=300)
+    b = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 300},   # wins ETA first
+        {"id": "b", "handle": b, "seed_decode_tps": 100},
+    ], queue_max_wait_s=10.0)
+    await a.lever(http_client, stall=True)
+
+    # b is full: another live request holds its only slot (the live zombie
+    # condition that made the stale-dispatch path reachable in production)
+    zombie = InFlightHandle(rid="other-request", dispatched_at=time.time(),
+                            eta_total_s=60.0)
+    states["b"].active.append(zombie)
+
+    async def free_b_later():
+        await asyncio.sleep(4.0)           # after attempt 1's watchdog kill
+        zombie.done = True
+        states["b"].active.remove(zombie)
+        await proxy.router.on_event("slot_freed")
+
+    releaser = asyncio.create_task(free_b_later())
+    res = await proxy.chat(chat_body(stream=True), {})
+    await releaser
+    assert res.status_code == 200
+    assert res.backend_id == "b", "retry must fail over, not re-use the stale dispatch"
+    assert states["a"].active == [], "failed attempt must not leak its slot"
+    body = await collect(res.stream)
+    assert b"data:" in body
+    await proxy.aclose()
+
+
+async def test_stream_teardown_releases_slot_even_if_finish_fails(
+        fake_launcher, tmp_path, monkeypatch):
+    """Regression (zombie active=1): slot release must not depend on any
+    await surviving - if the async bookkeeping raises (or a disconnect
+    cancellation lands mid-teardown), the handle must already be gone from
+    st.active, or the box stays 'full' forever and the queue deadlocks."""
+    a = fake_launcher(decode_tps=20)       # slow stream: still running when we bail
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 20},
+    ])
+    res = await proxy.chat(chat_body(stream=True, max_tokens=64), {})
+    assert res.status_code == 200
+    await res.stream.__anext__()           # first token relayed: slot is held
+    assert states["a"].active, "dispatched stream must hold its slot"
+
+    async def broken_finish(job):
+        raise RuntimeError("bookkeeping exploded")
+    monkeypatch.setattr(proxy.router, "finish", broken_finish)
+
+    await res.stream.aclose()              # client walks away; must not raise
+    assert states["a"].active == [], "slot leaked: teardown lost the release"
+    await proxy.aclose()
+
+
 # ---------- NO failover AFTER output ----------
 
 async def test_midstream_abort_terminates_without_failover(fake_launcher, tmp_path,
