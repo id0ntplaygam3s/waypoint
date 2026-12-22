@@ -90,13 +90,19 @@ def needs_vision(body: dict) -> bool:
 
 
 def predict_output_len(out_means: list[float], body: dict, default: float) -> float:
-    """Predicted completion length for ETA scoring.
+    """Predicted TOTAL generated length for ETA scoring (reasoning included).
 
-    Preference order: the learned mean output length (what this fleet actually
-    produces), capped by the client's max_tokens (a hard upper bound), falling
-    back to the configured default when nothing is known. The old code trusted
-    max_tokens outright, so one client asking for 32768 tokens made every ETA
-    ~32768/decode_tps (~5 minutes) while real responses ran ~200 tokens.
+    The means passed in are gen_tokens_mean - the same scale as decode_tps
+    (all generated tokens per second) - so out_pred / decode_tps prices the
+    whole generation, thinking time included. A visible-only mean here would
+    under-price every reasoning request.
+
+    Preference order: the learned mean (what this fleet actually produces),
+    capped by the client's max_tokens (a hard upper bound - engines count
+    reasoning tokens against it), falling back to the configured default when
+    nothing is known. The old code trusted max_tokens outright, so one client
+    asking for 32768 tokens made every ETA ~32768/decode_tps (~5 minutes)
+    while real responses ran ~200 tokens.
     """
     learned = [m for m in out_means if m and m > 0]
     mean = sum(learned) / len(learned) if learned else 0.0
@@ -111,28 +117,108 @@ def predict_output_len(out_means: list[float], body: dict, default: float) -> fl
     return mean if mean > 0 else default
 
 
-def _sse_chunk_content(line: str) -> bool:
-    """True when an SSE line carries real output (text or tool-call deltas).
+def _sse_line_info(line: str) -> tuple[bool, bool, dict | None]:
+    """Parse one SSE line into (has_content_or_tools, has_reasoning, usage).
 
-    Real engines interleave keep-alive comments (": ping"), role-only chunks
-    and empty deltas with content. The old code treated the FIRST SSE line as
-    the first token and counted every "data:" line as a token, so heartbeats
-    masqueraded as TTFT and output-length samples were inflated.
+    Single parse point for the streaming pipeline. Real engines interleave
+    keep-alive comments (": ping"), role-only chunks and empty deltas with
+    content: those are NOT output and must not set TTFT nor count as tokens.
+    Thinking models (Strata/qwen4 and friends) additionally emit reasoning
+    deltas - `reasoning_content` or `reasoning` - BEFORE any visible content.
+    Reasoning IS generation: it counts as backend progress for the watchdog
+    and as generated tokens for learning, on its own scale (see
+    _generated_token_counts). `usage` is the chunk-level usage object when
+    the engine sends one in-stream (None otherwise). Junk shapes of every
+    kind are tolerated, never raised.
     """
     if not line.startswith("data:"):
-        return False
+        return False, False, None
     data = line[5:].strip()
     if not data or data == "[DONE]":
-        return False
+        return False, False, None
     try:
         obj = json.loads(data)
     except ValueError:
-        return False
+        return False, False, None
+    if not isinstance(obj, dict):
+        return False, False, None
+    has_content = has_reasoning = False
     for ch in obj.get("choices") or []:
-        delta = ch.get("delta") or {}
+        if not isinstance(ch, dict):
+            continue
+        delta = ch.get("delta")
+        if not isinstance(delta, dict):
+            continue
         if delta.get("content") or delta.get("tool_calls"):
-            return True
-    return False
+            has_content = True
+        r = delta.get("reasoning_content")
+        if not (isinstance(r, str) and r):
+            r = delta.get("reasoning")
+        if isinstance(r, str) and r:
+            has_reasoning = True
+    usage = obj.get("usage")
+    return has_content, has_reasoning, (usage if isinstance(usage, dict) else None)
+
+
+def _sse_chunk_content(line: str) -> bool:
+    """True when an SSE line carries visible output (text or tool-call deltas).
+    Reasoning deltas do NOT count: they are generated, but not client-visible.
+    """
+    return _sse_line_info(line)[0]
+
+
+def _sse_chunk_reasoning(line: str) -> bool:
+    """True when an SSE line carries a reasoning delta (thinking models)."""
+    return _sse_line_info(line)[1]
+
+
+def _usage_counts(usage) -> tuple[int | None, int | None, int | None]:
+    """(completion_total, visible, prompt) parsed from a usage dict; every
+    element None when absent or junk. completion_tokens counts ALL generated
+    tokens (reasoning included); the reasoning split comes from
+    completion_tokens_details.reasoning_tokens when the engine reports it.
+    """
+    if not isinstance(usage, dict):
+        return None, None, None
+
+    def _num(v):
+        try:
+            n = int(v)
+            return n if n >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    prompt = _num(usage.get("prompt_tokens"))
+    total = _num(usage.get("completion_tokens"))
+    visible = None
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict):
+        r = _num(details.get("reasoning_tokens"))
+        if r is not None and total is not None:
+            visible = max(total - r, 0)
+    return total, visible, prompt
+
+
+def _generated_token_counts(usage: dict | None, content_chunks: int,
+                            reasoning_chunks: int) -> tuple[int, int, int | None]:
+    """(total_generated, visible, prompt|None) for learning from a stream.
+
+    Real usage metadata wins when the engine sent it in-stream; otherwise the
+    chunk-count heuristic stands (one SSE chunk ~= one generated token,
+    counted per kind - reasoning included in the total). When usage gives a
+    total without a reasoning split, the chunk-count share scales the total
+    onto the visible scale. Everything defensive: junk usage falls back to
+    the counts.
+    """
+    total_u, vis_u, prompt = _usage_counts(usage)
+    chunk_total = content_chunks + reasoning_chunks
+    if total_u is None:
+        return chunk_total, content_chunks, prompt
+    visible = vis_u
+    if visible is None:
+        visible = (int(round(total_u * content_chunks / chunk_total))
+                   if chunk_total > 0 else total_u)
+    return total_u, min(max(visible, 0), total_u), prompt
 
 
 def _sse_chunk_finished(line: str) -> bool:
@@ -264,7 +350,10 @@ class Proxy:
         skey = session_key(body, headers)
         sticky = self.sticky_backend(skey)
 
-        out_means = [self.learner.get(st.id).out_tokens_mean for st in self.states.values()]
+        # ETA scale: TOTAL generated length (reasoning included), matching
+        # decode_tps which learns the all-generated rate. The visible-only
+        # out_tokens_mean stays a display/client-expectation figure.
+        out_means = [self.learner.get(st.id).gen_tokens_mean for st in self.states.values()]
         out_pred = predict_output_len(out_means, body,
                                       self.config.settings.output_len_default)
 
@@ -409,9 +498,14 @@ class Proxy:
                 usage = (json.loads(r).get("usage") or {})
             except Exception:  # noqa: BLE001
                 usage = {}
+            # usage.completion_tokens counts ALL generated tokens (reasoning
+            # included); the reasoning split comes from the details object
+            # when the engine reports it. No usage / no split: the completion
+            # count is all we have (old semantics: it fed the length means).
+            total_u, vis_u, prompt_u = _usage_counts(usage)
             self._record_learning(st, job, t_start, was_idle,
-                                  prompt=usage.get("prompt_tokens"),
-                                  completion=usage.get("completion_tokens"))
+                                  prompt=prompt_u, completion=total_u,
+                                  visible=vis_u if vis_u is not None else total_u)
             await self.router.finish(job)
             self.remember_session(skey, b.id)
             return ProxyResult(200, r)
@@ -428,10 +522,13 @@ class Proxy:
         b = st.backend
         it = resp.aiter_lines().__aiter__()
 
-        # ---- phase 1: eagerly get the first CONTENT-bearing SSE line ----
+        # ---- phase 1: eagerly get the first GENERATED SSE line ----
         # Keep-alive comments, role-only chunks and empty deltas are not
         # output: they must not set TTFT nor count as tokens. They are held
-        # in `pending` and relayed (in order) before the first content chunk.
+        # in `pending` and relayed (in order) before the first generated
+        # chunk. Reasoning deltas ARE generation: a thinking model emits
+        # them before any visible content, and the old content-only check
+        # mistook a healthy reasoning phase for a stall (false failover).
         deadline = (handle.first_token_expected_at or (t_start + DEFAULT_TTFT_S)) + OVERRUN_GRACE_S
         pending: list[str] = []
         first_line: str | None = None
@@ -440,7 +537,8 @@ class Proxy:
             while True:
                 line = await asyncio.wait_for(it.__anext__(),
                                               timeout=max(deadline - time.time(), 0.1))
-                if _sse_chunk_content(line) or _sse_chunk_finished(line):
+                if (_sse_chunk_content(line) or _sse_chunk_reasoning(line)
+                        or _sse_chunk_finished(line)):
                     first_line = line
                     first_token_at = time.time()
                     handle.first_token_at = first_token_at
@@ -458,28 +556,40 @@ class Proxy:
             await resp.aclose()
             raise _PreOutputError(f"{type(e).__name__}: {e}") from e
 
-        token_count = 0
+        content_chunks = 0
+        reasoning_chunks = 0
+        stream_usage: dict | None = None
         started = False
 
         async def gen():
-            nonlocal token_count, started
+            nonlocal content_chunks, reasoning_chunks, stream_usage, started
             try:
                 # relay what phase 1 consumed (heartbeats) then the first token
                 for ln in pending:
                     yield _as_sse_bytes(ln)
+                has_c, has_r, usage = _sse_line_info(first_line)
+                content_chunks += 1 if has_c else 0
+                reasoning_chunks += 1 if has_r else 0
+                if usage:
+                    stream_usage = usage
                 yield _as_sse_bytes(first_line)
                 started = True
-                if _sse_chunk_content(first_line):
-                    token_count += 1
                 async for line in it:
-                    if _sse_chunk_content(line):
-                        # content chunks only: heartbeats and empty deltas
-                        # are not tokens
-                        token_count += 1
+                    has_c, has_r, usage = _sse_line_info(line)
+                    # real chunks only, counted per kind: heartbeats and
+                    # empty deltas are not tokens; reasoning chunks ARE
+                    # generated tokens (on the total scale, not visible)
+                    content_chunks += 1 if has_c else 0
+                    reasoning_chunks += 1 if has_r else 0
+                    if usage:
+                        stream_usage = usage
                     yield _as_sse_bytes(line)
                 # normal completion
-                self._record_learning(st, job, t_start, was_idle, prompt=None,
-                                      completion=token_count, first_token_at=first_token_at)
+                total, visible, prompt = _generated_token_counts(
+                    stream_usage, content_chunks, reasoning_chunks)
+                self._record_learning(st, job, t_start, was_idle, prompt=prompt,
+                                      completion=total, visible=visible,
+                                      first_token_at=first_token_at)
                 self.remember_session(skey, b.id)
             except (httpx.HTTPError, OSError) as e:
                 log.error("stream error from %s after output started: %s", b.id, e)
@@ -508,7 +618,14 @@ class Proxy:
     # ---------- learning ----------
     def _record_learning(self, st: BackendState, job: Job, t_start: float, was_idle: bool,
                          prompt: int | None = None, completion: int | None = None,
+                         visible: int | None = None,
                          first_token_at: float | None = None) -> None:
+        """completion = ALL generated tokens (reasoning included); visible =
+        the client-visible part (None = unknown, assumed equal to completion).
+        first_token_at = the first GENERATED delta (reasoning or content):
+        prefill ends there and the decode window starts there, so reasoning
+        time is never charged to prompt processing (§2.2 of the
+        2026-12-22 investigation)."""
         try:
             now = time.time()
             if first_token_at is None and completion:
@@ -552,6 +669,7 @@ class Proxy:
                 seed_decode_tps=st.backend.seed_decode_tps,
                 seed_prefill_tps=st.backend.seed_prefill_tps,
                 seed_cold_load_s=st.backend.seed_cold_load_s,
+                visible_tokens=visible,
             )
         except Exception:  # noqa: BLE001 - learning must never break serving
             log.exception("learning failed")

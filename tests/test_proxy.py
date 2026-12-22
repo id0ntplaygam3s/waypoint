@@ -14,7 +14,9 @@ import pytest
 from conftest import mk_job, mk_proxy, mk_state
 from wp.backends import InFlightHandle, Prober, State
 from wp.config import Config, Settings
-from wp.proxy import estimate_tokens, needs_vision, predict_output_len, session_key
+from wp.proxy import (_generated_token_counts, estimate_tokens,
+                      needs_vision, predict_output_len, session_key,
+                      _sse_chunk_content, _sse_chunk_reasoning)
 from wp.router import Router
 from wp.stats import Learner
 
@@ -516,6 +518,241 @@ async def test_stream_heartbeats_not_tokens_not_ttft(fake_launcher, tmp_path,
     # the 600-token prompt really took ~0.3 s to prefill: the learned rate
     # must be plausible, not the heartbeat-fuelled 60k+ tok/s of old code
     assert 500.0 < learned.prefill_tps < 5000.0, learned.prefill_tps
+    await proxy.aclose()
+
+
+# ---------- reasoning-aware streaming (investigation 2026-12-22 §2.1/§2.2) ----------
+
+def test_sse_reasoning_detection():
+    """Reasoning deltas (reasoning_content / reasoning) are generation but NOT
+    visible content; heartbeats, empty deltas and junk are neither."""
+    r_line = 'data: {"choices":[{"index":0,"delta":{"reasoning_content":"hmm"}}]}'
+    r2 = 'data: {"choices":[{"index":0,"delta":{"reasoning":"hmm"}}]}'
+    c_line = 'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}'
+    assert _sse_chunk_reasoning(r_line) and _sse_chunk_reasoning(r2)
+    assert not _sse_chunk_reasoning(c_line)
+    assert _sse_chunk_content(c_line)
+    assert not _sse_chunk_content(r_line), "reasoning is not visible content"
+    # empty/absent reasoning strings are not generation
+    assert not _sse_chunk_reasoning(
+        'data: {"choices":[{"index":0,"delta":{"reasoning_content":""}}]}')
+    assert not _sse_chunk_reasoning('data: {"choices":[{"index":0,"delta":{}}]}')
+    # junk tolerated everywhere (non-dict choices, non-str reasoning, ...)
+    for junk in (": ping", "", "data: [DONE]", "data: not json",
+                 'data: {"choices": ["x"]}',
+                 'data: {"choices":[{"delta":{"reasoning_content":5}}]}',
+                 'data: ["list"]'):
+        assert not _sse_chunk_reasoning(junk)
+        assert not _sse_chunk_content(junk)
+
+
+def test_generated_token_counts_defensive():
+    """Usage metadata wins when reliable; chunk counts are the fallback;
+    junk usage shapes must never corrupt the numbers."""
+    # no usage: chunk counts per kind, reasoning in the total
+    assert _generated_token_counts(None, 30, 12) == (42, 30, None)
+    # usage total + reasoning split wins exactly
+    u = {"completion_tokens": 100, "prompt_tokens": 55,
+         "completion_tokens_details": {"reasoning_tokens": 40}}
+    assert _generated_token_counts(u, 30, 12) == (100, 60, 55)
+    # usage total without a split: the chunk-count share scales the total
+    total, vis, prompt = _generated_token_counts({"completion_tokens": 50}, 10, 10)
+    assert (total, vis, prompt) == (50, 25, None)
+    # junk usage falls back to the counts
+    assert _generated_token_counts({"completion_tokens": "lots",
+                                    "prompt_tokens": None,
+                                    "completion_tokens_details": "nope"},
+                                   5, 5) == (10, 5, None)
+    # negative numbers are junk, not measurements
+    assert _generated_token_counts({"completion_tokens": -3}, 5, 5) == (10, 5, None)
+    assert not _generated_token_counts(None, 0, 0)[0]
+
+
+async def test_reasoning_stream_no_false_failover(fake_launcher, tmp_path,
+                                                  monkeypatch, http_client):
+    """REGRESSION (§2.1 original bug): a thinking model emitting reasoning
+    deltas before any content used to look like a stall - the pre-output
+    watchdog failed the request over mid-reasoning. Reasoning deltas are
+    backend progress: the request must stay on its backend and the stream
+    must relay them untouched."""
+    monkeypatch.setattr("wp.proxy.OVERRUN_GRACE_S", 0.2)
+    a = fake_launcher(decode_tps=100)
+    b = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+        {"id": "b", "handle": b, "seed_decode_tps": 100},
+    ])
+    # 10 reasoning deltas at 20 tok/s = 0.5 s of thinking > 0.2 s grace:
+    # the old content-only watchdog overran HERE and failed the request over
+    await a.lever(http_client, reasoning_tokens=10, reasoning_tps=20)
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    assert res.backend_id == "a", "reasoning phase must not trigger failover"
+    assert b.engine.requests_started == 0, "healthy backend was failed over from"
+    body = await collect(res.stream)
+    text = body.decode()
+    assert "reasoning_content" in text, "reasoning deltas must be relayed as-is"
+    assert "lorem" in text and '"finish_reason": "stop"' in text
+    assert states["a"].active == [], "slot must be freed after the stream"
+    await proxy.aclose()
+
+
+async def test_reasoning_heavy_learning_not_polluted(fake_launcher, tmp_path,
+                                                     http_client):
+    """REGRESSION (§2.2): reasoning time used to be charged to prefill and
+    reasoning tokens were excluded from the decode count. A thinking-heavy
+    request must learn: the prefill window ends at the first GENERATED delta,
+    the decode rate counts ALL generated tokens, the visible mean stays
+    visible-scale while the ETA mean tracks the total."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100, "seed_prefill_tps": 0},
+    ])
+    await a.lever(http_client, reasoning_tokens=40, reasoning_tps=100)
+    # long prompt so the prefill window dominates the timing overhead
+    body = chat_body(stream=True,
+                     messages=[{"role": "user", "content": "remember me " * 200}])
+    res = await proxy.chat(body, {})
+    assert res.status_code == 200
+    await collect(res.stream)
+    learned = proxy.learner.get("a")
+    # THE regression core: 600 prompt tokens over the ~0.3 s prefill (window
+    # ends at the first REASONING delta): ~1800 tok/s. The old code charged
+    # the whole thinking phase to prefill too: 600/(0.3+1.0) ~= 460 - far
+    # below. Prefill timing is one big sleep, so this rate is stable.
+    assert learned.prefill_tps > 1200.0, learned.prefill_tps
+    # decode window now spans reasoning + content. The fake engine's chunk
+    # sleeps quantise to the OS timer tick (~15 ms), so the raw observed
+    # rate is machine noise: the seed (alpha 0.2) anchors the estimate.
+    assert learned.decode_tps == pytest.approx(100.0, rel=0.25), learned.decode_tps
+    # visible vs total - exact, timing-independent: 40 reasoning + 65
+    # content chunks (the fake emits one chunk per word of its lorem text).
+    # Old code: gen mean 65 (reasoning invisible), prefill polluted.
+    assert learned.out_tokens_mean == pytest.approx(65)
+    assert learned.gen_tokens_mean == pytest.approx(105)
+    assert learned.total_tokens_out == 105
+    await proxy.aclose()
+
+
+async def test_reasoning_exhausted_budget_learns_decode(fake_launcher, tmp_path,
+                                                        http_client):
+    """The live pollution pattern: thinking exhausts max_tokens - the stream
+    is ALL reasoning, content empty, finish=length. Old code counted zero
+    tokens (no decode sample ever; the thinking time was charged to
+    prefill). Reasoning tokens ARE generated tokens."""
+    a = fake_launcher(decode_tps=50)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 50, "seed_prefill_tps": 0},
+    ])
+    await a.lever(http_client, reasoning_tokens=20, reasoning_tps=50,
+                  exhausted_by_reasoning=True)
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200, "reasoning-only stream must not fail over"
+    assert res.backend_id == "a"
+    body = await collect(res.stream)
+    text = body.decode()
+    assert "reasoning_content" in text
+    assert '"finish_reason": "length"' in text
+    assert "lorem" not in text
+    learned = proxy.learner.get("a")
+    # 20 reasoning tokens over the generation window: the seed anchors the
+    # estimate against OS timer-tick noise in the fake's per-chunk sleeps
+    assert learned.decode_tps == pytest.approx(50.0, rel=0.2), learned.decode_tps
+    assert learned.gen_tokens_mean == pytest.approx(20)
+    assert learned.out_tokens_mean == 0.0, "no visible output was produced"
+    await proxy.aclose()
+
+
+async def test_stream_usage_metadata_drives_learning(fake_launcher, tmp_path,
+                                                     http_client):
+    """Engine-reported usage in-stream wins over the chunk heuristic: the
+    total, the reasoning split and the prompt count all come from usage."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100, "seed_prefill_tps": 0},
+    ])
+    await a.lever(http_client, reasoning_tokens=10, usage_in_stream=True)
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    body = await collect(res.stream)
+    assert b'"usage"' in body, "usage chunk must be relayed untouched"
+    learned = proxy.learner.get("a")
+    # usage WINS over the chunk heuristic: completion 42 (32 content +
+    # 10 reasoning per the engine's own counts), split exact
+    assert learned.gen_tokens_mean == pytest.approx(42)
+    assert learned.out_tokens_mean == pytest.approx(32)
+    # seed anchors the rate against OS timer-tick noise in the fake's sleeps
+    assert learned.decode_tps == pytest.approx(100.0, rel=0.25), learned.decode_tps
+    await proxy.aclose()
+
+
+async def test_cancellation_mid_reasoning_releases_slot(fake_launcher, tmp_path,
+                                                        http_client):
+    """Client disconnect during the reasoning phase: cancel upstream, free
+    the slot - same contract as mid-content, no leaks."""
+    a = fake_launcher(decode_tps=20)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 20},
+    ])
+    await a.lever(http_client, reasoning_tokens=30, reasoning_tps=10)  # 3 s thinking
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    first = await res.stream.__anext__()
+    assert b"reasoning_content" in first
+    await res.stream.aclose()                 # client walks away mid-reasoning
+    assert states["a"].active == [], "slot leaked after mid-reasoning disconnect"
+    await proxy.aclose()
+
+
+async def test_text_only_stream_accounting_unchanged(fake_launcher, tmp_path):
+    """No reasoning anywhere: total == visible, decode rate and length means
+    behave exactly as before the reasoning-awareness change."""
+    a = fake_launcher(decode_tps=200)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 200},
+    ])
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    await collect(res.stream)
+    learned = proxy.learner.get("a")
+    expected = len(("lorem ipsum " * 32).split(" "))
+    assert learned.out_tokens_mean == pytest.approx(expected)
+    assert learned.gen_tokens_mean == pytest.approx(expected)
+    assert learned.decode_tps == pytest.approx(200.0, rel=0.2), learned.decode_tps
+    await proxy.aclose()
+
+
+async def test_eta_predicts_total_generated_len(fake_launcher, tmp_path,
+                                                monkeypatch, http_client):
+    """The ETA scale must be TOTAL generated: after a reasoning-heavy sample
+    the next job's output_pred tracks gen_tokens_mean (reasoning included),
+    not the visible-only mean - out_pred/decode_tps then prices the whole
+    generation, thinking time included."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 0, "seed_prefill_tps": 0},
+    ])
+    await a.lever(http_client, reasoning_tokens=40, reasoning_tps=100)
+    res = await proxy.chat(chat_body(stream=True), {})
+    await collect(res.stream)
+    # 40 reasoning + 65 content chunks (fake lorem words), timing-free
+    assert proxy.learner.get("a").gen_tokens_mean == pytest.approx(105)
+    # second request (no max_tokens cap): capture the job the router sees
+    seen = {}
+    orig_submit = proxy.router.submit
+
+    async def spy(job):
+        seen["out_pred"] = job.output_pred
+        return await orig_submit(job)
+
+    monkeypatch.setattr(proxy.router, "submit", spy)
+    body2 = chat_body(stream=True)
+    del body2["max_tokens"]
+    res2 = await proxy.chat(body2, {})
+    assert res2.status_code == 200
+    await collect(res2.stream)
+    # 105 total (the old visible-only mean would predict 65)
+    assert seen["out_pred"] == pytest.approx(105.0, rel=0.05), seen["out_pred"]
     await proxy.aclose()
 
 
