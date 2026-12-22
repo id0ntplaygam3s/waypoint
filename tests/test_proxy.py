@@ -93,6 +93,39 @@ def test_predict_output_len():
     assert predict_output_len([80.0], {"max_completion_tokens": 1000}, 400) == 80.0
 
 
+def test_predict_output_len_junk_caps():
+    """0.3.6: junk max_tokens (string, dict, NaN, Infinity) used to crash
+    with ValueError/TypeError or poison the ETA with NaN; all must fall back
+    to the learned mean / configured default instead."""
+    assert predict_output_len([200.0], {"max_tokens": "lots"}, 400) == 200.0
+    assert predict_output_len([200.0], {"max_tokens": {"n": 1}}, 400) == 200.0
+    assert predict_output_len([200.0], {"max_tokens": float("nan")}, 400) == 200.0
+    assert predict_output_len([0.0], {"max_tokens": float("inf")}, 400) == 400.0
+    # valid caps still behave exactly as before
+    assert predict_output_len([200.0], {"max_tokens": 100}, 400) == 100.0
+
+
+def test_token_helpers_tolerate_junk_shapes():
+    """0.3.6: non-list messages / non-dict entries used to AttributeError
+    inside estimate_tokens/needs_vision/session_key (500 + connection reset);
+    junk must be skipped, real content still counted."""
+    assert estimate_tokens({"messages": ["hi", 42, None]}) == 1
+    assert estimate_tokens({"messages": "not a list"}) == 1
+    assert estimate_tokens({}) == 1
+    assert estimate_tokens({"messages": [{"content": 123},
+                                         {"content": [{"type": "text", "text": 5}]}]}) == 1
+    assert not needs_vision({"messages": ["hi"]})
+    assert not needs_vision({"messages": "x"})
+    assert not needs_vision({})
+    assert estimate_tokens({"messages": [{"content": "abcdefgh"}]}) == 2
+    assert estimate_tokens({"messages": [{"content": [{"type": "text",
+                                                       "text": "abcdefgh"}]}]}) == 2
+    assert needs_vision({"messages": [{"content": [{"type": "image_url"}]}]})
+    # stickiness key survives junk too
+    assert session_key({"messages": "x"}, {})
+    assert session_key({}, {})
+
+
 async def test_resolve_model(fake_launcher, tmp_path):
     a = fake_launcher()
     proxy, _ = build(fake_launcher, tmp_path,

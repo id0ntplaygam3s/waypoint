@@ -11,6 +11,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import time
@@ -61,6 +62,42 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
         d["detected"] = {k: v for k, v in det.items() if k in AUTO_FIELDS}
         d["effective"] = {f: st.eff(f) for f in AUTO_FIELDS}
     return d
+
+
+class _BadBody(ValueError):
+    """Valid JSON but wrong shape (a bare list/string/number where an object
+    belongs). Subclasses ValueError so the admin endpoints' existing guards
+    keep working unchanged."""
+
+
+def _as_obj(data) -> dict:
+    """Every JSON request body must be an object. A non-object top level
+    crashed handlers with AttributeError/TypeError (500 + connection churn
+    on keep-alive pools); raise _BadBody so callers answer a clean 400."""
+    if not isinstance(data, dict):
+        raise _BadBody("JSON body must be an object")
+    return data
+
+
+def _check_chat_shape(body: dict) -> None:
+    """Field-level guards for /v1/chat/completions. Each of these used to
+    reach the proxy and die there (500 / reset / queue timeout) or poison
+    scheduling: 'model' must be a string (a dict is unhashable downstream),
+    'messages' must be a list, token caps must be finite non-negative
+    numbers - Python's JSON parses NaN/Infinity, which break ETA math."""
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        raise _BadBody("'model' must be a string")
+    msgs = body.get("messages")
+    if msgs is not None and not isinstance(msgs, list):
+        raise _BadBody("'messages' must be a list of message objects")
+    for field in ("max_tokens", "max_completion_tokens"):
+        v = body.get(field)
+        if v is None:
+            continue
+        if (isinstance(v, bool) or not isinstance(v, (int, float))
+                or not math.isfinite(v) or v < 0):
+            raise _BadBody(f"'{field}' must be a finite non-negative number")
 
 
 class App:
@@ -159,7 +196,12 @@ class App:
             return JSONResponse({"error": {"message": "invalid API key", "type": "authentication_error"}},
                                 status_code=401)
         try:
-            body = await request.json()
+            body = _as_obj(await request.json())
+            _check_chat_shape(body)
+        except _BadBody as e:
+            return JSONResponse({"error": {"message": str(e),
+                                           "type": "invalid_request_error"}},
+                                status_code=400)
         except Exception:  # noqa: BLE001
             return JSONResponse({"error": {"message": "invalid JSON body", "type": "invalid_request_error"}},
                                 status_code=400)
@@ -231,7 +273,9 @@ class App:
     # ---------- admin ----------
     async def admin_login(self, request):
         try:
-            body = await request.json()
+            body = _as_obj(await request.json())
+        except _BadBody as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
         except ValueError:   # JSONDecodeError / UnicodeDecodeError both subclass it
             return JSONResponse({"error": "invalid JSON body"}, status_code=400)
         pw = body.get("password", "")
@@ -275,6 +319,8 @@ class App:
         path = request.path_params.get("sub", "")
         try:
             return await self._admin_route(request, path)
+        except _BadBody as e:   # valid JSON, wrong shape (not an object)
+            return JSONResponse({"error": str(e)}, status_code=400)
         except ValueError:   # malformed JSON body from any admin JSON endpoint
             return JSONResponse({"error": "invalid JSON body"}, status_code=400)
 
@@ -297,7 +343,7 @@ class App:
                                                st=self.states.get(b.id))
                                  for b in cfg.backends])
         if path == "backends" and request.method == "POST":
-            data = await request.json()
+            data = _as_obj(await request.json())
             try:
                 # a null field (auto-toggled form field) takes the
                 # constructor default, not None
@@ -330,7 +376,7 @@ class App:
                 self.prober.wake()   # rescan deadlines without the removed backend
                 self.discoverer.wake()
             else:
-                data = await request.json()
+                data = _as_obj(await request.json())
                 if "id" in data and data["id"] != b.id:
                     return JSONResponse(
                         {"error": "backend id cannot be changed (delete and re-add)"},
@@ -351,16 +397,19 @@ class App:
             self.discoverer.wake()
             return JSONResponse({"ok": True})
         if path == "settings" and request.method == "PATCH":
-            data = await request.json()
+            data = _as_obj(await request.json())
             for k, v in data.items():
                 if k in ("best_order", "default_model", "shadow_strategies"):
                     setattr(cfg.settings, k, v)
             cfg.save(self._config_path)
             return JSONResponse({"ok": True})
         if path == "password" and request.method == "POST":
-            data = await request.json()
+            data = _as_obj(await request.json())
             new_pw = data.get("new_password", "")
             cur_pw = data.get("current_password", "")
+            if not isinstance(new_pw, str):
+                return JSONResponse({"error": "new_password must be a string"},
+                                    status_code=400)
             if len(new_pw) < MIN_PASSWORD_LEN:
                 return JSONResponse(
                     {"error": f"new password must be at least {MIN_PASSWORD_LEN} characters"},

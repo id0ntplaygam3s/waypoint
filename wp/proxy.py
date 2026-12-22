@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 
@@ -48,9 +49,17 @@ class _PostOutputError(Exception):
 
 
 def estimate_tokens(body: dict) -> int:
-    """chars/4 heuristic; corrected by real usage numbers as the learner sees them."""
+    """chars/4 heuristic; corrected by real usage numbers as the learner sees them.
+
+    Defensive: junk shapes (non-list messages, non-dict entries, non-str
+    text) are skipped rather than crashing the request pipeline."""
     chars = 0
-    for m in body.get("messages", []):
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        msgs = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
         c = m.get("content")
         if isinstance(c, str):
             chars += len(c)
@@ -58,14 +67,21 @@ def estimate_tokens(body: dict) -> int:
             for part in c:
                 if isinstance(part, dict):
                     if part.get("type") == "text":
-                        chars += len(part.get("text", ""))
+                        t = part.get("text", "")
+                        if isinstance(t, str):
+                            chars += len(t)
                     elif part.get("type") == "image_url":
                         chars += 768
     return max(chars // 4, 1)
 
 
 def needs_vision(body: dict) -> bool:
-    for m in body.get("messages", []):
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
         c = m.get("content")
         if isinstance(c, list):
             if any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
@@ -85,8 +101,12 @@ def predict_output_len(out_means: list[float], body: dict, default: float) -> fl
     learned = [m for m in out_means if m and m > 0]
     mean = sum(learned) / len(learned) if learned else 0.0
     cap = body.get("max_tokens") or body.get("max_completion_tokens") or 0
-    if cap:
+    try:
         cap = float(cap)
+    except (TypeError, ValueError):   # e.g. max_tokens: "lots" or {...}
+        cap = 0.0
+    # NaN/Infinity parse as JSON in Python but poison ETA math: treat as unset
+    if cap > 0 and math.isfinite(cap):
         return min(cap, mean) if mean > 0 else cap
     return mean if mean > 0 else default
 
@@ -136,7 +156,9 @@ def session_key(body: dict, headers) -> str:
     explicit = headers.get("x-waypoint-session")
     if explicit:
         return explicit
-    msgs = body.get("messages", [])
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        msgs = []
     prefix = json.dumps(msgs[:2], sort_keys=True)[:4000]
     return hashlib.sha256(prefix.encode()).hexdigest()[:16]
 
