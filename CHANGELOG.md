@@ -3,6 +3,23 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.3.6 — 2026-12-22
+
+### Fixed
+
+- Malformed JSON request bodies on the chat and proxy paths (`/v1/chat/completions`,
+  `/v1/completions` and the forwarded proxy routes) now return a clean
+  `400 invalid JSON body` envelope instead of an unhandled decoder `500`.
+  The same guards cover the remaining body-reading routes in `wp/server.py`.
+  Regression tests in `tests/test_server.py`. (Commit `4e14e36`; found by the
+  2026-12-22 stress-test pass — 91 checks against the live fleet.)
+
+### Changed
+
+- Dashboard: the footer credit line and the version chip now link to the
+  GitHub repository (new tab). Link colour is unchanged in every state —
+  the text stays exactly as it was.
+
 ## 0.3.5 — 2026-12-22
 
 ### Added
