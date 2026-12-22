@@ -203,7 +203,12 @@ def _usage_counts(usage) -> tuple[int | None, int | None, int | None]:
         try:
             n = int(v)
             return n if n >= 0 else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: int(float("inf")). Python's json.loads parses
+            # the bare Infinity literal by default and Python engines emit
+            # it (json.dumps(float("inf"))); NaN raises ValueError (caught)
+            # but Infinity used to escape here - past router.finish and the
+            # failover guards: bare 500 plus a leaked in-flight slot.
             return None
 
     prompt = _num(usage.get("prompt_tokens"))
@@ -403,6 +408,14 @@ class Proxy:
         return ""
 
     def remember_session(self, key: str, backend_id: str) -> None:
+        # lazy sweep: expired keys are already ignored by sticky_backend, so
+        # dropping them early changes nothing observable - it just stops the
+        # dict growing one entry per conversation forever.
+        if len(self.sessions) > 256:
+            ttl = self.config.settings.stickiness_ttl_s
+            cutoff = time.time() - ttl
+            for k in [k for k, (_, ts) in self.sessions.items() if ts < cutoff]:
+                del self.sessions[k]
         self.sessions[key] = (backend_id, time.time())
 
     # ---------- main ----------
@@ -498,12 +511,13 @@ class Proxy:
         except asyncio.CancelledError:
             # client disconnect while queued or pre-output: free whatever we hold
             if job.backend_id and job.handle and not job.handle.done:
-                st = self.states[job.backend_id]
-                job.handle.done = True
-                try:
-                    st.active.remove(job.handle)
-                except ValueError:
-                    pass
+                st = self.states.get(job.backend_id)
+                if st is not None:   # backend deleted mid-flight: nothing to free
+                    job.handle.done = True
+                    try:
+                        st.active.remove(job.handle)
+                    except ValueError:
+                        pass
             raise
         return ProxyResult(502, json.dumps({"error": {
             "message": f"all backends failed pre-output: {last_err}",
@@ -552,7 +566,11 @@ class Proxy:
             if resp.status_code >= 500:
                 await resp.aclose()
                 raise _PreOutputError(f"HTTP {resp.status_code} from upstream")
-            if resp.status_code >= 400:
+            # 3xx INCLUDED: a base_url typo pointing at a redirecting
+            # endpoint used to slip past both guards and get its body
+            # returned as a 200 completion - silent success on an HTML
+            # redirect page. Relay the status untouched, like a 4xx.
+            if resp.status_code >= 300:
                 body_b = await resp.aread()
                 await resp.aclose()
                 await self.router.finish(job)
@@ -704,6 +722,11 @@ class Proxy:
         prefill ends there and the decode window starts there, so reasoning
         time is never charged to prompt processing (§2.2 of the
         2026-12-22 investigation)."""
+        if self.states.get(st.id) is not st:
+            # backend deleted while this request was in flight: the DELETE
+            # handler already purged its learned stats - recording now would
+            # re-create an orphan row that survives every restart.
+            return
         try:
             now = time.time()
             if first_token_at is None and completion:

@@ -51,6 +51,109 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   normaliser already recognised `reasoning_content` and `reasoning` (vLLM /
   Ollama conventions); the estimator now mirrors that instead of silently
   under-counting `reasoning`-shaped bodies.
+- **Non-ASCII auth headers no longer 500.** `hmac.compare_digest` raises
+  `TypeError` on non-ASCII `str`, so one client that mis-decodes its key
+  file turned every `/v1` call into a 500 instead of a clean 401 (same bug
+  class on the admin CSRF compare: 500 instead of 403). Both compares now
+  operate on UTF-8 bytes with `surrogatepass`, keeping the constant-time
+  semantics and failing closed. Regression:
+  `test_nonascii_bearer_token_gets_clean_401`,
+  `test_nonascii_csrf_header_gets_clean_403`.
+- **Config values are type-checked at the door.** A hand-edited
+  `config.json` (or dashboard PATCH) carrying `"slots": "4"` used to sail
+  through into the router, where `max("4", 1)` raised `TypeError` and
+  failed **every** chat request. Numeric strings are now coerced to
+  int/float, `"true"`/`"false"`/`"1"`/`"0"` to bool, and anything
+  ambiguous is rejected with a `ValueError` naming the field - on load,
+  on backend POST/PATCH and on the settings PATCH alike. The door also
+  rejects non-finite numbers (`inf`/`nan`/`1e400` poison ETA math -
+  an Infinity seed reads as infinitely fast forever) and non-string
+  container elements (`api_keys: [123]` used to 500 every authenticated
+  request in the auth compare). Both admin PATCH routes are
+  all-or-nothing: the whole body is validated before any key is applied,
+  so a 400 can never leave memory diverged from the saved file; a
+  rejected `set_manual` value no longer pins the field as manual.
+  Regression: `test_numeric_strings_coerced_on_load`,
+  `test_ambiguous_types_rejected_with_field_name`,
+  `test_set_manual_validates_like_a_load`,
+  `test_nonfinite_numbers_and_bad_elements_rejected`,
+  `test_settings_patch_is_all_or_nothing`.
+- **NULL columns in the stats DB load as defaults.** A hand-edited row (or
+  a partially migrated file) with NULL rate columns loaded `None` floats
+  that crashed every later EWMA with `TypeError`, taking each proxied
+  request down with it. The load path now coerces NULL to the field
+  default, and the `gen_mean` migration path is covered too. Regression:
+  `test_null_db_values_load_as_defaults_and_learn`,
+  `test_legacy_migration_with_null_out_mean_does_not_crash`.
+- **Tiny responses no longer poison the decode-rate estimate.** Replies
+  below 16 tokens finish inside the 1 ms timing floor, so their measured
+  rate is pure noise: one 1-token "ok" reply read 1000 tok/s and moved a
+  learned 85 tok/s estimate to 268 in a single sample, sending the router
+  to the wrong box. Such samples still count (request totals, output
+  lengths, cold loads) but skip the `decode_tps` EWMA
+  (`MIN_DECODE_SAMPLE_TOKENS`), keyed off a per-metric observation
+  counter so a skipped sample never consumes the "first observation"
+  slot - the next real sample still sets the estimate outright, seed
+  prior included (the counter is persisted; legacy rows are backfilled
+  from their sample counts). Regression:
+  `test_tiny_response_does_not_poison_decode_rate`,
+  `test_tiny_sample_does_not_consume_first_decode_slot`,
+  `test_decode_counter_backfill_on_legacy_db`.
+- **Session maps no longer grow forever.** Admin sessions were only
+  dropped on logout and stickiness entries were never evicted, so every
+  vanished browser / conversation leaked one entry each. Both stores now
+  lazily sweep expired entries when they grow past a threshold; TTL
+  semantics are unchanged (expired entries were already ignored).
+  Regression: `test_admin_sessions_swept_when_store_grows`,
+  `test_session_store_sweeps_expired_entries`.
+- **BOM-prefixed config files load.** A config hand-edited on Windows
+  (Notepad & friends) carries a UTF-8 BOM, which `json.load` rejects -
+  the whole service then refused to start on an invisible character
+  (reproduced via container boot). `Config.load` now reads `utf-8-sig`,
+  which handles BOM-less files identically. Regression:
+  `test_bom_prefixed_config_loads`.
+- **Upstream 3xx responses are relayed, not rewritten.** A `base_url`
+  typo pointing at a redirecting endpoint slipped past both the 5xx
+  (failover) and 4xx (pass-through) guards and returned the redirect
+  page as a 200 completion - silent success. Statuses >= 300 are now
+  relayed untouched with the slot released and nothing learned. New
+  fake-backend lever `redirect_status`. Regression:
+  `test_redirect_response_is_relayed_not_rewritten`.
+- **Deleting a backend mid-request no longer 500s a served completion.**
+  `DELETE /admin/api/backends/{id}` popped the backend's state while a
+  chat request was still in flight; the completion's bookkeeping then
+  indexed the missing state (`KeyError` escaped the handler - a fully
+  served completion answered a bare 500), and the post-response learning
+  pass re-created the stats row DELETE had just purged, an orphan that
+  survived every restart. The note helpers and the cancelled-request
+  cleanup now ignore a missing state, and the learning pass skips any
+  request whose backend was deleted (or re-added) while it ran. The
+  prober tolerates deletion between cycle phases the same way. New
+  fake-backend lever `slow_s` for mid-flight drills. Regression:
+  `test_delete_backend_midflight_still_serves`,
+  `test_note_helpers_ignore_removed_backend`.
+- **Engine usage reporting `Infinity` is junk, not a crash.** Python
+  engines emit `json.dumps(float("inf"))` as the bare `Infinity`
+  literal, which `json.loads` parses; `int(inf)` raises `OverflowError`
+  - caught for `NaN` but not for Infinity - past every guard: the
+  non-stream path died before bookkeeping, so the client got a 500 AND
+  the in-flight slot leaked (the box looked full; follow-on requests
+  502'd only after the full queue wait), while on streams the last line
+  reached the client but session stickiness was silently lost. Non-finite
+  counts are now dropped like junk and the token counts estimated from
+  the text. New fake-backend lever `infinite_usage`. Regression:
+  `test_usage_counts_rejects_nonfinite`,
+  `test_infinite_usage_is_junk_not_a_crash`.
+- **Dropped prefill samples no longer consume the first-observation slot.**
+  Same per-metric-counter fix as the decode side above, prefill edition:
+  prompt-cache noise (a tiny prompt inside the timing floor measures
+  >50 000 tok/s and is dropped) still advanced the sample count, so the
+  next real sample diluted against the 0 default and skipped the seed
+  prior - a seeded box read 6x slower on prefill (800 vs 4800 tok/s in
+  the repro) and the router avoided it. New `n_prefill_obs` counter,
+  persisted with a legacy-row backfill. Regression:
+  `test_tiny_prefill_sample_does_not_consume_first_slot`,
+  `test_prefill_counter_backfill_on_legacy_db`.
 
 ### Added (compatibility work)
 

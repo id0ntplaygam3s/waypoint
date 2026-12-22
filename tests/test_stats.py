@@ -7,6 +7,8 @@ Contract:
   - subsequent samples move the estimate by alpha toward the observation
   - everything survives a restart (SQLite)
 """
+import sqlite3
+
 import pytest
 
 from wp.stats import Learner
@@ -71,14 +73,16 @@ def test_implausible_prefill_sample_is_discarded(tmp_path):
     l.record_request("b", prompt_tokens=1237, output_tokens=10,
                      prefill_s=0.001, decode_s=0.1)     # = 1,237,000 tok/s
     assert l.get("b").prefill_tps == 0.0, "cache-hit sample poisoned prefill_tps"
-    # plausible samples afterwards move the estimate toward the truth
+    # the dropped sample teaches NOTHING, so the next real sample is the
+    # first observation and sets the estimate outright - no dilution from
+    # the 0 default (per-metric n_prefill_obs, hunter finding E)
     l.record_request("b", prompt_tokens=1000, output_tokens=10,
                      prefill_s=0.5, decode_s=0.1)       # = 2000 tok/s
-    p1 = l.get("b").prefill_tps
-    assert 0.0 < p1 < 2000.0, f"estimate did not recover: {p1}"
-    l.record_request("b", prompt_tokens=1000, output_tokens=10,
-                     prefill_s=0.5, decode_s=0.1)
-    assert l.get("b").prefill_tps > p1, "EWMA not converging toward observation"
+    assert l.get("b").prefill_tps == pytest.approx(2000.0)
+    # and later observations still move the estimate
+    l.record_request("b", prompt_tokens=500, output_tokens=10,
+                     prefill_s=0.5, decode_s=0.1)       # = 1000 tok/s
+    assert 1000.0 < l.get("b").prefill_tps < 2000.0, "EWMA not converging toward observation"
     assert l.get("b").n_samples == 3
 
 
@@ -296,3 +300,180 @@ def test_reset_all_clears_every_backend(tmp_path):
     assert l2.snapshot() == {}
     assert l2.reset_all() == 0
     l2.close()
+
+
+# ---------- corruption + measurement-noise guards (full-codebase audit F3/F4) ----------
+
+def test_null_db_values_load_as_defaults_and_learn(tmp_path):
+    """A stats row with NULL columns (hand-edited DB, partial migration)
+    used to load None floats that crashed every later EWMA with TypeError -
+    taking each proxied request down with it. NULLs must load as defaults."""
+    p = str(tmp_path / "db.sqlite")
+    raw = sqlite3.connect(p)
+    raw.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+                "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                "out_mean REAL, out_var REAL, n INTEGER, "
+                "total_requests INTEGER, total_tokens_out INTEGER, "
+                "last_seen REAL, n_cold_obs INTEGER, gen_mean REAL)")
+    raw.execute("INSERT INTO stats VALUES ('b1', NULL, NULL, NULL, NULL, "
+                "NULL, NULL, NULL, NULL, NULL, NULL, NULL)")
+    raw.commit()
+    raw.close()
+    l = Learner(p)
+    st = l.get("b1")
+    assert st.decode_tps == 0.0 and st.n_samples == 0
+    l.record_request("b1", prompt_tokens=100, output_tokens=100,
+                     prefill_s=0.1, decode_s=1.0)        # must not raise
+    assert l.get("b1").decode_tps == pytest.approx(100.0)
+    l.close()
+
+
+def test_legacy_migration_with_null_out_mean_does_not_crash(tmp_path):
+    """Same crash class on the upgrade path: a pre-gen_mean DB whose
+    out_mean is NULL migrates gen_mean to NULL, which then crashed
+    record_request on subtraction."""
+    p = str(tmp_path / "db.sqlite")
+    raw = sqlite3.connect(p)
+    raw.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+                "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                "out_mean REAL, out_var REAL, n INTEGER, "
+                "total_requests INTEGER, total_tokens_out INTEGER, "
+                "last_seen REAL, n_cold_obs INTEGER)")
+    raw.execute("INSERT INTO stats VALUES ('b2', 50.0, 100.0, 5.0, NULL, "
+                "NULL, 3, 3, 100, 1.0, 0)")
+    raw.commit()
+    raw.close()
+    l = Learner(p)                       # runs the gen_mean migration
+    st = l.get("b2")
+    assert st.gen_tokens_mean == 0.0
+    l.record_request("b2", prompt_tokens=100, output_tokens=20,
+                     prefill_s=0.1, decode_s=0.4)
+    assert st.gen_tokens_mean > 0
+    l.close()
+
+
+def test_tiny_response_does_not_poison_decode_rate(tmp_path):
+    """Regression (audit F4): a 1-token reply finishes inside the 1 ms
+    timing floor and reads 1000 tok/s. One such sample moved a learned
+    85 tok/s estimate to 268 in a single sample and sent the router to
+    the wrong box. Samples below MIN_DECODE_SAMPLE_TOKENS still count
+    (totals, lengths) but must not teach decode speed."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    for _ in range(5):
+        l.record_request("b", prompt_tokens=100, output_tokens=85,
+                         prefill_s=0.05, decode_s=1.0, seed_decode_tps=85.0)
+    before = l.get("b").decode_tps
+    assert before == pytest.approx(85.0, rel=0.01)
+    l.record_request("b", prompt_tokens=100, output_tokens=1,
+                     prefill_s=0.05, decode_s=0.001)     # floored -> 1000 tok/s
+    st = l.get("b")
+    assert st.decode_tps == pytest.approx(before, rel=0.01), \
+        f"tiny sample moved the EWMA: {before} -> {st.decode_tps}"
+    assert st.total_requests == 6          # request still counted
+    l.record_request("b", prompt_tokens=100, output_tokens=40,
+                     prefill_s=0.05, decode_s=0.5)       # 80 tok/s, real size
+    assert l.get("b").decode_tps < before  # and real samples still teach
+    l.close()
+
+
+def test_tiny_sample_does_not_consume_first_decode_slot(tmp_path):
+    """Review finding (diff pass #1): the floor gate must not also eat the
+    'first observation' slot. Keyed off the global n_samples, a gated tiny
+    sample made the NEXT real sample look like a later one - diluting
+    against the 0 default and skipping the seed prior, so a fresh box whose
+    first replies are short ("say ok" smoke tests) would be trusted at a
+    fraction of its real speed and routed around. The per-metric counter
+    keeps the first real sample first, and persists across restarts."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    l.record_request("b", prompt_tokens=10, output_tokens=3,
+                     prefill_s=0.001, decode_s=0.001)      # tiny -> skipped
+    l.record_request("b", prompt_tokens=100, output_tokens=85,
+                     prefill_s=0.05, decode_s=1.0, seed_decode_tps=85.0)
+    st = l.get("b")
+    assert st.decode_tps == pytest.approx(85.0, rel=0.01)  # seed blend, not 17.0
+    assert st.n_samples == 2 and st.n_decode_obs == 1
+    l.close()
+    l2 = Learner(p)                       # restart: counter persisted
+    l2.record_request("b", prompt_tokens=100, output_tokens=85,
+                      prefill_s=0.05, decode_s=1.0, seed_decode_tps=85.0)
+    assert l2.get("b").decode_tps == pytest.approx(85.0, rel=0.01)
+    l2.close()
+
+
+def test_decode_counter_backfill_on_legacy_db(tmp_path):
+    """Migration backfill: a pre-counter DB that already learned a rate
+    must NOT treat its next sample as a first observation (position = the
+    old global sample count), while a machine that never learned a rate
+    (decode_tps 0 - all traffic sub-floor) still starts from scratch so
+    its first real sample blends with the seed."""
+    p = str(tmp_path / "legacy.sqlite")
+    raw = sqlite3.connect(p)
+    raw.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+                "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                "out_mean REAL, out_var REAL, n INTEGER, "
+                "total_requests INTEGER, total_tokens_out INTEGER, "
+                "last_seen REAL, n_cold_obs INTEGER)")
+    raw.execute("INSERT INTO stats VALUES ('warm', 85.0, 100.0, 5.0, 64.0, 9.0, "
+                "4, 4, 256, 1.0, 2)")
+    raw.execute("INSERT INTO stats VALUES ('cold', 0.0, 0.0, 0.0, 0.0, 0.0, "
+                "7, 7, 70, 1.0, 0)")
+    raw.commit()
+    raw.close()
+    l = Learner(p)
+    st_w, st_c = l.get("warm"), l.get("cold")
+    assert st_w.n_decode_obs == 4        # backfilled from n
+    assert st_c.n_decode_obs == 0        # never learned a rate: from scratch
+    l.record_request("warm", prompt_tokens=100, output_tokens=40,
+                     prefill_s=0.05, decode_s=0.5)          # 80 tok/s
+    assert st_w.decode_tps == pytest.approx(0.8 * 85 + 0.2 * 80)   # dilutes
+    l.record_request("cold", prompt_tokens=100, output_tokens=40,
+                     prefill_s=0.05, decode_s=0.5, seed_decode_tps=50.0)
+    assert st_c.decode_tps == pytest.approx(0.8 * 50 + 0.2 * 80)   # seed-blended first
+    l.close()
+
+
+def test_tiny_prefill_sample_does_not_consume_first_slot(tmp_path):
+    """Hunter finding E: the plausibility gate drops prompt-cache noise (a
+    tiny prompt inside the timing floor measures >50_000 tok/s), but the
+    dropped sample still advanced n_samples - so the next real sample saw a
+    "later" position, diluted against the 0 default and skipped the seed
+    prior: a seeded box read 6x slower on prefill (800 vs 4800 tok/s in the
+    repro) and the router avoided it. The per-metric counter keeps the
+    first real sample first."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    for _ in range(3):            # 10 tok in 0.1 ms = 100_000 tok/s: cache noise
+        l.record_request("b", prompt_tokens=10, output_tokens=3,
+                         prefill_s=0.0001, decode_s=0.001)
+    l.record_request("b", prompt_tokens=4000, output_tokens=40,
+                     prefill_s=1.0, decode_s=0.5, seed_prefill_tps=5000.0)
+    st = l.get("b")
+    # seed-blended first observation: 0.8*5000 + 0.2*4000 = 4800, not 800
+    assert st.prefill_tps == pytest.approx(0.8 * 5000 + 0.2 * 4000)
+    assert st.n_prefill_obs == 1
+    l.close()
+
+
+def test_prefill_counter_backfill_on_legacy_db(tmp_path):
+    """Migration backfill, prefill side: a row that learned a prefill rate
+    sits at its sample-count position; a row that never learned one
+    (prefill_tps 0) starts from scratch so its first real sample blends
+    with the seed."""
+    p = str(tmp_path / "legacy.sqlite")
+    raw = sqlite3.connect(p)
+    raw.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+                "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                "out_mean REAL, out_var REAL, n INTEGER, "
+                "total_requests INTEGER, total_tokens_out INTEGER, "
+                "last_seen REAL, n_cold_obs INTEGER)")
+    raw.execute("INSERT INTO stats VALUES ('warm', 85.0, 100.0, 5.0, 64.0, 9.0, "
+                "4, 4, 256, 1.0, 2)")
+    raw.execute("INSERT INTO stats VALUES ('cold', 0.0, 0.0, 0.0, 0.0, 0.0, "
+                "7, 7, 70, 1.0, 0)")
+    raw.commit()
+    raw.close()
+    l = Learner(p)
+    assert l.get("warm").n_prefill_obs == 4
+    assert l.get("cold").n_prefill_obs == 0
+    l.close()

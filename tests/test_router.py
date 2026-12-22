@@ -167,12 +167,15 @@ async def test_sticky_ttft_charges_post_cache_prefill(tmp_path):
 def test_learned_speeds_override_seeds(tmp_path):
     st = _loaded(mk_state("a", seed_decode_tps=1000))
     r = mk_router({"a": st}, tmp_path)
-    r.learner.record_request("a", prompt_tokens=100, output_tokens=10,
-                             prefill_s=0.1, decode_s=10.0)   # 1 tok/s reality
-    br = r._backend_eta(st, mk_job("j", out=10))
-    assert br.decode == pytest.approx(10.0)        # 10 tok at 1 tok/s
-    # without learning the seed would have said 10/1000 = 0.01 s
-    assert br.decode > 0.01 * 100
+    # 20 tokens: above MIN_DECODE_SAMPLE_TOKENS, the size at which a sample
+    # may teach the decode rate at all (tiny replies land inside the timing
+    # floor and are pure noise)
+    r.learner.record_request("a", prompt_tokens=100, output_tokens=20,
+                             prefill_s=0.1, decode_s=20.0)   # 1 tok/s reality
+    br = r._backend_eta(st, mk_job("j", out=20))
+    assert br.decode == pytest.approx(20.0)        # 20 tok at 1 tok/s
+    # without learning the seed would have said 20/1000 = 0.02 s
+    assert br.decode > 0.02 * 100
 
 
 # ---------- dispatch queue ----------

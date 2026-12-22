@@ -8,6 +8,8 @@ user's back.
 """
 from dataclasses import MISSING, fields
 
+import pytest
+
 from wp.config import AUTO_FIELDS, BACKEND_DEFAULTS, Backend, Config, Settings
 
 
@@ -121,3 +123,101 @@ def test_client_models_priority():
 
 def test_discover_interval_default():
     assert Settings().discover_interval_s == 60.0
+
+
+# ---------- type validation at the door (full-codebase audit F2) ----------
+
+def test_numeric_strings_coerced_on_load():
+    """A hand-edited config with "slots": "4" used to sail through to the
+    router, where max("4", 1) raised TypeError and failed every chat
+    request. Numeric strings are now coerced at load, with intent clear."""
+    cfg = Config.from_dict({"settings": {"listen_port": "4011"},
+                            "backends": [{"id": "a", "name": "A",
+                                          "base_url": "http://a/v1",
+                                          "slots": "4", "enabled": "true",
+                                          "seed_decode_tps": "85"}]})
+    b, s = cfg.backends[0], cfg.settings
+    assert s.listen_port == 4011 and isinstance(s.listen_port, int)
+    assert b.slots == 4 and isinstance(b.slots, int)
+    assert b.enabled is True
+    assert b.seed_decode_tps == 85.0
+
+
+def test_ambiguous_types_rejected_with_field_name():
+    with pytest.raises(ValueError, match=r"Backend\.slots"):
+        Config.from_dict({"backends": [{"id": "a", "name": "A",
+                                        "base_url": "http://a/v1",
+                                        "slots": "lots"}]})
+    with pytest.raises(ValueError, match=r"Backend\.id"):
+        Config.from_dict({"backends": [{"id": 7, "name": "A",
+                                        "base_url": "http://a/v1"}]})
+    with pytest.raises(ValueError, match=r"Backend\.models"):
+        Config.from_dict({"backends": [{"id": "a", "name": "A",
+                                        "base_url": "http://a/v1",
+                                        "models": "q5_k_m"}]})
+    with pytest.raises(ValueError, match=r"Settings\.listen_port"):
+        Settings(listen_port="not-a-port")
+
+
+def test_bom_prefixed_config_loads(tmp_path):
+    """A config hand-edited on Windows carries a UTF-8 BOM; plain utf-8 +
+    json.load rejects it and the service refuses to start on an invisible
+    character. utf-8-sig accepts both flavors."""
+    import json
+    p = tmp_path / "config.json"
+    body = json.dumps({"backends": [{"id": "a", "name": "A",
+                                     "base_url": "http://a/v1"}]})
+    p.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    cfg = Config.load(str(p))
+    assert cfg.backends[0].id == "a"
+    # BOM-less file still loads
+    p.write_bytes(body.encode("utf-8"))
+    assert Config.load(str(p)).backends[0].id == "a"
+
+
+def test_set_manual_validates_like_a_load():
+    """The dashboard PATCH path writes through set_manual - it must not be
+    a bypass around the type checks."""
+    b = Backend(id="x", name="X", base_url="http://x/v1")
+    b.set_manual("slots", "4")
+    assert b.slots == 4 and b.is_manual("slots")
+    with pytest.raises(ValueError, match=r"Backend\.slots"):
+        b.set_manual("slots", "lots")
+    assert b.slots == 4          # rejected value did not stick
+    assert b.is_manual("slots")  # the earlier VALID pin still stands
+    # Review finding (diff pass #1): a rejected value must not leave the
+    # field pinned manual - that would save it at its old default forever
+    # and detection could never fill it again.
+    b2 = Backend(id="y", name="Y", base_url="http://y/v1")
+    with pytest.raises(ValueError, match=r"Backend\.slots"):
+        b2.set_manual("slots", "lots")
+    assert b2.slots == 1                          # untouched default
+    assert not b2.is_manual("slots")              # still auto
+    assert "slots" not in Config._backend_to_dict(b2)   # not pinned into the file
+
+
+def test_nonfinite_numbers_and_bad_elements_rejected():
+    """Review finding (diff pass #1): float() accepts inf/nan and JSON
+    parses bare NaN/Infinity literals - an Infinity seed would read as
+    infinitely fast forever, a nan TTL kills stickiness silently. And
+    list/dict containers carried unchecked element types - api_keys=[123]
+    raises AttributeError inside the auth compare, 500-ing EVERY
+    authenticated request. The door closes both."""
+    with pytest.raises(ValueError, match=r"Settings\.stickiness_ttl_s"):
+        Settings(stickiness_ttl_s="nan")
+    with pytest.raises(ValueError, match=r"Settings\.stickiness_ttl_s"):
+        Settings(stickiness_ttl_s=float("inf"))
+    with pytest.raises(ValueError, match=r"Backend\.seed_decode_tps"):
+        Config.from_dict({"backends": [{"id": "a", "name": "A",
+                                        "base_url": "http://a/v1",
+                                        "seed_decode_tps": "1e400"}]})
+    with pytest.raises(ValueError, match=r"Backend\.seed_decode_tps"):
+        Config.from_dict({"backends": [{"id": "a", "name": "A",
+                                        "base_url": "http://a/v1",
+                                        "seed_decode_tps": float("inf")}]})
+    with pytest.raises(ValueError, match=r"Settings\.api_keys\[0\]"):
+        Settings(api_keys=[123])
+    with pytest.raises(ValueError, match=r"Backend\.models\[1\]"):
+        Backend(id="a", name="A", base_url="http://a/v1", models=["ok", 5])
+    with pytest.raises(ValueError, match=r"Backend\.serves"):
+        Backend(id="a", name="A", base_url="http://a/v1", serves={"a": 1})

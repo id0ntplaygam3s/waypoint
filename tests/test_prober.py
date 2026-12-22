@@ -426,3 +426,13 @@ async def test_stock_health_backend_not_phantom_cold(fake_launcher, probe_client
             f"phantom cold load charged: {br.reason}"
     finally:
         await p.stop()
+
+
+def test_note_helpers_ignore_removed_backend():
+    """Hunter finding B: the proxy reports outcomes for backends an admin may
+    DELETE while the request is in flight - the helpers must ignore a missing
+    state, not raise KeyError into the request handler (which turned a fully
+    served completion into a bare 500)."""
+    p = Prober({}, interval=0.1, timeout=0.5, strikes=2)
+    p.note_request_failure("gone", "connect error")   # must not raise
+    p.note_success("gone")                            # must not raise

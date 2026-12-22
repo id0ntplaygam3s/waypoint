@@ -639,3 +639,144 @@ async def test_admin_change_password(fake_launcher, waypoint_launcher, tmp_path)
         assert stored.startswith("pbkdf2$")
         assert verify_password(NEW_PW, stored)
         assert NEW_PW not in open(cfg_path, encoding="utf-8").read()
+
+
+async def test_settings_patch_is_all_or_nothing(fake_launcher, waypoint_launcher, tmp_path):
+    """Review finding (diff pass #1): the settings PATCH returned 400
+    mid-loop, after earlier keys had already been applied in memory - the
+    saved file kept the old values while routing used the new ones, and the
+    next unrelated save would persist the rejected body. The whole body
+    must be valid before ANY key is applied."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        r = await c.patch("/admin/api/settings",
+                          json={"best_order": ["a"], "default_model": 42},
+                          headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 400
+        # nothing applied: memory AND the saved file keep the old values
+        assert appobj.config.settings.best_order == []
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["best_order"] == []
+        assert on_disk["settings"]["default_model"] == MODEL
+        # a fully valid body still applies and saves
+        r = await c.patch("/admin/api/settings",
+                          json={"best_order": ["a"], "default_model": MODEL},
+                          headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
+        assert appobj.config.settings.best_order == ["a"]
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["best_order"] == ["a"]
+
+
+# ---------- robustness against admin actions mid-request (hunter finding B) ----------
+
+async def test_delete_backend_midflight_still_serves(fake_launcher, waypoint_launcher, tmp_path):
+    """Hunter finding B (HIGH): DELETE purged the backend's state while a
+    request was in flight; the completion then called note_success on the
+    missing state -> KeyError escaped the handler and the client got a bare
+    500 although the engine had served the full completion. The post-
+    response learning pass also re-created the stats row DELETE had just
+    purged - an orphan that survived every restart."""
+    import sqlite3
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    db_path = str(tmp_path / "db.sqlite")
+    base, appobj = waypoint_launcher(cfg, db_path, cfg_path)
+
+    async with _client(base) as c:
+        # stretch generation so the request is still in flight at DELETE time
+        await a.lever(c, slow_s=1.5)
+        task = asyncio.create_task(
+            c.post("/v1/chat/completions", json=chat_body(), headers=auth()))
+        # wait until the engine is really generating, then pull the rug out
+        for _ in range(100):
+            if (await a.state(c))["inflight"]:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail("request never reached the engine")
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        r = await c.delete("/admin/api/backends/a",
+                           headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
+        r = await task
+        # the engine served it: bookkeeping must not turn that into a 500
+        assert r.status_code == 200
+        assert r.json()["choices"][0]["message"]["content"]
+
+    # and the learning pass must not re-create the purged row
+    db = sqlite3.connect(db_path)
+    rows = db.execute("SELECT backend_id FROM stats").fetchall()
+    db.close()
+    assert rows == []
+
+
+# ---------- robustness of the auth/CSRF surface (full-codebase audit F1/F5) ----------
+
+async def test_nonascii_bearer_token_gets_clean_401(fake_launcher, waypoint_launcher, tmp_path):
+    """Regression (audit F1): hmac.compare_digest raises TypeError on
+    non-ASCII str, so one client that mis-decodes its key file (any non-ASCII
+    byte in the Bearer token) turned every /v1 call into a 500 instead of a
+    clean 401. Raw UTF-8 bytes on the wire reproduce it exactly."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, _app = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                   str(tmp_path / "config.json"))
+    bad_auth = {"Authorization": ("Bearer clé-ferrée").encode("utf-8")}
+    async with _client(base) as c:
+        r = await c.get("/v1/models", headers=bad_auth)
+        assert r.status_code == 401
+        r = await c.post("/v1/chat/completions", json=chat_body(),
+                         headers=bad_auth)
+        assert r.status_code == 401
+        # the valid key still works right after
+        r = await c.get("/v1/models", headers=auth())
+        assert r.status_code == 200
+
+
+async def test_nonascii_csrf_header_gets_clean_403(fake_launcher, waypoint_launcher, tmp_path):
+    """Same bug class on the admin CSRF compare: a non-ASCII X-CSRF-Token
+    header raised TypeError (500) instead of the intended 403."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, _app = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                   str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        assert r.status_code == 200
+        r = await c.post("/admin/api/backends/s9",
+                         headers={"X-CSRF-Token": "ünïcödé".encode("utf-8")},
+                         json={"id": "s9", "name": "S9", "base_url": "http://s9/v1"})
+        assert r.status_code == 403
+
+
+async def test_admin_sessions_swept_when_store_grows(fake_launcher, waypoint_launcher, tmp_path):
+    """Regression (audit F5): sessions were only popped on logout, so every
+    browser that vanished leaked an entry forever. Once the store grows past
+    the sweep threshold, expired entries must be dropped - and the live
+    session must survive the sweep."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        token = r.json()["csrf"]
+        # 300 dead sessions (expired long ago) + the live one
+        for i in range(300):
+            appobj.sessions[f"dead-{i}"] = time.time() - 10
+        assert len(appobj.sessions) == 301
+        r = await c.get("/admin/api/overview")     # touches _admin_authed -> sweep
+        assert r.status_code == 200
+        assert token in appobj.sessions            # live session kept
+        assert len(appobj.sessions) == 1           # expired ones swept
