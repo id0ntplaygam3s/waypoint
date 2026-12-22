@@ -12,6 +12,7 @@ Fault levers (for tests, via REST control API on the same port):
   POST /_lever {"offline": true}          -> stop answering entirely (black hole)
   POST /_lever {"stall": 30}              -> accept connections, never respond
   POST /_lever {"load": true|false}       -> force engine loaded/unloaded state
+  POST /_lever {"loading_s": 5}           -> simulate mid-load (props answer 503)
   POST /_lever {"unload_after": 12}       -> change idle-unload timer
   POST /_lever {"decode_tps": 40}         -> change simulated speed
   POST /_lever {"cold_load_s": 75}        -> change cold-load time
@@ -20,6 +21,19 @@ Fault levers (for tests, via REST control API on the same port):
   POST /_lever {"noise": true}            -> stream heartbeats (SSE comment +
                                              empty-delta chunk) before content
   GET  /_state                            -> snapshot of simulated state
+
+Metadata endpoints (auto-discovery):
+  Keyed engines (api_key set) answer 401 on /props and /v1/models without
+  the Bearer key while /health stays open - the live fleet's exact
+  behavior, so discovery-auth regressions fail here.
+  /v1/models  always present; advertises the image modality only when the
+              engine config says images=True (verified llama.cpp shape:
+              data[].architecture.input_modalities + context_length).
+  /props      llama.cpp family only (props_enabled): VERIFIED b13595 shape
+              (total_slots, modalities.{vision,video,audio},
+              default_generation_settings.n_ctx). Answers 503
+              {"error":{"message":"Loading model"...}} while mid-load,
+              exactly like a real llama.cpp server.
 
 The point of the harness: router decisions can be tested deterministically
 against known simulated hardware before touching real machines.
@@ -55,6 +69,19 @@ class SimConfig:
     # stock-llama.cpp-style /health: plain {"status": "ok"} with no
     # load-state keys at all (verified shape, llama.cpp b13595)
     bare_health: bool = False
+    # auto-discovery metadata: /v1/models is always on; /props only when
+    # props_enabled (llama.cpp family). n_ctx is the context window every
+    # endpoint reports; props_vision/props_slots override the /props facts
+    # (None = derive: vision from images, slots from cfg.slots).
+    n_ctx: int = 131072
+    props_enabled: bool = False
+    props_vision: bool | None = None
+    props_slots: int | None = None
+    # keyed engine (real-fleet behavior, verified 2026-12): when set, the
+    # metadata endpoints demand "Authorization: Bearer <api_key>" (401
+    # otherwise) while /health stays open - exactly how the live engines
+    # behave, so discovery-authentication regressions get caught here.
+    api_key: str = ""
 
 
 @dataclass
@@ -106,7 +133,7 @@ class FakeEngine:
             "loaded": self.loaded and not loading,
             "loading": loading,
             "service": "fake",
-            "max_context": 131072,
+            "max_context": self.cfg.n_ctx,
         }
         if self.cfg.images is not None:
             h["images"] = self.cfg.images
@@ -265,7 +292,8 @@ class FakeEngine:
     def metrics(self) -> dict:
         loading = self.loading_until is not None and time.time() < self.loading_until
         return {
-            "engine": {"model": self.cfg.model, "version": "fake", "max_context": 131072},
+            "engine": {"model": self.cfg.model, "version": "fake",
+                       "max_context": self.cfg.n_ctx},
             "live": {
                 "state": "generating" if self.inflight else ("loading" if loading else ("idle" if self.loaded else "unloaded")),
                 "queued": len(self.queue),
@@ -332,11 +360,42 @@ def build_app(cfg: SimConfig, engine: FakeEngine | None = None) -> Starlette:
         except ConnectionError:
             return Response(status_code=503)
 
+    def _keyed_unauthorized(req) -> bool:
+        # keyed engines guard the metadata endpoints (not /health)
+        return bool(cfg.api_key) and \
+            req.headers.get("authorization") != "Bearer " + cfg.api_key
+
     async def models(_req):
+        if _keyed_unauthorized(_req):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        # verified b13595 behavior: mid-load, /v1/models answers 503 too
+        if eng.loading_until is not None and time.time() < eng.loading_until:
+            return JSONResponse({"error": {"message": "Loading model"}},
+                                status_code=503)
         return JSONResponse({"object": "list", "data": [
             {"id": cfg.model, "object": "model", "owned_by": "fake",
-             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
-             "context_length": 131072}]})
+             "architecture": {"input_modalities":
+                                  ["text", "image"] if cfg.images else ["text"],
+                              "output_modalities": ["text"]},
+             "context_length": cfg.n_ctx}]})
+
+    async def props(_req):
+        if _keyed_unauthorized(_req):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        # llama.cpp family only; verified b13595 mid-load behavior: 503 with
+        # {"error":{"message":"Loading model",...}} - discovery must skip it
+        if not cfg.props_enabled:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if eng.loading_until is not None and time.time() < eng.loading_until:
+            return JSONResponse({"error": {"message": "Loading model"}},
+                                status_code=503)
+        return JSONResponse({
+            "total_slots": cfg.props_slots if cfg.props_slots is not None else cfg.slots,
+            "modalities": {"vision": bool(cfg.props_vision if cfg.props_vision
+                                          is not None else cfg.images),
+                           "video": False, "audio": False},
+            "default_generation_settings": {"n_ctx": cfg.n_ctx},
+        })
 
     async def chat(req):
         body = await req.json()
@@ -363,6 +422,10 @@ def build_app(cfg: SimConfig, engine: FakeEngine | None = None) -> Starlette:
                 if eng._unload_task is not None:
                     eng._unload_task.cancel()
                 eng.loaded = bool(v)
+            elif k == "loading_s":
+                # simulate mid-load: metadata endpoints answer 503 like a
+                # real llama.cpp server; seconds of simulated load time
+                eng.loading_until = time.time() + float(v)
             else:
                 return JSONResponse({"error": f"unknown lever {k}"}, status_code=400)
         return JSONResponse({"ok": True})
@@ -379,6 +442,7 @@ def build_app(cfg: SimConfig, engine: FakeEngine | None = None) -> Starlette:
 
     routes = [
         Route("/health", health), Route("/v1/models", models),
+        Route("/props", props),
         Route("/v1/chat/completions", chat, methods=["POST"]),
         Route("/metrics", metrics), Route("/_lever", lever, methods=["POST"]),
         Route("/_state", state),
@@ -392,10 +456,17 @@ def make_engine(decode_tps: float = 100.0, cold_load_s: float = 0.0,
                 prefill_tps: float = 2000.0,
                 images: bool | None = None, idle_unload: float | None = None,
                 load_time_s: float | None = None,
-                bare_health: bool = False) -> tuple[FakeEngine, SimConfig]:
+                bare_health: bool = False,
+                n_ctx: int = 131072, props_enabled: bool = False,
+                props_vision: bool | None = None,
+                props_slots: int | None = None,
+                api_key: str = "") -> tuple[FakeEngine, SimConfig]:
     cfg = SimConfig(decode_tps=decode_tps, cold_load_s=cold_load_s,
                     unload_after_s=unload_after_s, slots=slots, model=model,
                     start_loaded=start_loaded, prefill_tps=prefill_tps,
                     images=images, idle_unload=idle_unload,
-                    load_time_s=load_time_s, bare_health=bare_health)
+                    load_time_s=load_time_s, bare_health=bare_health,
+                    n_ctx=n_ctx, props_enabled=props_enabled,
+                    props_vision=props_vision, props_slots=props_slots,
+                    api_key=api_key)
     return FakeEngine(cfg), cfg

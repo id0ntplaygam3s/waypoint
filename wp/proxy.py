@@ -173,8 +173,12 @@ class Proxy:
         if requested in ("auto", "fast", "best"):
             model = s.default_model
             if not model:
-                models = {m for b in self.config.backends if b.enabled
-                          for m in b.client_models()}
+                models = set()
+                for b in self.config.backends:
+                    if not b.enabled:
+                        continue
+                    st = self.states.get(b.id)
+                    models.update(st.client_models() if st else b.client_models())
                 if len(models) == 1:
                     model = next(iter(models))
             return model or "", requested
@@ -188,9 +192,10 @@ class Proxy:
                 continue
             if job.needs_tools and not b.tools:
                 continue
-            if job.needs_vision and not st.cap("vision", b.vision):
+            if job.needs_vision and not st.eff("vision"):
                 continue
-            if job.model and b.client_models() and job.model not in b.client_models():
+            served = st.client_models()
+            if job.model and served and job.model not in served:
                 continue
             out.append(st)
         return out
@@ -334,7 +339,7 @@ class Proxy:
         if key:                       # keyless LAN engines are legitimate
             headers["Authorization"] = f"Bearer {key}"
         payload = dict(body)
-        payload["model"] = b.client_models().get(job.model, job.model)
+        payload["model"] = st.client_models().get(job.model, job.model)
         was_idle = st.state == State.ONLINE_IDLE
 
         streaming = bool(body.get("stream"))

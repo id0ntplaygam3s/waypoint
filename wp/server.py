@@ -23,7 +23,8 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__
 from .backends import BackendState, Prober
-from .config import Backend, Config
+from .config import AUTO_FIELDS, Backend, Config
+from .discovery import Detected, Discoverer
 from .proxy import Proxy
 from .router import Router
 from .stats import Learner
@@ -39,14 +40,26 @@ SESSION_TTL_S = 7 * 86400          # admin session lifetime; slides on activity
 from .passwd import hash_password, verify_password  # noqa: E402,F401
 
 
-def _backend_dict(b: Backend, public: bool) -> dict:
+def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> dict:
     """Backend fields safe to return. The direct key never leaves the server
     (admins get "" so a blank form field means 'keep existing'); the public
-    logged-out view also drops the env-var name."""
-    d = dict(b.__dict__)
+    logged-out view also drops the env-var name.
+
+    With a state attached, the auto/manual bookkeeping rides along so the
+    dashboard can badge every field and warn on divergence:
+      explicit  - fields pinned by the user (config file / dashboard form)
+      detected  - what the engine reports (AUTO fields only)
+      effective - what routing actually uses (manual > detected > default)
+    Private attributes (_explicit, ...) never serialize."""
+    d = {k: v for k, v in b.__dict__.items() if not k.startswith("_")}
     d["api_key"] = ""
     if public:
         d.pop("api_key_env", None)
+    if st is not None:
+        d["explicit"] = sorted(b._explicit or [])
+        det = st.detected or {}
+        d["detected"] = {k: v for k, v in det.items() if k in AUTO_FIELDS}
+        d["effective"] = {f: st.eff(f) for f in AUTO_FIELDS}
     return d
 
 
@@ -54,6 +67,9 @@ class App:
     def __init__(self, config: Config, db_path: str = "waypoint.db"):
         self.config = config
         self.learner = Learner(db_path)
+        # engine-reported facts (0.3.5 auto-discovery): own SQLite table in
+        # the same state DB, persisted separately from config.json
+        self.detected = Detected(db_path)
         self.states: dict[str, BackendState] = {}
         self._sync_backends()
         self.router = Router(config, self.states, self.learner,
@@ -63,16 +79,26 @@ class App:
                              strikes=config.settings.probe_fail_strikes,
                              idle_interval=config.settings.probe_idle_interval_s,
                              on_event=self._on_state_change,
-                             on_cold_load=self._on_cold_load)
+                             on_cold_load=self._on_cold_load,
+                             detected=self.detected)
+        # slow metadata poller (/props, /v1/models); interval 0 disables it
+        self.discoverer = Discoverer(self.states, self.detected,
+                                     interval=config.settings.discover_interval_s,
+                                     timeout=config.settings.probe_timeout_s)
         self.proxy = Proxy(config, self.states, self.router, self.learner,
                            prober=self.prober)
         self.sessions: dict[str, float] = {}     # token -> expiry
         self.app = self._build_app()
 
+    def _new_state(self, b: Backend) -> BackendState:
+        # the detected view is the store's own live dict: discovery and the
+        # health feed update it in place, eff() sees it with zero sync code
+        return BackendState(backend=b, detected=self.detected.facts_for(b.id))
+
     def _sync_backends(self) -> None:
         for b in self.config.backends:
             if b.id not in self.states:
-                self.states[b.id] = BackendState(backend=b)
+                self.states[b.id] = self._new_state(b)
 
     async def _on_state_change(self, backend_id: str, old, new) -> None:
         log.info("backend %s: %s -> %s", backend_id, old, new)
@@ -104,12 +130,12 @@ class App:
             b = st.backend
             if not b.enabled:
                 continue
-            for m in (b.client_models() or {"(unknown)": ""}):
+            for m in (st.client_models() or {"(unknown)": ""}):
                 models.setdefault(m, {
                     "models": [], "tools": b.tools,
-                    "vision": st.cap("vision", b.vision),
-                    "max_context": st.cap("max_context", b.max_context),
-                    "idle_unload_s": st.cap("idle_unload_s", b.idle_unload_s),
+                    "vision": st.eff("vision"),
+                    "max_context": st.eff("max_context"),
+                    "idle_unload_s": st.eff("idle_unload_s"),
                     "reported_model": st.observed.get("model", ""),
                 })
                 models[m]["models"].append(b.id)
@@ -169,14 +195,13 @@ class App:
         return JSONResponse({
             "ok": True, "version": __version__, "time": time.time(),
             "backends": {bid: {"state": st.state.value, "latency_ms": st.last_latency_ms,
-                               "active": len(st.active), "slots": st.backend.slots,
+                               "active": len(st.active), "slots": st.eff("slots"),
                                "decode_tps": (learned.get(bid) or {}).get("decode_tps"),
                                "last_busy_s": (round(time.time() - st.last_busy, 1)
                                                if st.last_busy else None),
                                "failures": st.failures, "last_error": st.last_error,
                                "model": st.observed.get("model", ""),
-                               "idle_unload_s": st.cap("idle_unload_s",
-                                                       st.backend.idle_unload_s)}
+                               "idle_unload_s": st.eff("idle_unload_s")}
                          for bid, st in self.states.items()},
             "queued": len(self.router.waiting),
             "decisions": self.router.decisions[-50:],
@@ -191,7 +216,8 @@ class App:
             "settings": self._settings_public(),
             "stats": self.learner.snapshot(),
             "queued": len(self.router.waiting),
-            "backend_list": [_backend_dict(b, public=True) for b in cfg.backends],
+            "backend_list": [_backend_dict(b, public=True, st=self.states.get(b.id))
+                             for b in cfg.backends],
         })
 
     def _settings_public(self) -> dict:
@@ -267,18 +293,28 @@ class App:
         if path == "backends" and request.method == "GET":
             # the direct key never echoes back (blank = "keep existing" in the
             # edit form); the env-var name is fine to show an authenticated admin
-            return JSONResponse([_backend_dict(b, public=False) for b in cfg.backends])
+            return JSONResponse([_backend_dict(b, public=False,
+                                               st=self.states.get(b.id))
+                                 for b in cfg.backends])
         if path == "backends" and request.method == "POST":
             data = await request.json()
             try:
-                b = Backend(**{k: v for k, v in data.items() if k in Backend.__dataclass_fields__})
+                # a null field (auto-toggled form field) takes the
+                # constructor default, not None
+                b = Backend(**{k: v for k, v in data.items()
+                               if k in Backend.__dataclass_fields__ and v is not None})
             except TypeError as e:
                 return JSONResponse({"error": str(e)}, status_code=400)
+            # every field sent with a value is a deliberate manual pin; an
+            # auto-toggled field arrives as null and stays on auto
             if any(existing.id == b.id for existing in cfg.backends):
                 return JSONResponse({"error": f"backend id '{b.id}' exists"}, status_code=409)
+            b._explicit = {k for k, v in data.items()
+                           if k in Backend.__dataclass_fields__ and v is not None}
             cfg.backends.append(b)
-            self.states[b.id] = BackendState(backend=b)
+            self.states[b.id] = self._new_state(b)
             self.prober.wake()   # probe the new backend now, not after a slow deadline
+            self.discoverer.wake()
             cfg.save(self._config_path)
             return JSONResponse({"ok": True, "id": b.id})
         if path.startswith("backends/") and request.method in ("PATCH", "DELETE"):
@@ -290,7 +326,9 @@ class App:
                 cfg.backends.remove(b)
                 self.states.pop(bid, None)
                 self.learner.reset(bid)   # no orphan learned stats for a removed machine
+                self.detected.purge(bid)  # ...or detected facts
                 self.prober.wake()   # rescan deadlines without the removed backend
+                self.discoverer.wake()
             else:
                 data = await request.json()
                 if "id" in data and data["id"] != b.id:
@@ -298,9 +336,19 @@ class App:
                         {"error": "backend id cannot be changed (delete and re-add)"},
                         status_code=400)
                 for k, v in data.items():
-                    if k in Backend.__dataclass_fields__:
-                        setattr(b, k, v)
+                    if k not in Backend.__dataclass_fields__:
+                        continue
+                    if k in AUTO_FIELDS:
+                        # a value pins the field (manual); null resets it to
+                        # auto - detection may fill it again
+                        if v is None:
+                            b.reset_auto(k)
+                        else:
+                            b.set_manual(k, v)
+                    elif v is not None:
+                        b.set_manual(k, v)   # manual-only field: remember the pin
             cfg.save(self._config_path)
+            self.discoverer.wake()
             return JSONResponse({"ok": True})
         if path == "settings" and request.method == "PATCH":
             data = await request.json()
@@ -372,12 +420,15 @@ class App:
     async def _startup(self):
         self._config_path = getattr(self, "_config_path", "config.json")
         self.prober.start()
+        self.discoverer.start()
         log.info("waypoint up: %d backends, port %d", len(self.config.backends),
                  self.config.settings.listen_port)
 
     async def _shutdown(self):
+        await self.discoverer.stop()
         await self.prober.stop()
         await self.proxy.aclose()
+        self.detected.close()
         self.learner.close()
 
 

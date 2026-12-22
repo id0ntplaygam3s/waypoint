@@ -321,12 +321,18 @@ def test_wake_timing_discriminators():
 # ---------- config sync: engine-reported facts ----------
 
 
-async def test_health_facts_ingested_into_observed(fake_launcher, probe_client):
-    """Facts the engine reports on /health land in st.observed and win over
-    stale config: vision, context window, model id, idle-unload window."""
+async def test_health_facts_ingested_into_observed_and_detected(fake_launcher,
+                                                                tmp_path):
+    """Facts the engine reports on /health land in st.observed (display) and,
+    when a Detected store is wired, the routing-relevant AUTO subset
+    (max_context, vision, idle_unload_s) also feeds detection - persisted
+    like any discovery. Display facts (model id, load time) stay out of
+    the store; fields the engine does not report keep their config value."""
+    from wp.discovery import Detected
     h = fake_launcher(images=True, idle_unload=1500.0, load_time_s=30.0)
     st = _mk(h.base_url, vision=False)      # config still says: no vision
-    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2)
+    det = Detected(str(tmp_path / "detected.db"))
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2, detected=det)
     p.start()
     try:
         assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
@@ -336,9 +342,17 @@ async def test_health_facts_ingested_into_observed(fake_launcher, probe_client):
         assert st.observed["model"] == "fake-model"
         assert st.observed["idle_unload_s"] == 1500.0   # direct field wins
         assert st.observed["load_time_s"] == 30.0
-        assert st.cap("tools", True) is True            # not reported -> config
+        # the routing-relevant subset ALSO feeds the detected store
+        assert await _wait_until(lambda: det.get("b").get("vision") is True), \
+            "health facts never reached the detected store"
+        got = det.get("b")
+        assert got["max_context"] == 131072
+        assert got["idle_unload_s"] == 1500.0
+        assert "model" not in got and "load_time_s" not in got
+        assert st.backend.tools is True            # not reported -> config
     finally:
         await p.stop()
+        det.close()
 
 
 def test_note_health_discriminators():

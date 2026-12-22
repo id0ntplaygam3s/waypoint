@@ -3,6 +3,67 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.3.5 — 2026-12-22
+
+### Added
+
+- **Auto-discovery of backend settings.** A backend now needs only `id`,
+  `name` and `base_url` (plus an API key if the engine requires one).
+  Waypoint detects the rest from the engine itself — the model ids it
+  serves, its context window, whether it takes images, its parallel
+  inference slots and its idle-unload window — and keeps the detected
+  facts in the state DB, never in `config.json`.
+  - New `wp/discovery.py`: a `Detected` store (SQLite, persists across
+    restarts, purged with the backend on delete) and a slow `Discoverer`
+    (`settings.discover_interval_s`, default 60 s; `0` disables) that
+    polls `/v1/models` and llama.cpp's `/props`. Field shapes verified
+    against stock llama.cpp b13595, not guessed.
+  - **Non-waking, verified on b13595**: `/props` and `/v1/models` answer
+    from cached metadata while the model sleeps (no load activity in the
+    server log) and answer 503 mid-load — discovery treats any non-200 as
+    "skip this cycle": never a probe failure, never a state change. The
+    prober's existing `/health` answers feed the same store for free, so
+    facts stay fresh with no extra traffic.
+  - **Authenticated when the engine is**: keyed engines answer 401 on
+    `/props` and `/v1/models` without the Bearer key (verified on a live
+    keyed fleet; `/health` stays open). The discoverer sends the backend's
+    own key exactly like forwarded traffic; a 401 is a silent skip.
+  - **Idle-unload verified live on a two-family fleet**: engines left past
+    their idle window unloaded right on schedule (both families, confirmed
+    from engine-side telemetry and VRAM) while discovery kept polling —
+    polling never resets the idle timer and never wakes a sleeping engine.
+  - **Priority: manual > detected > default.** A field present in
+    `config.json` (or set in the dashboard) is manual and always wins; an
+    omitted (or null) field is auto — detection fills it, the built-in
+    default is the last resort. This inverts the old behavior where an
+    engine report silently overrode config.
+- Dashboard: every auto-capable field gets an **auto** toggle (checked =
+  follow the engine; saving unchecked pins it manual), a one-click
+  **reset all to auto**, and a divergence warning when a pinned value
+  disagrees with what the engine reports. The backends table shows the
+  effective value with its source (manual / detected / default) and flags
+  rows whose manual value diverges from detection.
+- Tests: `tests/test_config.py` (manual/auto tracking, save semantics,
+  defaults drift-guard), `tests/test_discovery.py` (parsers against the
+  verified shapes, store persistence, the discoverer's skip rules incl.
+  mid-load 503), plus reworked prober/router/server tests for the new
+  priority. `tests/fake_backend.py` grew `/props`, a mid-load 503 lever
+  and per-engine `n_ctx`/modality controls.
+
+### Changed
+
+- **Upgrade path:** values already in your `config.json` are treated as
+  manual — deliberate choices keep winning, nothing flips silently on
+  upgrade. Where a manual value now disagrees with the engine's report
+  (previously the report won), the dashboard warns and offers per-field
+  and one-click reset-to-auto.
+- `GET /admin/api/backends` carries `explicit` (pinned fields),
+  `detected` (engine-reported facts) and `effective` (what routing uses)
+  per backend. Admin `PATCH` with a field set to `null` resets that field
+  to auto; `DELETE` also purges the backend's detected facts.
+- README, `config.example.json`: the minimal-backend shape and the
+  manual/detected/default priority.
+
 ## 0.3.4 — 2026-12-22
 
 ### Fixed

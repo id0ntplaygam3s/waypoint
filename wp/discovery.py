@@ -1,0 +1,386 @@
+"""Auto-discovery: engine-reported facts, detected and persisted SEPARATELY
+from config.json.
+
+Two halves:
+  Detected   - the store: last facts seen per backend, persisted in the same
+               SQLite DB as learned stats. A detected fact never goes into
+               config.json (that would pin it as a manual override behind the
+               user's back); config stays exactly what the user wrote.
+  Discoverer - the slow poller: fetches the engine's metadata endpoints
+               (/v1/models, and llama.cpp's /props) at a leisurely cadence
+               and feeds Detected. The prober's existing /health answers
+               feed the same store for free (Prober.detected wiring in
+               backends.py) - no extra traffic for facts health already
+               carries.
+
+Non-waking contract (verified against stock llama.cpp b13595 with
+--sleep-idle-seconds, 2026-12):
+  - /health, /props and /v1/models all answer from cached metadata while
+    the model is SLEEPING - none of them loads the model (server log shows
+    no load activity for any of the three while asleep).
+  - Mid-load they answer 503 {"error":{"message":"Loading model",...}} -
+    any non-200 is "skip this cycle": never a failure, never a state
+    change, never a strike against the backend.
+  - Endpoints an engine does not implement answer 404 - ignored silently.
+  - Keyed engines guard /props and /v1/models with 401 without the Bearer
+    key (/health stays open; verified on the live fleet 2026-12) - the
+    Discoverer sends the backend's own key, exactly like forwarded traffic.
+
+Field names below are the VERIFIED shapes from that test, not guesses:
+  /props:  total_slots, modalities.{vision,video,audio},
+           default_generation_settings.n_ctx (per-slot context window)
+  /v1/models: data[].id, data[].architecture.input_modalities,
+           data[].meta.n_ctx (llama.cpp) / data[].context_length (generic)
+
+Priority (BackendState.eff in backends.py): manual (config file / dashboard)
+> detected (here) > dataclass default. Detection only ever fills AUTO_FIELDS
+the user has not pinned, and the dashboard warns when a manual value
+diverges from the detected one.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import time
+
+import httpx
+
+from .backends import State
+from .config import AUTO_FIELDS
+
+# endpoints the discoverer polls (paths appended to base / host root)
+MODELS_PATH = "/models"        # appended to base_url (…/v1) - OpenAI standard
+PROPS_PATH = "/props"          # host root - llama.cpp family only; 404 elsewhere
+
+
+class Detected:
+    """Last-detected facts per backend, persisted in the state DB.
+
+    Mirrors the Learner pattern (stats.py): SQLite table + in-memory cache,
+    persist only on change so steady-state polling writes nothing.
+    """
+
+    FIELDS = AUTO_FIELDS   # ("models", "vision", "max_context", "slots", "idle_unload_s")
+
+    def __init__(self, db_path: str):
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS detected ("
+                        "backend_id TEXT PRIMARY KEY, "
+                        "models TEXT, vision INTEGER, max_context INTEGER, "
+                        "slots INTEGER, idle_unload_s REAL, "
+                        "source TEXT, seen_at REAL)")
+        self.db.commit()
+        self._cache: dict[str, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        for row in self.db.execute("SELECT backend_id, models, vision, max_context, "
+                                   "slots, idle_unload_s, source, seen_at FROM detected"):
+            bid, models_json, vision, mc, slots, iu, source, seen = row
+            facts: dict = {"source": source or "", "seen_at": seen or 0.0}
+            if models_json:
+                try:
+                    m = json.loads(models_json)
+                except ValueError:
+                    m = None
+                if isinstance(m, list):
+                    facts["models"] = [str(x) for x in m if str(x)]
+            if vision is not None:
+                facts["vision"] = bool(vision)
+            if mc:
+                facts["max_context"] = int(mc)
+            if slots:
+                facts["slots"] = int(slots)
+            if iu:
+                facts["idle_unload_s"] = float(iu)
+            self._cache[bid] = facts
+
+    def get(self, backend_id: str) -> dict:
+        """Current detected facts for one backend ({} when nothing detected).
+        Copy - callers must not mutate the cache."""
+        return dict(self._cache.get(backend_id, {}))
+
+    def facts_for(self, backend_id: str) -> dict:
+        """The store's OWN live dict for one backend (no copy): update()
+        mutations are visible through this reference immediately. App hands
+        it to BackendState as its zero-copy detected view."""
+        return self._cache.setdefault(backend_id, {})
+
+    def update(self, backend_id: str, facts: dict, source: str = "") -> bool:
+        """Merge engine-reported facts into the store.
+
+        Only AUTO_FIELDS keys are accepted; junk values are dropped (an
+        engine reporting garbage must not poison routing). Returns True when
+        at least one value CHANGED - persistence happens only then, so the
+        per-second health feed and the slow poller stay write-quiet.
+        seen_at/source record when the values last changed.
+        """
+        cur = self._cache.setdefault(backend_id, {})
+        changed = False
+        for k, v in facts.items():
+            if k not in self.FIELDS:
+                continue
+            v = _clean(k, v)
+            if v is None or cur.get(k) == v:
+                continue
+            cur[k] = v
+            changed = True
+        if changed:
+            cur["source"] = source or cur.get("source", "")
+            cur["seen_at"] = time.time()
+            self._persist(backend_id)
+        return changed
+
+    def purge(self, backend_id: str) -> bool:
+        """Forget everything detected about one backend (admin DELETE).
+        Returns True if there was anything to forget."""
+        had = self._cache.pop(backend_id, None) is not None
+        cur = self.db.execute("DELETE FROM detected WHERE backend_id = ?",
+                              (backend_id,))
+        self.db.commit()
+        return had or cur.rowcount > 0
+
+    def snapshot(self) -> dict[str, dict]:
+        """All stored facts (dashboard / diagnostics)."""
+        return {bid: dict(f) for bid, f in self._cache.items()}
+
+    def _persist(self, backend_id: str) -> None:
+        f = self._cache[backend_id]
+        models = f.get("models")
+        self.db.execute(
+            "INSERT OR REPLACE INTO detected VALUES (?,?,?,?,?,?,?,?)",
+            (backend_id,
+             json.dumps(models) if models else None,
+             f.get("vision"), f.get("max_context"), f.get("slots"),
+             f.get("idle_unload_s"), f.get("source", ""), f.get("seen_at", 0.0)))
+        self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+
+def _clean(field: str, v):
+    """Type-coerce a detected value; None = not usable, skip it."""
+    if field == "models":
+        if isinstance(v, (list, tuple)):
+            ids = [str(x) for x in v if isinstance(x, str) and x.strip()]
+            return ids or None
+        return None
+    if field == "vision":
+        return bool(v) if isinstance(v, bool) else None
+    if field == "max_context":
+        n = v if isinstance(v, int) and not isinstance(v, bool) else None
+        return n if n and n > 0 else None
+    if field == "slots":
+        n = v if isinstance(v, int) and not isinstance(v, bool) else None
+        return n if n and n >= 1 else None
+    if field == "idle_unload_s":
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return float(v)
+        return None
+    return None
+
+
+def _props_url(base_url: str) -> str:
+    """llama.cpp's /props lives at the host root (same derivation as
+    Backend.effective_health_url: strip a trailing /v1)."""
+    base = base_url.rstrip("/")
+    host = base[: -len("/v1")] if base.endswith("/v1") else base
+    return host + PROPS_PATH
+
+
+def parse_props(body: dict) -> dict:
+    """VERIFIED llama.cpp b13595 /props shape -> detected facts.
+
+    total_slots: parallel inference slots (top level).
+    modalities.vision: whether the loaded model takes images.
+    default_generation_settings.n_ctx: the PER-SLOT context window (with
+    --parallel N, llama.cpp splits -c across slots; this is what one request
+    actually gets - the right number for the router's context filter).
+    Unknown/missing keys are simply not reported.
+    """
+    facts: dict = {}
+    if not isinstance(body, dict):
+        return facts
+    ts = body.get("total_slots")
+    if isinstance(ts, int) and not isinstance(ts, bool) and ts >= 1:
+        facts["slots"] = ts
+    mod = body.get("modalities")
+    if isinstance(mod, dict) and isinstance(mod.get("vision"), bool):
+        facts["vision"] = mod["vision"]
+    dgs = body.get("default_generation_settings")
+    if isinstance(dgs, dict):
+        n_ctx = dgs.get("n_ctx")
+        if isinstance(n_ctx, (int, float)) and not isinstance(n_ctx, bool) and n_ctx > 0:
+            facts["max_context"] = int(n_ctx)
+    return facts
+
+
+def parse_models(body: dict) -> dict:
+    """OpenAI-standard /v1/models shape -> detected facts.
+
+    data[].id: the model ids the engine serves (llama.cpp also fills the
+    legacy "models" key with the same content - data wins, models is the
+    fallback).
+    data[].architecture.input_modalities: "image" in the list = vision.
+    data[].meta.n_ctx (llama.cpp) or data[].context_length (generic):
+    context window; with several models the max is stored (backend-level
+    field; an oversized request still fails safely upstream).
+    """
+    facts: dict = {}
+    if not isinstance(body, dict):
+        return facts
+    data = body.get("data")
+    if not isinstance(data, list):
+        data = body.get("models")
+    if not isinstance(data, list):
+        return facts
+    ids, ctxs = [], []
+    vision = False
+    saw_modality = False
+    for m in data:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id") or m.get("name")
+        if isinstance(mid, str) and mid.strip():
+            ids.append(mid.strip())
+        arch = m.get("architecture")
+        if isinstance(arch, dict) and isinstance(arch.get("input_modalities"), list):
+            saw_modality = True
+            if "image" in arch["input_modalities"]:
+                vision = True
+        meta = m.get("meta")
+        if isinstance(meta, dict):
+            n_ctx = meta.get("n_ctx")
+            if isinstance(n_ctx, (int, float)) and not isinstance(n_ctx, bool):
+                ctxs.append(int(n_ctx))
+        cl = m.get("context_length")
+        if isinstance(cl, (int, float)) and not isinstance(cl, bool):
+            ctxs.append(int(cl))
+    if ids:
+        facts["models"] = ids
+    if saw_modality:
+        facts["vision"] = vision
+    ctxs = [c for c in ctxs if c > 0]
+    if ctxs:
+        facts["max_context"] = max(ctxs)
+    return facts
+
+
+class Discoverer:
+    """Slow, non-waking metadata poller.
+
+    Cadence: discover_interval_s (default 60 s) - these facts change when
+    someone swaps a model or reconfigures an engine, not per second, and
+    the health feed already covers the fast path for free. A backend that
+    is offline, mid-load or disabled is skipped (nothing to learn, and a
+    mid-load 503 must not look like a failure). Backends whose AUTO fields
+    are ALL manual are skipped entirely: there is nothing to detect.
+    """
+
+    def __init__(self, states: dict, detected: Detected, *,
+                 interval: float = 60.0, timeout: float = 2.0):
+        self.states = states
+        self.detected = detected
+        self.interval = interval
+        self.timeout = timeout
+        self.hits: dict[str, int] = {}     # backend id -> discovery requests made (tests)
+        self._task: asyncio.Task | None = None
+        self._client: httpx.AsyncClient | None = None
+        self._stop = asyncio.Event()
+        self._wake = asyncio.Event()       # nudge: re-scan now (hot add/remove)
+
+    def start(self) -> None:
+        if self.interval <= 0:
+            return                          # discovery disabled by settings
+        # trust_env=False: same LAN-direct discipline as the prober
+        self._client = httpx.AsyncClient(timeout=self.timeout, trust_env=False)
+        self._task = asyncio.create_task(self._loop())
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        if self._client:
+            await self._client.aclose()
+
+    async def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.clear()
+            await self._cycle()
+            if self._stop.is_set():
+                break
+            stop_t = asyncio.ensure_future(self._stop.wait())
+            wake_t = asyncio.ensure_future(self._wake.wait())
+            try:
+                await asyncio.wait({stop_t, wake_t}, timeout=self.interval)
+            finally:
+                for t in (stop_t, wake_t):
+                    if not t.done():
+                        t.cancel()
+
+    async def _cycle(self) -> None:
+        targets = []
+        for st in self.states.values():
+            b = st.backend
+            if not b.enabled or st.state in (State.OFFLINE, State.ONLINE_LOADING,
+                                             State.DISABLED):
+                continue
+            if all(b.is_manual(f) for f in AUTO_FIELDS):
+                continue        # everything pinned: nothing to detect
+            targets.append(st)
+        if not targets:
+            return
+        await asyncio.gather(*(self._discover(st) for st in targets),
+                             return_exceptions=True)
+
+    async def _discover(self, st) -> None:
+        """One discovery pass for one backend. Every failure mode (offline,
+        401/404, 503 mid-load, junk body) is a silent skip: discovery must
+        never mark a backend down nor change its state."""
+        b = st.backend
+        assert self._client is not None
+        self.hits[b.id] = self.hits.get(b.id, 0) + 1
+        # Keyed engines answer 401 on /props and /v1/models without the key
+        # (verified on the live fleet 2026-12; /health stays open) - send the
+        # backend's own key exactly like forwarded traffic does. It only ever
+        # goes to the engine's own host, and httpx does not follow redirects,
+        # so a hostile redirect cannot leak it elsewhere.
+        headers = {}
+        key = b.resolved_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        facts: dict = {}
+        source = ""
+        # /props first: llama.cpp's values are the verified ones and win
+        # where both endpoints report the same fact.
+        try:
+            r = await self._client.get(_props_url(b.base_url), headers=headers)
+            if r.status_code == 200:
+                f = parse_props(r.json())
+                facts.update(f)
+                if f:
+                    source = "props"
+        except (httpx.HTTPError, ValueError):
+            pass
+        try:
+            r = await self._client.get(b.base_url.rstrip("/") + MODELS_PATH,
+                                       headers=headers)
+            if r.status_code == 200:
+                f = parse_models(r.json())
+                for k, v in f.items():
+                    facts.setdefault(k, v)
+                if f:
+                    source = (source + "+" if source else "") + "v1/models"
+        except (httpx.HTTPError, ValueError):
+            pass
+        if facts:
+            self.detected.update(b.id, facts, source=source)

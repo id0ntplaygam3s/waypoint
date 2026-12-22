@@ -82,10 +82,12 @@ async def test_status_open_and_secret_free(fake_launcher, waypoint_launcher, tmp
 
 async def test_status_and_models_reflect_engine_reported_facts(
         fake_launcher, waypoint_launcher, tmp_path):
-    """Engine-reported /health facts sync into /_status and /v1/models meta:
-    reported model, vision and idle-unload window override stale config."""
+    """0.3.5: engine-reported facts fill the AUTO fields (reported model,
+    vision, idle-unload window, context); a MANUAL config value always
+    wins over detection."""
     a = fake_launcher(images=True, idle_unload=1500.0)
     cfg = make_config([H("a", a, 100)])
+    cfg.backends[0].set_manual("max_context", 4096)   # manual pin
     base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
                                             str(tmp_path / "config.json"))
     async with _client(base) as c:
@@ -97,11 +99,12 @@ async def test_status_and_models_reflect_engine_reported_facts(
                 break
             await asyncio.sleep(0.1)
         assert st["backends"]["a"]["model"] == MODEL
-        assert st["backends"]["a"]["idle_unload_s"] == 1500.0
+        assert st["backends"]["a"]["idle_unload_s"] == 1500.0  # auto: detected
         r = await c.get("/v1/models", headers=auth())
         meta = next(m for m in r.json()["data"] if m["id"] == MODEL)["meta"]
         assert meta["reported_model"] == MODEL
-        assert meta["vision"] is True        # engine reports images; config default False
+        assert meta["vision"] is True        # auto: engine reports images
+        assert meta["max_context"] == 4096   # manual beats detected 131072
         assert meta["idle_unload_s"] == 1500.0
 
 
@@ -289,6 +292,83 @@ async def test_admin_login_and_csrf(fake_launcher, waypoint_launcher, tmp_path):
         assert r.status_code == 400
         r = await c.get("/admin/api/backends")
         assert any(b["id"] == "a" for b in r.json()), "backend a must keep its id"
+
+
+async def test_admin_backends_auto_manual_semantics(fake_launcher,
+                                                    waypoint_launcher, tmp_path):
+    """0.3.5 admin API: a value sent via POST/PATCH pins the field (manual),
+    a null resets it to auto. GET carries explicit/detected/effective so the
+    dashboard can badge every field; auto fields never enter config.json,
+    and DELETE purges detected facts along with the learned stats."""
+    a = fake_launcher(images=True, idle_unload=1500.0)
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)          # untracked backend -> full record (old shape)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    def on_disk():
+        return json.loads(open(cfg_path, encoding="utf-8").read())["backends"]
+
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        hdrs = {"X-CSRF-Token": r.json()["csrf"]}
+
+        # wait for the engine's facts to land via detection (health feed +
+        # first discovery cycle; fast cadence in tests)
+        b = {}
+        for _ in range(50):
+            b = next(x for x in (await c.get("/admin/api/backends")).json()
+                     if x["id"] == "a")
+            if b.get("detected", {}).get("vision"):
+                break
+            await asyncio.sleep(0.1)
+        assert b["detected"]["vision"] is True
+        assert b["detected"]["idle_unload_s"] == 1500.0
+        assert b["effective"]["vision"] is True     # auto: detection fills it
+        assert "_explicit" not in b, "private state must never serialize"
+
+        # PATCH a value: pins the field - manual beats the detected report
+        r = await c.patch("/admin/api/backends/a", json={"vision": False},
+                          headers=hdrs)
+        assert r.status_code == 200
+        b = next(x for x in (await c.get("/admin/api/backends")).json()
+                 if x["id"] == "a")
+        assert "vision" in b["explicit"]
+        assert b["effective"]["vision"] is False
+        rec = next(x for x in on_disk() if x["id"] == "a")
+        assert rec["vision"] is False               # persisted as manual
+        assert "max_context" not in rec             # auto stays out of the file
+
+        # PATCH null: reset to auto - detection fills it again, the pin
+        # leaves the saved record
+        r = await c.patch("/admin/api/backends/a", json={"vision": None},
+                          headers=hdrs)
+        assert r.status_code == 200
+        b = next(x for x in (await c.get("/admin/api/backends")).json()
+                 if x["id"] == "a")
+        assert "vision" not in b["explicit"]
+        assert b["effective"]["vision"] is True
+        rec = next(x for x in on_disk() if x["id"] == "a")
+        assert "vision" not in rec
+
+        # POST: values pin, nulls stay auto (dashboard auto-toggles)
+        new_b = {"id": "s9", "name": "Server 9", "base_url": "http://192.0.2.99:3071/v1",
+                 "models": None, "max_context": 8192}
+        r = await c.post("/admin/api/backends", json=new_b, headers=hdrs)
+        assert r.status_code == 200
+        b9 = next(x for x in (await c.get("/admin/api/backends")).json()
+                  if x["id"] == "s9")
+        assert "max_context" in b9["explicit"]
+        assert "models" not in b9["explicit"]       # null = auto
+        assert b9["models"] == []                   # constructor default, not None
+        rec9 = next(x for x in on_disk() if x["id"] == "s9")
+        assert rec9["max_context"] == 8192
+        assert "models" not in rec9 and "slots" not in rec9
+
+        # DELETE purges detected facts along with learned stats
+        r = await c.delete("/admin/api/backends/s9", headers=hdrs)
+        assert r.status_code == 200
+        assert appobj.detected.get("s9") == {}
 
 
 async def test_malformed_json_is_400_not_500(fake_launcher, waypoint_launcher,

@@ -1,0 +1,232 @@
+"""Auto-discovery (wp/discovery.py): the Detected store (persistence,
+cleaning, live view), the verified /props + /v1/models parsers, and the
+Discoverer's non-waking skip rules - against real fake engines over
+local HTTP.
+
+Non-waking contract (verified against stock llama.cpp b13595, 2026-12):
+metadata endpoints answer from cached metadata while the model sleeps and
+answer 503 mid-load; discovery skips any non-200 cycle silently.
+"""
+import asyncio
+import time
+
+from conftest import mk_state
+from wp.backends import State
+from wp.config import AUTO_FIELDS
+from wp.discovery import Detected, Discoverer, parse_models, parse_props
+
+
+# ---------- parsers (shapes verified against llama.cpp b13595) ----------
+
+def test_parse_props_verified_shape():
+    body = {"total_slots": 4,
+            "modalities": {"vision": True, "video": False, "audio": False},
+            "default_generation_settings": {"n_ctx": 8192}}
+    assert parse_props(body) == {"slots": 4, "vision": True, "max_context": 8192}
+
+
+def test_parse_props_missing_or_garbage():
+    assert parse_props({}) == {}
+    assert parse_props(None) == {}
+    # bools are not ints here, zero context is not a window
+    assert parse_props({"total_slots": True, "modalities": "vision",
+                        "default_generation_settings": {"n_ctx": 0}}) == {}
+
+
+def test_parse_models_llama_shape():
+    body = {"data": [{"id": "qwen2-vl",
+                      "architecture": {"input_modalities": ["text", "image"]},
+                      "meta": {"n_ctx": 32768}}]}
+    assert parse_models(body) == {"models": ["qwen2-vl"], "vision": True,
+                                  "max_context": 32768}
+
+
+def test_parse_models_generic_and_legacy():
+    # generic OpenAI shim: context_length, no modality info
+    body = {"data": [{"id": "gpt-oss", "context_length": 4096}]}
+    assert parse_models(body) == {"models": ["gpt-oss"], "max_context": 4096}
+    # legacy "models" key (llama.cpp fills both; data wins, models is fallback)
+    assert parse_models({"models": [{"id": "m1"}]}) == {"models": ["m1"]}
+    assert parse_models({"data": "junk"}) == {}
+    # text-only: vision is reported False, not skipped
+    body = {"data": [{"id": "m", "architecture": {"input_modalities": ["text"]}}]}
+    assert parse_models(body) == {"models": ["m"], "vision": False}
+
+
+def test_parse_models_takes_max_context():
+    body = {"data": [{"id": "a", "meta": {"n_ctx": 4096}},
+                     {"id": "b", "context_length": 8192}]}
+    assert parse_models(body)["max_context"] == 8192
+
+
+# ---------- Detected store ----------
+
+def test_detected_roundtrip_and_purge(tmp_path):
+    db = str(tmp_path / "detected.db")
+    d = Detected(db)
+    assert d.update("a", {"vision": True, "max_context": 8192, "junk": 1}) is True
+    got = d.get("a")
+    assert got["vision"] is True and got["max_context"] == 8192
+    assert "junk" not in got                    # only AUTO fields accepted
+    # garbage values are dropped, not stored
+    assert d.update("a", {"max_context": -5, "vision": "yes", "slots": 0}) is False
+    # unchanged facts => no write, False back
+    assert d.update("a", {"vision": True}) is False
+    d.close()
+    # persists across restarts
+    d2 = Detected(db)
+    g = d2.get("a")
+    assert g["vision"] is True and g["max_context"] == 8192
+    assert d2.purge("a") is True
+    assert d2.get("a") == {}
+    assert d2.purge("a") is False               # nothing left to forget
+    d2.close()
+
+
+def test_facts_for_is_live_view(tmp_path):
+    """BackendState.detected is the store's OWN dict: update() through the
+    store is immediately visible through the state's reference (zero sync)."""
+    d = Detected(str(tmp_path / "d.db"))
+    view = d.facts_for("a")
+    d.update("a", {"slots": 2})
+    assert view["slots"] == 2
+    assert d.facts_for("a") is view             # same object every time
+    d.close()
+
+
+# ---------- Discoverer (real HTTP against fake engines) ----------
+
+async def _wait(pred, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def test_discoverer_props_and_models(fake_launcher, tmp_path):
+    """llama.cpp-style engine: /props supplies slots/vision/context,
+    /v1/models adds the model ids; nothing else is invented."""
+    h = fake_launcher(props_enabled=True, slots=2, images=True, n_ctx=8192)
+    st = mk_state("a", base_url=h.base_url + "/v1")
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"a": st}, det, interval=60.0)
+    disc.start()
+    try:
+        assert await _wait(lambda: "vision" in det.get("a")), "never detected"
+        got = det.get("a")
+        assert got["slots"] == 2
+        assert got["vision"] is True
+        assert got["max_context"] == 8192
+        assert got["models"] == ["fake-model"]
+        assert "props" in got["source"]
+    finally:
+        await disc.stop()
+        det.close()
+
+
+async def test_discoverer_skips_mid_load_503(fake_launcher, tmp_path):
+    """Verified llama.cpp behavior: mid-load the metadata endpoints answer
+    503 {"error":{"message":"Loading model"...}}. Discovery skips the
+    cycle silently - no facts, no failure, no state change - and never
+    polls a backend the prober already sees loading/offline."""
+    import httpx
+    h = fake_launcher(props_enabled=True, slots=3, n_ctx=4096)
+    st = mk_state("a", base_url=h.base_url + "/v1")
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"a": st}, det, interval=60.0)
+
+    # a backend the prober sees mid-load is not polled at all
+    st.state = State.ONLINE_LOADING
+    disc.start()
+    try:
+        await asyncio.sleep(0.3)                # a cycle definitely elapsed
+        assert disc.hits.get("a", 0) == 0, "loading backend must be skipped"
+        assert det.get("a") == {}
+        # engine truly mid-load (state not caught up yet): both endpoints
+        # answer 503 -> silent skip, no facts, state untouched
+        st.state = State.ONLINE_LOADED
+        async with httpx.AsyncClient(trust_env=False, timeout=5) as c:
+            r = await c.post(h.base_url + "/_lever", json={"loading_s": 5})
+        assert r.status_code == 200
+        await disc._cycle()
+        assert disc.hits.get("a", 0) >= 1       # it did poll...
+        assert det.get("a") == {}, "503 must not produce facts"
+        assert st.state == State.ONLINE_LOADED, "503 must not change state"
+    finally:
+        await disc.stop()
+        det.close()
+
+
+async def test_discoverer_404_props_falls_back_to_models(fake_launcher, tmp_path):
+    """A non-llama.cpp engine (no /props, 404) still yields /v1/models
+    facts; the missing endpoint is ignored silently."""
+    h = fake_launcher()                          # props disabled -> 404
+    st = mk_state("a", base_url=h.base_url + "/v1")
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"a": st}, det, interval=60.0)
+    disc.start()
+    try:
+        assert await _wait(lambda: "models" in det.get("a"))
+        got = det.get("a")
+        assert got["models"] == ["fake-model"]
+        assert "slots" not in got                # only /props reports slots
+    finally:
+        await disc.stop()
+        det.close()
+
+
+async def test_discoverer_authenticates_keyed_engines(fake_launcher, tmp_path):
+    """Real-fleet behavior (verified 2026-12-22 against the live engines):
+    keyed engines answer 401 on /props and /v1/models without the Bearer key
+    (/health stays open). Discovery must send the backend's own key - and a
+    wrong key must detect nothing silently, never look like a failure."""
+    h = fake_launcher(props_enabled=True, slots=2, images=True,
+                      n_ctx=8192, api_key="s3cret")
+    ok = mk_state("ok", base_url=h.base_url + "/v1", api_key="s3cret")
+    bad = mk_state("bad", base_url=h.base_url + "/v1", api_key="wrong")
+    bad_state_before = bad.state
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"ok": ok, "bad": bad}, det, interval=60.0)
+    disc.start()
+    try:
+        assert await _wait(lambda: "vision" in det.get("ok")), \
+            "keyed engine was never detected - key not sent?"
+        got = det.get("ok")
+        assert got["models"] == ["fake-model"]
+        assert got["slots"] == 2 and got["max_context"] == 8192
+        # the wrong-key backend gets polled but detects nothing, silently
+        await asyncio.sleep(0.3)                  # at least one more cycle
+        assert disc.hits.get("bad", 0) >= 1
+        assert det.get("bad") == {}, "401 must not produce facts"
+        assert bad.state == bad_state_before, "401 must not change state"
+    finally:
+        await disc.stop()
+        det.close()
+
+
+async def test_discoverer_skip_rules(fake_launcher, tmp_path):
+    """Disabled backends, offline/loading states and backends whose AUTO
+    fields are ALL manual are skipped: no requests, no writes."""
+    h = fake_launcher(props_enabled=True)
+    st_on = mk_state("on", base_url=h.base_url + "/v1")
+    st_off = mk_state("off", base_url=h.base_url + "/v1")
+    st_off.state = State.OFFLINE
+    st_dis = mk_state("dis", base_url=h.base_url + "/v1", enabled=False)
+    st_pin = mk_state("pin", base_url=h.base_url + "/v1")
+    for f in AUTO_FIELDS:
+        st_pin.backend.set_manual(f, getattr(st_pin.backend, f))
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"on": st_on, "off": st_off, "dis": st_dis, "pin": st_pin},
+                      det, interval=60.0)
+    disc.start()
+    try:
+        assert await _wait(lambda: disc.hits.get("on", 0) >= 1)
+        assert disc.hits.get("off", 0) == 0
+        assert disc.hits.get("dis", 0) == 0
+        assert disc.hits.get("pin", 0) == 0, "fully-manual backend must be skipped"
+        assert "vision" in det.get("on") or "models" in det.get("on")
+    finally:
+        await disc.stop()
+        det.close()

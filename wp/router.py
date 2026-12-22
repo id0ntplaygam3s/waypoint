@@ -104,13 +104,14 @@ class Router:
         if job.needs_tools and not b.tools:
             br.reason = "no tool support"
             return br
-        if job.needs_vision and not st.cap("vision", b.vision):
+        if job.needs_vision and not st.eff("vision"):
             br.reason = "no vision"
             return br
-        if job.model and b.client_models() and job.model not in b.client_models():
+        served = st.client_models()
+        if job.model and served and job.model not in served:
             br.reason = f"does not serve {job.model}"
             return br
-        ctx = st.cap("max_context", b.max_context)
+        ctx = st.eff("max_context")
         if ctx and job.input_tokens > ctx:
             br.reason = "context too large"
             return br
@@ -132,7 +133,7 @@ class Router:
 
         # queue residue: single/multi-slot engines process serially per slot.
         # Each active request has a predicted finish (dispatched_at + eta).
-        slots = max(b.slots, 1)
+        slots = max(st.eff("slots"), 1)
         if len(st.active) >= slots:
             live = [a for a in st.active if not a.done]
             if live:
@@ -197,7 +198,7 @@ class Router:
             if br.total == INF:
                 continue
             st = self.states[br.backend_id]
-            if len(st.active) < max(st.backend.slots, 1):
+            if len(st.active) < max(st.eff("slots"), 1):
                 cands.append(br)
         return min(cands, key=lambda br: br.total) if cands else None
 
@@ -297,8 +298,7 @@ class Router:
                     if br is None or br.total == INF:
                         continue        # nobody can take this job
                     st = self.states[br.backend_id]
-                    b = st.backend
-                    slots = max(b.slots, 1)
+                    slots = max(st.eff("slots"), 1)
                     if len(st.active) >= slots:
                         # Best-ETA backend is full. A young job keeps its
                         # place (the queue residue is honestly priced into
@@ -314,8 +314,7 @@ class Router:
                             continue    # nothing free anywhere; keep waiting
                         br = alt
                         st = self.states[br.backend_id]
-                        b = st.backend
-                        slots = max(b.slots, 1)
+                        slots = max(st.eff("slots"), 1)
                     # dispatch
                     self.waiting.pop(idx)
                     # decision-time picture: scores of every capable backend
