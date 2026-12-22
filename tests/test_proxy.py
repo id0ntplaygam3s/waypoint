@@ -15,7 +15,8 @@ import pytest
 from conftest import mk_job, mk_proxy, mk_state
 from wp.backends import InFlightHandle, Prober, State
 from wp.config import Config, Settings
-from wp.proxy import (_generated_token_counts, estimate_tokens,
+from wp.proxy import (_cached_prompt_tokens, _generated_token_counts,
+                      _ttft_deadline, estimate_tokens,
                       needs_vision, predict_output_len, session_key,
                       _sse_chunk_content, _sse_chunk_finished,
                       _sse_chunk_reasoning, _usage_counts)
@@ -400,6 +401,59 @@ async def test_stream_overrun_watchdog_fails_over(fake_launcher, tmp_path, http_
     await proxy.aclose()
 
 
+async def test_overrun_kill_teaches_the_learner(fake_launcher, tmp_path,
+                                                http_client):
+    """0.4.1 fix 3 (censored-overrun learning): the TTFT watchdog kill is
+    INFORMATION - the backend provably did not process the prompt within
+    the window, bounding its true prefill speed from above. 0.4.0 threw
+    the kill away, so a poisoned prior never self-corrected (live fleet:
+    s2 learned 1505 tok/s, ran ~500, every request overran into the
+    cancel/retry pile-up)."""
+    a = fake_launcher(decode_tps=100)
+    b = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 300},   # wins ETA first
+        {"id": "b", "handle": b, "seed_decode_tps": 100},
+    ], request_timeout_s=8.0)
+    # s2-shaped poisoned prior, planted deterministically
+    proxy.learner.get("a").prefill_tps = 1500.0
+    await a.lever(http_client, stall=True)
+    res = await proxy.chat(
+        chat_body(stream=True,
+                  messages=[{"role": "user", "content": "remember me " * 200}]),
+        {})
+    assert res.status_code == 200
+    assert res.backend_id == "b", "the kill must fail over as before"
+    learned = proxy.learner.get("a")
+    # window ~= 600 tok / 1500 tok/s prefill + 3 s floor grace ~= 3.4 s
+    #   -> censored bound ~= 176 tok/s; one alpha step from 1500 lands
+    # strictly below the poisoned value and strictly above the bound (a
+    # correction step, not a jump onto the censored number).
+    assert learned.prefill_tps < 1500.0
+    assert learned.prefill_tps > 150.0
+    await proxy.aclose()
+
+
+async def test_idle_dispatch_kill_does_not_teach_prefill(fake_launcher,
+                                                         tmp_path,
+                                                         http_client):
+    """The guard on fix 3: an IDLE backend's kill conflates cold load with
+    prefill (the wake folds into the window). Teaching prefill speed from
+    it would punish a healthy box for its wake-up time - warm dispatches
+    only."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "state": State.ONLINE_IDLE},
+    ], request_timeout_s=8.0)
+    proxy.learner.get("a").prefill_tps = 1500.0
+    await a.lever(http_client, stall=True)
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 502, "single backend, killed, then avoided"
+    assert "overrun" in res.body.decode()
+    assert proxy.learner.get("a").prefill_tps == 1500.0, "idle kill must not teach"
+    await proxy.aclose()
+
+
 async def test_retry_waits_for_slot_instead_of_reusing_stale_dispatch(
         fake_launcher, tmp_path, http_client):
     """Regression (live 03:05 cascade + queue deadlock): when the best
@@ -606,6 +660,46 @@ def test_generated_token_counts_defensive():
     assert not _generated_token_counts(None, 0, 0)[0]
 
 
+def test_ttft_deadline_scales_grace_with_window():
+    """0.4.1 fix 1: the watchdog grace is proportional to the predicted
+    window (TTFT_SLACK_FRACTION), floored at OVERRUN_GRACE_S. A fixed grace
+    is generous for a 2 s prediction and fatal for a 30 s one - prediction
+    error grows with the window itself (live 0.4.0: healthy ~500 tok/s
+    prefills killed at a 28.4 s deadline because the learned rate ran 3x
+    hot)."""
+    # small window: the floor dominates -> identical to the old behaviour
+    h = InFlightHandle(rid="r1", dispatched_at=100.0, eta_total_s=10.0,
+                       first_token_expected_at=102.0)
+    assert _ttft_deadline(h, 100.0) == pytest.approx(105.0)   # 102 + 3.0 floor
+    # window past the crossover (10 s at 30%): proportional slack takes over
+    h = InFlightHandle(rid="r2", dispatched_at=100.0, eta_total_s=40.0,
+                       first_token_expected_at=130.0)
+    assert _ttft_deadline(h, 100.0) == pytest.approx(139.0)   # 130 + 0.30 * 30
+    # no prediction on the handle: DEFAULT_TTFT_S window, same rule
+    h = InFlightHandle(rid="r3", dispatched_at=100.0, eta_total_s=40.0)
+    assert _ttft_deadline(h, 100.0) == pytest.approx(100.0 + 30.0 + 0.30 * 30.0)
+
+
+def test_cached_prompt_tokens_parses_strata_shape():
+    """usage.prompt_tokens_details.cached_tokens (verified on Strata 0.1.79:
+    0 on a cold prompt, 31-of-35 on an identical repeat). Junk shapes yield
+    None - the learner then falls back to its plausibility cap instead of
+    guessing."""
+    assert _cached_prompt_tokens(
+        {"prompt_tokens_details": {"cached_tokens": 31}}) == 31
+    assert _cached_prompt_tokens(
+        {"prompt_tokens_details": {"cached_tokens": 0}}) == 0
+    assert _cached_prompt_tokens(
+        {"prompt_tokens_details": {"cached_tokens": "lots"}}) is None
+    assert _cached_prompt_tokens({"prompt_tokens_details": "nope"}) is None
+    assert _cached_prompt_tokens({"prompt_tokens_details": {}}) is None
+    assert _cached_prompt_tokens({}) is None
+    assert _cached_prompt_tokens(None) is None
+    assert _cached_prompt_tokens("junk") is None
+    assert _cached_prompt_tokens(
+        {"prompt_tokens_details": {"cached_tokens": -3}}) is None
+
+
 async def test_reasoning_stream_no_false_failover(fake_launcher, tmp_path,
                                                   monkeypatch, http_client):
     """REGRESSION (§2.1 original bug): a thinking model emitting reasoning
@@ -696,7 +790,10 @@ async def test_reasoning_exhausted_budget_learns_decode(fake_launcher, tmp_path,
     # 20 reasoning tokens over the generation window: the seed anchors the
     # estimate against OS timer-tick noise in the fake's per-chunk sleeps
     assert learned.decode_tps == pytest.approx(50.0, rel=0.2), learned.decode_tps
-    assert learned.gen_tokens_mean == pytest.approx(20)
+    # 20 < MIN_LENGTH_SAMPLE_TOKENS: probe-sized, so it teaches no LENGTH -
+    # decode speed above still learned. The budget-exhaustion fix is about
+    # decode accounting, and that must not depend on the length floor.
+    assert learned.gen_tokens_mean == 0.0
     assert learned.out_tokens_mean == 0.0, "no visible output was produced"
     await proxy.aclose()
 
@@ -721,6 +818,36 @@ async def test_stream_usage_metadata_drives_learning(fake_launcher, tmp_path,
     assert learned.out_tokens_mean == pytest.approx(32)
     # seed anchors the rate against OS timer-tick noise in the fake's sleeps
     assert learned.decode_tps == pytest.approx(100.0, rel=0.25), learned.decode_tps
+    await proxy.aclose()
+
+
+async def test_cached_repeat_excluded_from_prefill_learning(fake_launcher,
+                                                            tmp_path,
+                                                            http_client,
+                                                            monkeypatch):
+    """0.4.1 fix 2 (wire path): the engine reports its prompt-cache hit in
+    usage.prompt_tokens_details.cached_tokens (Strata 0.1.79 shape). The
+    number must travel from the response body to the learner, where a
+    cache-dominated sample is excluded from prefill_tps - it measured a
+    cache lookup, not prompt processing."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_prefill_tps": 0},
+    ])
+    await a.lever(http_client, cached_tokens=3)   # "say hi please" = 3 tokens
+    seen = {}
+    orig = proxy.learner.record_request
+
+    def spy(backend_id, **kw):
+        seen.update(kw)
+        return orig(backend_id, **kw)
+
+    monkeypatch.setattr(proxy.learner, "record_request", spy)
+    res = await proxy.chat(chat_body(), {})       # non-stream: usage in body
+    assert res.status_code == 200
+    assert seen.get("cached_tokens") == 3, "cached_tokens must reach the learner"
+    # 3 of 3 prompt tokens cached: the sample taught nothing about speed
+    assert proxy.learner.get("a").prefill_tps == 0.0
     await proxy.aclose()
 
 
@@ -862,10 +989,12 @@ async def test_tool_call_stream_relayed_and_counted(fake_launcher, tmp_path):
     assert '"tool_calls"' in text
     assert '"finish_reason": "tool_calls"' in text
     learned = proxy.learner.get("a")
-    # fake emits 2 tool deltas (name chunk + args chunk); no reasoning:
-    # total == visible
-    assert learned.out_tokens_mean == pytest.approx(2)
-    assert learned.gen_tokens_mean == pytest.approx(2)
+    # fake emits 2 tool deltas (name chunk + args chunk); no reasoning.
+    # 2 < MIN_LENGTH_SAMPLE_TOKENS: probe-sized completions teach no length
+    # (0.4.1 de-contamination) - the relay/finish semantics above are what
+    # this test anchors, the length means stay untouched.
+    assert learned.out_tokens_mean == 0.0
+    assert learned.gen_tokens_mean == 0.0
     await proxy.aclose()
 
 
@@ -892,9 +1021,11 @@ async def test_reasoning_then_tool_call_stream(fake_launcher, tmp_path,
     assert "reasoning_content" in text
     assert '"finish_reason": "tool_calls"' in text
     learned = proxy.learner.get("a")
-    # 6 reasoning deltas + 2 tool deltas (name + args)
-    assert learned.gen_tokens_mean == pytest.approx(8)
-    assert learned.out_tokens_mean == pytest.approx(2)
+    # 6 reasoning deltas + 2 tool deltas (name + args) = 8 total: still
+    # below MIN_LENGTH_SAMPLE_TOKENS, so no length is taught - the anchors
+    # here are the no-failover and relay semantics above.
+    assert learned.gen_tokens_mean == 0.0
+    assert learned.out_tokens_mean == 0.0
     await proxy.aclose()
 
 
@@ -967,10 +1098,14 @@ async def test_torn_parallel_tool_calls_relay_valid(fake_launcher, tmp_path,
     assert ids[0] != ids[1]
     # every torn fragment counted as visible output:
     # call 0 (get_weather, 18-char args): 1 head + 2 name frags + 5 arg
-    #   frags = 8; call 1 (get_time, 13-char args): 1 + 2 + 4 = 7 -> 15
+    #   frags = 8; call 1 (get_time, 13-char args): 1 + 2 + 4 = 7 -> 15.
+    # 15 < MIN_LENGTH_SAMPLE_TOKENS: below the length floor, so the means
+    # stay at 0 - the counting contract this test anchors is the RELAY
+    # above (and totals: st.total_tokens_out).
     learned = proxy.learner.get("a")
-    assert learned.out_tokens_mean == pytest.approx(15)
-    assert learned.gen_tokens_mean == pytest.approx(15)
+    assert learned.out_tokens_mean == 0.0
+    assert learned.gen_tokens_mean == 0.0
+    assert learned.total_tokens_out == 15
     await proxy.aclose()
 
 
@@ -995,10 +1130,13 @@ async def test_legacy_function_call_stream(fake_launcher, tmp_path, http_client)
     assert '"function_call"' in text
     assert '"finish_reason": "function_call"' in text
     assert '"tool_calls"' not in text
-    # 1 name chunk + 3 argument fragments = 4 visible chunks
+    # 1 name chunk + 3 argument fragments = 4 visible chunks; below the
+    # length floor (MIN_LENGTH_SAMPLE_TOKENS) so the means stay untouched -
+    # the anchor here is the relay fidelity + "must not fail over" above.
     learned = proxy.learner.get("a")
-    assert learned.out_tokens_mean == pytest.approx(4)
-    assert learned.gen_tokens_mean == pytest.approx(4)
+    assert learned.out_tokens_mean == 0.0
+    assert learned.gen_tokens_mean == 0.0
+    assert learned.total_tokens_out == 4
     await proxy.aclose()
 
 
