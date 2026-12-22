@@ -537,11 +537,18 @@ def test_sse_reasoning_detection():
     assert not _sse_chunk_reasoning(
         'data: {"choices":[{"index":0,"delta":{"reasoning_content":""}}]}')
     assert not _sse_chunk_reasoning('data: {"choices":[{"index":0,"delta":{}}]}')
+    # legacy OpenAI shape: function_call deltas are visible output
+    fc = ('data: {"choices":[{"index":0,"delta":{"function_call":'
+          '{"name":"get_weather","arguments":"{}"}}}]}')
+    assert _sse_chunk_content(fc)
+    assert not _sse_chunk_reasoning(fc)
     # junk tolerated everywhere (non-dict choices, non-str reasoning, ...)
     for junk in (": ping", "", "data: [DONE]", "data: not json",
                  'data: {"choices": ["x"]}',
                  'data: {"choices":[{"delta":{"reasoning_content":5}}]}',
-                 'data: ["list"]'):
+                 'data: ["list"]',
+                 'data: {"choices":[{"delta":{"function_call":{}}}]}'
+                 'data: {"choices":[{"delta":{"unknown_field":"x"}}]}'):
         assert not _sse_chunk_reasoning(junk)
         assert not _sse_chunk_content(junk)
 
@@ -753,6 +760,110 @@ async def test_eta_predicts_total_generated_len(fake_launcher, tmp_path,
     await collect(res2.stream)
     # 105 total (the old visible-only mean would predict 65)
     assert seen["out_pred"] == pytest.approx(105.0, rel=0.05), seen["out_pred"]
+    await proxy.aclose()
+
+
+# ---------- protocol-level format coverage (2026-12-22 model-agnostic
+# audit): the fixtures below exercise wire-format conventions of different
+# engine families through the same normaliser - none of them requires real
+# model hardware. The Qwen4/Strata-shaped regression tests above stay: they
+# reproduce the original production issue. ----------
+
+async def test_reasoning_field_variant_end_to_end(fake_launcher, tmp_path,
+                                                  http_client):
+    """Gateways that follow vLLM's documented delta field name the reasoning
+    delta `reasoning` instead of `reasoning_content`. The normaliser knows
+    both conventions; whichever the engine sent is relayed untouched."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    await a.lever(http_client, reasoning_tokens=8, reasoning_field="reasoning")
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    text = (await collect(res.stream)).decode()
+    assert '"reasoning": "think0 "' in text, "engine's field name relayed as-is"
+    assert "reasoning_content" not in text
+    learned = proxy.learner.get("a")
+    # 8 reasoning + 65 content chunks (fake lorem words), exact and timing-free
+    assert learned.gen_tokens_mean == pytest.approx(73)
+    assert learned.out_tokens_mean == pytest.approx(65)
+    await proxy.aclose()
+
+
+async def test_interleaved_reasoning_and_content(fake_launcher, tmp_path,
+                                                 http_client):
+    """Engines that alternate reasoning and visible deltas mid-stream (not
+    just think-then-answer): every chunk is progress, both kinds count on
+    their own scale, all of it relays in order."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    await a.lever(http_client, reasoning_tokens=5, reasoning_interleave=True)
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    text = (await collect(res.stream)).decode()
+    assert text.count('"reasoning_content"') == 5, "one delta per interleaved chunk"
+    learned = proxy.learner.get("a")
+    # 5 reasoning + 65 content chunks
+    assert learned.gen_tokens_mean == pytest.approx(70)
+    assert learned.out_tokens_mean == pytest.approx(65)
+    await proxy.aclose()
+
+
+async def test_tool_call_stream_relayed_and_counted(fake_launcher, tmp_path):
+    """Streaming tool calls are VISIBLE output: they set TTFT, count on the
+    visible scale and relay untouched - unchanged by reasoning-awareness."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100, "tools": True},
+    ])
+    tools = [{"type": "function",
+              "function": {"name": "get_weather",
+                           "parameters": {"type": "object"}}}]
+    body = chat_body(stream=True, tools=tools,
+                     messages=[{"role": "user", "content": "weather? %%TOOL%%"}])
+    res = await proxy.chat(body, {})
+    assert res.status_code == 200
+    assert res.backend_id == "a"
+    text = (await collect(res.stream)).decode()
+    assert '"tool_calls"' in text
+    assert '"finish_reason": "tool_calls"' in text
+    learned = proxy.learner.get("a")
+    # fake emits 2 tool deltas (name chunk + args chunk); no reasoning:
+    # total == visible
+    assert learned.out_tokens_mean == pytest.approx(2)
+    assert learned.gen_tokens_mean == pytest.approx(2)
+    await proxy.aclose()
+
+
+async def test_reasoning_then_tool_call_stream(fake_launcher, tmp_path,
+                                               monkeypatch, http_client):
+    """A thinking model calling a tool: reasoning deltas first (0.3 s of
+    thinking - longer than the watchdog grace), then tool-call deltas.
+    Reasoning must not trigger failover; tool calls are visible output."""
+    monkeypatch.setattr("wp.proxy.OVERRUN_GRACE_S", 0.2)
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100, "tools": True},
+    ])
+    await a.lever(http_client, reasoning_tokens=6, reasoning_tps=20)
+    tools = [{"type": "function",
+              "function": {"name": "get_weather",
+                           "parameters": {"type": "object"}}}]
+    body = chat_body(stream=True, tools=tools,
+                     messages=[{"role": "user", "content": "%%TOOL%%"}])
+    res = await proxy.chat(body, {})
+    assert res.status_code == 200
+    assert res.backend_id == "a", "reasoning phase must not trigger failover"
+    text = (await collect(res.stream)).decode()
+    assert "reasoning_content" in text
+    assert '"finish_reason": "tool_calls"' in text
+    learned = proxy.learner.get("a")
+    # 6 reasoning deltas + 2 tool deltas (name + args)
+    assert learned.gen_tokens_mean == pytest.approx(8)
+    assert learned.out_tokens_mean == pytest.approx(2)
     await proxy.aclose()
 
 

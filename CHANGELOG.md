@@ -30,6 +30,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   backfilled from `out_mean` as a lower bound); no learned sample is
   ever dropped. Backends without reasoning fields behave exactly as
   before.
+- **Legacy `function_call` deltas count as visible output.** Engines still
+  emitting the pre-tools OpenAI shape (`delta.function_call`) no longer
+  look stalled during a tool call, matching `tool_calls` handling.
+
+### Added
+
+- Model-agnosticism audit (2026-12-22): SSE parsing normalises every
+  engine-specific detail at one boundary (`_sse_line_info`); reasoning is
+  recognised under both OpenAI-compatible conventions (`reasoning_content`
+  - DeepSeek/vLLM/SGLang/llama.cpp, and `reasoning` - vLLM's documented
+  delta field). Protocol-level test fixtures for interleaved reasoning,
+  the `reasoning` field variant, streaming tool calls and reasoning+tool
+  combinations; the fake backend gained `reasoning_field` and
+  `reasoning_interleave` levers.
 
 ## 0.3.6 — 2026-12-22
 
