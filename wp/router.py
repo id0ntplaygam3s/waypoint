@@ -253,6 +253,17 @@ class Router:
                     self.waiting.remove(job)
                 elif job.backend_id and job.handle and not job.handle.done:
                     self.release_slot(job)
+                    # A cancelled task never reaches finish(): without a
+                    # nudge, nobody re-pumps for the freed slot and the next
+                    # waiter stalls until its own divert timer (or the queue
+                    # cap). finish() itself is not cancellation-safe here
+                    # (its awaits would be cancelled too) - schedule the
+                    # pump as a detached task instead.
+                    try:
+                        asyncio.get_running_loop().create_task(
+                            self.on_event("slot_freed"))
+                    except RuntimeError:
+                        pass   # loop is closing: nothing left to dispatch
             raise
         finally:
             if timer is not None:
