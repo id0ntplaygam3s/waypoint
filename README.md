@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
-![version](https://img.shields.io/badge/version-0.3.2-blue)
+![version](https://img.shields.io/badge/version-0.3.3-blue)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)
@@ -107,9 +107,10 @@ cp config.example.json config.json
 $EDITOR config.json          # set your engines' base_url/models; client api_keys
 
 # 2. admin password (login is disabled until this is set)
-python -c "from wp.passwd import hash_password; print(hash_password('change-me'))"
-# (wp/passwd.py is stdlib-only, so this works from a bare checkout)
+docker compose run --rm waypoint python -m wp.passwd 'change-me'
 # paste the printed pbkdf2$... string into config.json as admin_password_hash
+# (no Docker yet? `python -m wp.passwd 'change-me'` works from the checkout -
+#  wp/passwd.py is stdlib-only)
 
 # 3. upstream engine keys (referenced by NAME from config.json)
 cp .env.example .env
@@ -136,7 +137,7 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 | `listen_host` / `listen_port` | `0.0.0.0` / `4010` | where Waypoint listens |
 | `api_keys` | `[]` | client Bearer keys for `/v1/*`; a request without one of these keys is rejected — set at least one |
 | `default_model` | `""` | what the `auto`/`fast`/`best` aliases resolve to (single-model fleets infer it) |
-| `admin_password_hash` | `""` | `pbkdf2$salt$hex` from `hash_password()`; login disabled while empty |
+| `admin_password_hash` | `""` | `pbkdf2$salt$hex` from `python -m wp.passwd '<password>'`; login disabled while empty |
 | `probe_interval_s` | `0.5` | fast `/health` pace (busy/suspect backends) |
 | `probe_idle_interval_s` | `4.0` | slow pace for quiet backends (`0` = always fast) |
 | `probe_timeout_s` / `probe_fail_strikes` | `0.8` / `2` | probe timeout; consecutive failures before a backend is marked offline |
@@ -216,12 +217,46 @@ Waypoint needs two things from each engine:
 An engine without `/health` still works — set its state fields in config and
 Waypoint probes liveness only (no cold-load awareness, no self-healing facts).
 
+If `/health` reports **neither** `loaded` **nor** `loading`, Waypoint treats
+the engine as loaded (it keeps the model resident by default — see stock
+llama.cpp below). Engines that unload on idle are expected to report it.
+
 ### Tested engines
 
-Developed and tested against **llama.cpp-style OpenAI servers** (including
-their idle-unload behavior) and a built-in fake engine used by the test
-suite. Any server exposing the two things above should work, but other
-engines (vLLM, TGI, …) are untested — please file an issue with results.
+Verified empirically, not just by code reading:
+
+- **Stock llama.cpp** — `llama-server` build b13595 (Windows CPU) serving
+  Qwen2.5-0.5B-Instruct GGUF, tested 2026-12-22. What was checked and what
+  it means for setup:
+  - `POST /v1/chat/completions` works streaming and non-streaming, including
+    through Waypoint (SSE relayed as-is, `data: [DONE]` terminator, `usage`
+    populated). llama.cpp adds a `timings` extension field and echoes its
+    own model id (the GGUF path by default) in `model` — give the server
+    `--alias`, or map it with a `serves` entry, for a nicer name.
+  - `GET /health` answers `{"status":"ok"}` in single-digit ms with **no
+    load-state keys**. Waypoint ≥ 0.3.3 therefore classifies it as loaded —
+    correct for llama.cpp's default (model stays resident). Before 0.3.3 it
+    was wrongly classed idle forever, charging a phantom cold load.
+  - The health probe is **non-waking and timer-neutral**: repeated `GET
+    /health` never loads a model, never wakes a sleeping server and never
+    resets its idle timer (all verified against a server running with
+    `--sleep-idle-seconds`).
+  - With `--api-key`, `/health` stays auth-exempt while `/v1/*` requires the
+    Bearer key — so Waypoint's unauthenticated probes keep working; put the
+    engine key in the backend's `api_key_env`/`api_key` and requests are
+    authenticated.
+  - `--sleep-idle-seconds N` (opt-in; default off) unloads the model after N
+    idle seconds and reloads on the next request. `/health` looks identical
+    while asleep, so Waypoint **cannot predict** these wakes — leave idle
+    sleep off for accurate cold-load routing, or accept that the first
+    request after idle pays an unpriced load.
+- **Load-state-reporting engines** (`loaded`/`loading` on `/health`): full
+  cold-load awareness (idle detection, wake timing, learned cold-load
+  estimates) — exercised by the test suite's fake engine over real HTTP and
+  by the development fleet's custom engines.
+- **Untested**: vLLM, TGI, Ollama's OpenAI shim and others. Anything
+  exposing the two requirements above should work — please file an issue
+  with your results.
 
 ## Security notes
 
@@ -236,6 +271,117 @@ engines (vLLM, TGI, …) are untested — please file an issue with results.
 - The container runs as a non-root user (uid 10001); config, keys and the
   learned-stats DB live on a mounted volume, never in the image.
 
+## Simulated benchmark
+
+> **The numbers below come from a simulation, not a real GPU fleet.**
+> `scripts/bench_router.py` drives the real router + learner against a
+> time-compressed simulated fleet (50x by default): real token counts, modelled
+> durations, machine speeds mirroring the author's measured home lab, synthetic
+> arrival process. Read the tables as "how the routing math behaves under
+> controlled conditions" — not as a promise about your hardware.
+
+Six policies share one fleet simulator and one seeded traffic stream, so the
+only difference is the routing rule:
+
+| policy | routing rule |
+|---|---|
+| `waypoint` | the real router: learned ETA + dispatch queue + aging |
+| `oracle` | router machinery with perfect stats (true speeds, load states, output lengths) — a ceiling, not a product |
+| `bad_guess` | router machinery, config seeds only (no learning), fixed 16-token output guess — ablation |
+| `round_robin` | rotates over backends, ignores load |
+| `least_conn` | fewest busy slots, ties broken by fastest decode — a strong naive baseline |
+| `fastest_seed` | always the fastest-decoding machine |
+
+Scenarios: `real_fleet` (measured home-lab shape), `close` (speeds within
+~12%), `noisy` (close speeds + frequent contention episodes), `hetero`
+(wide speed spread). Profiles: `mixed` (chat-shaped), `burst` (groups of
+four), `sequential` (no contention). 4 scenarios x 3 profiles x 3 seeds x
+2 repeats x 150 jobs = **432 runs per policy**. Every policy is seeded with
+the *true* decode/prefill speeds and cold-load times in its config — the best
+case for the learner.
+
+Reproduce (one seed each; `--quick` runs a smoke matrix):
+
+```bash
+python scripts/bench_router.py --seed-base 20261221   # published seeds: 20261221, 555111, 987654
+```
+
+### Mean job time (sim-seconds, mean over 3 seeds, lower is better)
+
+| scenario / profile | waypoint | round_robin | least_conn | fastest_seed | bad_guess | oracle | wp vs best naive |
+|---|---|---|---|---|---|---|---|
+| close / burst | **14.6** | 21.9 | 11.7 | 215.4 | 13.9 | 12.7 | +24% vs least_conn |
+| close / mixed | **13.0** | 18.6 | 11.3 | 222.1 | 13.5 | 10.4 | +15% vs least_conn |
+| close / sequential | **5.2** | 5.7 | 5.2 | 5.2 | 5.2 | 5.2 | −0% vs least_conn |
+| hetero / burst | **16.6** | 40.1 | 9.3 | 76.8 | 12.9 | 9.3 | +79% vs least_conn |
+| hetero / mixed | **20.9** | 60.1 | 13.1 | 84.4 | 19.3 | 12.0 | +60% vs least_conn |
+| hetero / sequential | **4.4** | 5.2 | 2.5 | 2.5 | 9.2 | 2.6 | +77% vs fastest_seed |
+| noisy / burst | **79.3** | 186.8 | 130.9 | 943.1 | 73.2 | 36.8 | −39% vs least_conn |
+| noisy / mixed | **76.2** | 126.8 | 117.7 | 672.2 | 63.3 | 31.5 | −35% vs least_conn |
+| noisy / sequential | **13.8** | 13.7 | 13.5 | 13.5 | 13.5 | 12.2 | +2% vs fastest_seed |
+| real_fleet / burst | **40.2** | 122.4 | 42.4 | 95.0 | 48.7 | 23.6 | −5% vs least_conn |
+| real_fleet / mixed | **56.1** | 202.2 | 64.0 | 101.6 | 51.2 | 21.6 | −12% vs least_conn |
+| real_fleet / sequential | **19.2** | 11.6 | 2.8 | 2.8 | 24.3 | 3.9 | +584% vs least_conn |
+
+`wp vs best naive` = (waypoint − best naive) / best naive in that cell;
+minus = waypoint faster.
+
+### Fleet drain time (total time to finish the whole run, sim-seconds, lower is better)
+
+| scenario / profile | waypoint | least_conn | best naive (policy) | wp vs best naive |
+|---|---|---|---|---|
+| close / burst | **388** | 387 | 387 (least_conn) | +0% |
+| close / mixed | **395** | 397 | 397 (least_conn) | −1% |
+| close / sequential | **785** | 785 | 785 (least_conn) | −0% |
+| hetero / burst | **257** | 248 | 248 (least_conn) | +4% |
+| hetero / mixed | **273** | 283 | 283 (least_conn) | −4% |
+| hetero / sequential | **660** | 374 | 374 (fastest_seed) | +77% |
+| noisy / burst | **692** | 827 | 827 (least_conn) | −16% |
+| noisy / mixed | **693** | 811 | 804 (round_robin) | −14% |
+| noisy / sequential | **2073** | 2028 | 2027 (fastest_seed) | +2% |
+| real_fleet / burst | **453** | 461 | 416 (fastest_seed) | +9% |
+| real_fleet / mixed | **455** | 736 | 417 (fastest_seed) | +9% |
+| real_fleet / sequential | **2883** | 421 | 421 (least_conn) | +584% |
+
+### Reading this honestly
+
+- **It is not a clean sweep.** Against the best naive policy per cell:
+  per-job latency 5 wins / 1 tie / 6 losses; fleet drain 6 wins / 4 ties /
+  2 losses.
+- **Where it wins: contested fleets.** In the `noisy` and `real_fleet`
+  mixed/burst cells it beats `least_conn` by 5–39% per job (and `round_robin`
+  by 40–72%), and drains the fleet 15–38% faster. Static policies collapse
+  there (`fastest_seed`: up to 943 s/job).
+- **Worst loss: contention-free sequential profiles.** There the optimal
+  policy degenerates to "always use the fastest machine" — exactly what
+  `fastest_seed` does, and what `least_conn` accidentally does via its
+  fastest-first tie-break. Waypoint's greedy per-job ETA instead keeps
+  routing to the warm machine with the cheaper cold-load prior: an
+  instrumented run of `real_fleet/sequential` sent 138 of 150 jobs to the
+  mid-speed box, because the fast box's 20 s cold-load prior is charged on
+  *every* dispatch — greedy scoring cannot justify paying a one-time cold
+  load to make all *future* jobs ~3x faster. (`hetero/sequential`: +77%,
+  same mechanism, milder.)
+- **Second loss family: cells where a naive policy is already near-optimal.**
+  With near-equal speeds (`close`), least-busy-then-fastest is close to the
+  ceiling, and the router's queue wait (holding a job for its predicted best
+  slot) is pure added latency. The oracle is not universally optimal either —
+  in `close/burst` it is *slower* than `least_conn` (12.7 s vs 11.7 s):
+  dispatch-now can beat queue-for-the-predicted-best.
+- **Learning added little over good seeds here.** `bad_guess` (same seeds, no
+  learning, wrong length guess) statistically ties `waypoint` (29.0 s vs
+  30.0 s overall mean). The config seeds dominate; the learner earns its keep
+  when reality diverges from the config.
+- **Rejections are by design and flatter the latency means.** The router
+  rejects jobs that wait past `max_queue_wait` (the proxy answers 502 and the
+  client retries): 3.4% of jobs for `waypoint`, 0% for the naive policies —
+  which instead grow their engine-side queues unboundedly (visible in their
+  tails and drain times). Latency means exclude rejected jobs for every
+  policy, so they slightly favour whichever policy rejects.
+- **Engines report loaded/idle, not contention.** Real servers do not expose
+  slowdown episodes and the harness faithfully does not either, so in
+  `noisy` cells every policy learns slowness only after the fact.
+
 ## Limitations
 
 - **Single process, no HA** — one Waypoint instance routes for your fleet;
@@ -243,6 +389,9 @@ engines (vLLM, TGI, …) are untested — please file an issue with results.
   file on the mounted volume.
 - **Learning needs traffic** — seeds help, but predictions converge over the
   first days of real use; a freshly wiped DB routes on priors alone.
+- **Greedy per-job scoring is myopic** — it will not pay a one-time cold load
+  on a fast box to make future jobs faster, so contention-free sequential
+  traffic sticks to whichever box is warm (see the benchmark above).
 - **Per-backend, not per-model speed** — the learner tracks each box, so a
   box serving two models gets one blended speed estimate.
 - **No TLS, no rate limiting, no multi-tenant auth** — one shared client-key
@@ -265,7 +414,9 @@ SSE and failure paths are exercised end to end.
 Optional benchmarks (both self-contained, simulated fleets):
 
 - `scripts/bench_router.py` — Waypoint's ETA routing vs round-robin /
-  least-connections / oracle on simulated fleets.
+  least-connections / oracle on simulated fleets. Three published seeds are
+  tabulated under [Simulated benchmark](#simulated-benchmark), including the
+  cells where it loses.
 - `scripts/bench_overhead.py` — per-request overhead of routing through
   Waypoint vs direct.
 

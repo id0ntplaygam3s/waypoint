@@ -52,6 +52,9 @@ class SimConfig:
     images: bool | None = None
     idle_unload: float | None = None
     load_time_s: float | None = None
+    # stock-llama.cpp-style /health: plain {"status": "ok"} with no
+    # load-state keys at all (verified shape, llama.cpp b13595)
+    bare_health: bool = False
 
 
 @dataclass
@@ -93,6 +96,9 @@ class FakeEngine:
     def health(self) -> dict:
         if self.offline:
             raise ConnectionError("offline")
+        if self.cfg.bare_health:
+            # stock llama.cpp shape: no load-state keys, ever
+            return {"status": "ok"}
         loading = self.loading_until is not None and time.time() < self.loading_until
         h = {
             "status": "ok",
@@ -385,10 +391,11 @@ def make_engine(decode_tps: float = 100.0, cold_load_s: float = 0.0,
                 model: str = "fake-model", start_loaded: bool = True,
                 prefill_tps: float = 2000.0,
                 images: bool | None = None, idle_unload: float | None = None,
-                load_time_s: float | None = None) -> tuple[FakeEngine, SimConfig]:
+                load_time_s: float | None = None,
+                bare_health: bool = False) -> tuple[FakeEngine, SimConfig]:
     cfg = SimConfig(decode_tps=decode_tps, cold_load_s=cold_load_s,
                     unload_after_s=unload_after_s, slots=slots, model=model,
                     start_loaded=start_loaded, prefill_tps=prefill_tps,
                     images=images, idle_unload=idle_unload,
-                    load_time_s=load_time_s)
+                    load_time_s=load_time_s, bare_health=bare_health)
     return FakeEngine(cfg), cfg

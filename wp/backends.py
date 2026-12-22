@@ -7,9 +7,10 @@ States:
   OFFLINE        - probe_fail_strikes consecutive probe failures or passive failure
 
 Probing discipline (mission rules):
-  - only GET on the engine's /health endpoint (verified non-waking on the real
-    boxes: answers instantly, never loads the model, does not reset the
-    idle-unload timer - see verify/ reports)
+  - only GET on the engine's /health endpoint (verified non-waking on the
+    real boxes and against stock llama.cpp b13595: answers instantly, never
+    loads the model, does not reset the idle-unload timer - see README
+    "Tested engines")
   - adaptive pace: a backend that is busy (in-flight requests), suspect
     (failures > 0), unknown or mid-transition is probed at the fast cadence,
     so the <=2 s dead-detection rule binds exactly where it matters; a quiet
@@ -221,9 +222,17 @@ class Prober:
     def _state_from_health(body: dict) -> State:
         if body.get("loading"):
             return State.ONLINE_LOADING
-        if body.get("loaded"):
-            return State.ONLINE_LOADED
-        return State.ONLINE_IDLE
+        if "loaded" in body:
+            return State.ONLINE_LOADED if body["loaded"] else State.ONLINE_IDLE
+        # No load-state reporting at all (stock llama.cpp answers plain
+        # {"status":"ok"} - verified against b13595): such engines keep the
+        # model resident by default, so treat them as loaded. Reporting them
+        # idle forever would charge a phantom cold load on every dispatch.
+        # An engine that genuinely unloads on idle reports its state here
+        # (that is the contract); an engine that cannot (llama.cpp's opt-in
+        # --sleep-idle-seconds) gives /health no signal either, so its wakes
+        # are unpredictable - the README says so.
+        return State.ONLINE_LOADED
 
     def _set_state(self, st: BackendState, new: State) -> None:
         if st.state != new:
