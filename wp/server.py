@@ -1,0 +1,382 @@
+"""Waypoint server: OpenAI-compatible API + admin API + dashboard.
+
+Auth model (approval change 8):
+  /v1/*        - Bearer API key (settings.api_keys)
+  /admin/*     - dashboard session (password login -> HttpOnly cookie + CSRF header)
+  /_status     - unauthenticated minimal liveness (no secrets)
+  /_view       - unauthenticated read-only dashboard data (all key material redacted)
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import secrets
+import time
+from contextlib import asynccontextmanager
+
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.routing import Route, Mount
+from starlette.staticfiles import StaticFiles
+
+from . import __version__
+from .backends import BackendState, Prober
+from .config import Backend, Config
+from .proxy import Proxy
+from .router import Router
+from .stats import Learner
+
+log = logging.getLogger("waypoint")
+
+DASHBOARD_DIR = os.path.join(os.path.dirname(__file__), "dashboard")
+MIN_PASSWORD_LEN = 8
+SESSION_TTL_S = 7 * 86400          # admin session lifetime; slides on activity
+
+
+# re-exported so existing `from wp.server import hash_password` keeps working
+from .passwd import hash_password, verify_password  # noqa: E402,F401
+
+
+def _backend_dict(b: Backend, public: bool) -> dict:
+    """Backend fields safe to return. The direct key never leaves the server
+    (admins get "" so a blank form field means 'keep existing'); the public
+    logged-out view also drops the env-var name."""
+    d = dict(b.__dict__)
+    d["api_key"] = ""
+    if public:
+        d.pop("api_key_env", None)
+    return d
+
+
+class App:
+    def __init__(self, config: Config, db_path: str = "waypoint.db"):
+        self.config = config
+        self.learner = Learner(db_path)
+        self.states: dict[str, BackendState] = {}
+        self._sync_backends()
+        self.router = Router(config, self.states, self.learner,
+                             max_queue_wait_s=config.settings.queue_max_wait_s)
+        self.prober = Prober(self.states, interval=config.settings.probe_interval_s,
+                             timeout=config.settings.probe_timeout_s,
+                             strikes=config.settings.probe_fail_strikes,
+                             idle_interval=config.settings.probe_idle_interval_s,
+                             on_event=self._on_state_change,
+                             on_cold_load=self._on_cold_load)
+        self.proxy = Proxy(config, self.states, self.router, self.learner,
+                           prober=self.prober)
+        self.sessions: dict[str, float] = {}     # token -> expiry
+        self.app = self._build_app()
+
+    def _sync_backends(self) -> None:
+        for b in self.config.backends:
+            if b.id not in self.states:
+                self.states[b.id] = BackendState(backend=b)
+
+    async def _on_state_change(self, backend_id: str, old, new) -> None:
+        log.info("backend %s: %s -> %s", backend_id, old, new)
+        await self.router.on_event("state_change", f"{backend_id}:{new}")
+
+    def _on_cold_load(self, backend_id: str, load_s: float) -> None:
+        """Prober timed an idle->loaded wake it did not dispatch itself
+        (external client, scheduler, manual use): feed it to the learner."""
+        st = self.states.get(backend_id)
+        seed = st.backend.seed_cold_load_s if st else 0.0
+        self.learner.record_load(backend_id, load_s, seed_cold_load_s=seed)
+        log.info("backend %s: cold load observed %.1fs (prober-timed)",
+                 backend_id, load_s)
+
+    # ---------- /v1 ----------
+    def _check_api_key(self, headers) -> bool:
+        auth = headers.get("authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        token = auth[7:].strip()
+        return any(hmac.compare_digest(token, k) for k in self.config.settings.api_keys)
+
+    async def v1_models(self, request):
+        if not self._check_api_key(request.headers):
+            return JSONResponse({"error": {"message": "invalid API key", "type": "authentication_error"}},
+                                status_code=401)
+        models = {}
+        for st in self.states.values():
+            b = st.backend
+            if not b.enabled:
+                continue
+            for m in (b.client_models() or {"(unknown)": ""}):
+                models.setdefault(m, {
+                    "models": [], "tools": b.tools,
+                    "vision": st.cap("vision", b.vision),
+                    "max_context": st.cap("max_context", b.max_context),
+                    "idle_unload_s": st.cap("idle_unload_s", b.idle_unload_s),
+                    "reported_model": st.observed.get("model", ""),
+                })
+                models[m]["models"].append(b.id)
+        data = []
+        for m, v in models.items():
+            meta = {"backends": v["models"], "tools": v["tools"],
+                    "vision": v["vision"], "max_context": v["max_context"],
+                    "idle_unload_s": v["idle_unload_s"]}
+            if v["reported_model"]:
+                meta["reported_model"] = v["reported_model"]
+            data.append({"id": m, "object": "model", "owned_by": "waypoint",
+                         "meta": meta})
+        # aliases
+        for alias in ("auto", "fast", "best"):
+            data.append({"id": alias, "object": "model", "owned_by": "waypoint",
+                         "meta": {"alias": True}})
+        return JSONResponse({"object": "list", "data": data})
+
+    async def v1_chat(self, request):
+        if not self._check_api_key(request.headers):
+            return JSONResponse({"error": {"message": "invalid API key", "type": "authentication_error"}},
+                                status_code=401)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"error": {"message": "invalid JSON body", "type": "invalid_request_error"}},
+                                status_code=400)
+        result = await self.proxy.chat(body, request.headers)
+        if result.stream is not None:
+            from starlette.responses import StreamingResponse
+
+            async def wrap():
+                try:
+                    async for chunk in result.stream:
+                        yield chunk
+                except asyncio.CancelledError:
+                    # client disconnect: the proxy generator's finally closes upstream
+                    raise
+            return StreamingResponse(wrap(), media_type="text/event-stream",
+                                     headers={"cache-control": "no-cache",
+                                              "x-accel-buffering": "no",
+                                              "x-waypoint-backend": result.backend_id})
+        return Response(content=result.body, status_code=result.status_code,
+                        media_type="application/json",
+                        headers={"x-waypoint-backend": result.backend_id})
+
+    async def status(self, _request):
+        learned = self.learner.snapshot()
+        return JSONResponse({
+            "ok": True, "version": __version__, "time": time.time(),
+            "backends": {bid: {"state": st.state.value, "latency_ms": st.last_latency_ms,
+                               "active": len(st.active), "slots": st.backend.slots,
+                               "decode_tps": (learned.get(bid) or {}).get("decode_tps"),
+                               "last_busy_s": (round(time.time() - st.last_busy, 1)
+                                               if st.last_busy else None),
+                               "failures": st.failures, "last_error": st.last_error,
+                               "model": st.observed.get("model", ""),
+                               "idle_unload_s": st.cap("idle_unload_s",
+                                                       st.backend.idle_unload_s)}
+                         for bid, st in self.states.items()},
+            "queued": len(self.router.waiting),
+            "decisions": self.router.decisions[-50:],
+        })
+
+    async def view(self, _request):
+        """Public read-only dashboard data: everything the page shows before
+        anyone signs in. All key material is stripped; every mutation stays
+        behind /admin/api (session + CSRF)."""
+        cfg = self.config
+        return JSONResponse({
+            "settings": self._settings_public(),
+            "stats": self.learner.snapshot(),
+            "queued": len(self.router.waiting),
+            "backend_list": [_backend_dict(b, public=True) for b in cfg.backends],
+        })
+
+    def _settings_public(self) -> dict:
+        s = self.config.settings
+        return {**s.__dict__,
+                # never expose any part of a key publicly: a short key's first
+                # six characters would be the whole key
+                "api_keys": ["(hidden)"] if s.api_keys else [],
+                "admin_password_hash": "(set)" if s.admin_password_hash else "(unset)"}
+
+    # ---------- admin ----------
+    async def admin_login(self, request):
+        body = await request.json()
+        pw = body.get("password", "")
+        stored = self.config.settings.admin_password_hash
+        if not stored or not verify_password(pw, stored):
+            return JSONResponse({"error": "invalid password"}, status_code=401)
+        token = secrets.token_urlsafe(24)
+        self.sessions[token] = time.time() + SESSION_TTL_S
+        resp = JSONResponse({"ok": True, "csrf": token})
+        # max_age mirrors the server-side TTL so the cookie survives browser
+        # restarts; activity slides both forward (see _admin_authed)
+        resp.set_cookie("wp_session", token, httponly=True, samesite="lax",
+                        path="/", max_age=SESSION_TTL_S)
+        return resp
+
+    async def admin_logout(self, request):
+        """End this browser's session (other browsers stay signed in).
+        SameSite=lax already blocks cross-site posts from carrying the cookie."""
+        token = request.cookies.get("wp_session", "")
+        self.sessions.pop(token, None)
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie("wp_session", path="/")
+        return resp
+
+    def _admin_authed(self, request) -> bool:
+        token = request.cookies.get("wp_session", "")
+        exp = self.sessions.get(token)
+        if not (exp and exp > time.time()):
+            return False
+        # sliding window: active use keeps the session alive; an idle week ends it
+        self.sessions[token] = time.time() + SESSION_TTL_S
+        return True
+
+    async def admin_api(self, request):
+        if not self._admin_authed(request):
+            return JSONResponse({"error": "auth required"}, status_code=401)
+        if request.method in ("POST", "PATCH", "DELETE"):
+            csrf = request.headers.get("x-csrf-token", "")
+            if not hmac.compare_digest(csrf, request.cookies.get("wp_session", "")):
+                return JSONResponse({"error": "csrf token required"}, status_code=403)
+        path = request.path_params.get("sub", "")
+        return await self._admin_route(request, path)
+
+    async def _admin_route(self, request, path: str):
+        cfg = self.config
+        if path == "overview":
+            return JSONResponse({
+                "settings": self._settings_public(),
+                "backends": {bid: {"state": st.state.value, "latency_ms": st.last_latency_ms,
+                                   "failures": st.failures, "active": len(st.active),
+                                   "last_error": st.last_error} for bid, st in self.states.items()},
+                "stats": self.learner.snapshot(),
+                "queued": len(self.router.waiting),
+                "decisions": self.router.decisions[-50:],
+            })
+        if path == "backends" and request.method == "GET":
+            # the direct key never echoes back (blank = "keep existing" in the
+            # edit form); the env-var name is fine to show an authenticated admin
+            return JSONResponse([_backend_dict(b, public=False) for b in cfg.backends])
+        if path == "backends" and request.method == "POST":
+            data = await request.json()
+            try:
+                b = Backend(**{k: v for k, v in data.items() if k in Backend.__dataclass_fields__})
+            except TypeError as e:
+                return JSONResponse({"error": str(e)}, status_code=400)
+            if any(existing.id == b.id for existing in cfg.backends):
+                return JSONResponse({"error": f"backend id '{b.id}' exists"}, status_code=409)
+            cfg.backends.append(b)
+            self.states[b.id] = BackendState(backend=b)
+            self.prober.wake()   # probe the new backend now, not after a slow deadline
+            cfg.save(self._config_path)
+            return JSONResponse({"ok": True, "id": b.id})
+        if path.startswith("backends/") and request.method in ("PATCH", "DELETE"):
+            bid = path.split("/", 1)[1]
+            b = cfg.backend(bid)
+            if not b:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            if request.method == "DELETE":
+                cfg.backends.remove(b)
+                self.states.pop(bid, None)
+                self.learner.reset(bid)   # no orphan learned stats for a removed machine
+                self.prober.wake()   # rescan deadlines without the removed backend
+            else:
+                data = await request.json()
+                if "id" in data and data["id"] != b.id:
+                    return JSONResponse(
+                        {"error": "backend id cannot be changed (delete and re-add)"},
+                        status_code=400)
+                for k, v in data.items():
+                    if k in Backend.__dataclass_fields__:
+                        setattr(b, k, v)
+            cfg.save(self._config_path)
+            return JSONResponse({"ok": True})
+        if path == "settings" and request.method == "PATCH":
+            data = await request.json()
+            for k, v in data.items():
+                if k in ("best_order", "default_model", "shadow_strategies"):
+                    setattr(cfg.settings, k, v)
+            cfg.save(self._config_path)
+            return JSONResponse({"ok": True})
+        if path == "password" and request.method == "POST":
+            data = await request.json()
+            new_pw = data.get("new_password", "")
+            cur_pw = data.get("current_password", "")
+            if len(new_pw) < MIN_PASSWORD_LEN:
+                return JSONResponse(
+                    {"error": f"new password must be at least {MIN_PASSWORD_LEN} characters"},
+                    status_code=400)
+            stored = cfg.settings.admin_password_hash
+            if stored and not verify_password(cur_pw, stored):
+                return JSONResponse({"error": "current password is wrong"}, status_code=400)
+            cfg.settings.admin_password_hash = hash_password(new_pw)
+            cfg.save(self._config_path)
+            # every OTHER session is signed out; this browser stays logged in
+            my_token = request.cookies.get("wp_session", "")
+            for tok in [t for t, exp in self.sessions.items() if t != my_token]:
+                del self.sessions[tok]
+            log.info("admin password changed via dashboard")
+            return JSONResponse({"ok": True})
+        if path == "stats/reset" and request.method == "POST":
+            n = self.learner.reset_all()
+            log.info("admin reset learned stats for all backends (%d rows)", n)
+            return JSONResponse({"ok": True, "reset": n})
+        if path.startswith("stats/") and request.method == "DELETE":
+            # the backend may no longer be in config (machine removed before
+            # purge-on-delete existed): drop learned rows regardless
+            bid = path.split("/", 1)[1]
+            return JSONResponse({"ok": True, "had_stats": self.learner.reset(bid)})
+        return JSONResponse({"error": "unknown admin route"}, status_code=404)
+
+    async def dashboard(self, _request):
+        idx = os.path.join(DASHBOARD_DIR, "index.html")
+        if os.path.exists(idx):
+            with open(idx, encoding="utf-8") as f:
+                return Response(f.read(), media_type="text/html")
+        return PlainTextResponse("dashboard not built yet", status_code=404)
+
+    def _build_app(self) -> Starlette:
+        routes = [
+            Route("/v1/models", self.v1_models),
+            Route("/v1/chat/completions", self.v1_chat, methods=["POST"]),
+            Route("/_status", self.status),
+            Route("/_view", self.view),
+            Route("/admin/login", self.admin_login, methods=["POST"]),
+            Route("/admin/logout", self.admin_logout, methods=["POST"]),
+            Route("/admin/api/{sub:path}", self.admin_api,
+                  methods=["GET", "POST", "PATCH", "DELETE"]),
+            Route("/", self.dashboard),
+        ]
+        if os.path.isdir(DASHBOARD_DIR):
+            routes.append(Mount("/static", StaticFiles(directory=DASHBOARD_DIR)))
+
+        @asynccontextmanager
+        async def lifespan(_app):
+            await self._startup()
+            yield
+            await self._shutdown()
+
+        return Starlette(routes=routes, lifespan=lifespan)
+
+    async def _startup(self):
+        self._config_path = getattr(self, "_config_path", "config.json")
+        self.prober.start()
+        log.info("waypoint up: %d backends, port %d", len(self.config.backends),
+                 self.config.settings.listen_port)
+
+    async def _shutdown(self):
+        await self.prober.stop()
+        await self.proxy.aclose()
+        self.learner.close()
+
+
+def create_app(config: Config, db_path: str = "waypoint.db", config_path: str = "config.json") -> Starlette:
+    app = App(config, db_path)
+    app._config_path = config_path
+    return app.app
+
+
+def run(config_path: str, db_path: str = "waypoint.db", host: str | None = None, port: int | None = None):
+    import uvicorn
+    cfg = Config.load(config_path)
+    app = create_app(cfg, db_path, config_path)
+    uvicorn.run(app, host=host or cfg.settings.listen_host,
+                port=port or cfg.settings.listen_port, log_level="info")

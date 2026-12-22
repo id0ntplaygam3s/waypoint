@@ -1,0 +1,452 @@
+"""Router (wp/router.py): ETA scoring, capability filter, dispatch queue,
+anti-starvation aging, cancellation.
+
+Scoring tests are pure arithmetic against known simulated hardware (the
+mission's core scenario: a waiting slot on the fast box can beat starting
+on the slow one). Dispatch-queue tests use real asyncio tasks.
+"""
+import asyncio
+import time
+
+import pytest
+
+from conftest import mk_job, mk_router, mk_state
+from wp.backends import InFlightHandle, State
+from wp.router import INF
+
+
+def _loaded(st):
+    st.state = State.ONLINE_LOADED
+    return st
+
+
+# ---------- capability filter ----------
+
+def test_filter_tools(tmp_path):
+    states = {"a": _loaded(mk_state("a", tools=False, seed_decode_tps=1000)),
+              "b": _loaded(mk_state("b", tools=True, seed_decode_tps=10))}
+    r = mk_router(states, tmp_path)
+    br = r._backend_eta(states["a"], mk_job("j", needs_tools=True))
+    assert br.total == INF and "tool" in br.reason
+    assert r.best_backend(mk_job("j", needs_tools=True)).backend_id == "b"
+
+
+def test_filter_vision(tmp_path):
+    states = {"a": _loaded(mk_state("a", vision=False)),
+              "b": _loaded(mk_state("b", vision=True))}
+    r = mk_router(states, tmp_path)
+    assert r._backend_eta(states["a"], mk_job("j", needs_vision=True)).total == INF
+    assert r.best_backend(mk_job("j", needs_vision=True)).backend_id == "b"
+
+
+def test_observed_caps_override_stale_config(tmp_path):
+    """Engine-reported facts beat stale config: a box whose config still says
+    vision=False but reports images=True serves vision jobs, and a smaller
+    reported context window excludes oversized jobs."""
+    st = _loaded(mk_state("a", vision=False, max_context=1000))
+    st.observed["vision"] = True
+    st.observed["max_context"] = 500
+    r = mk_router({"a": st}, tmp_path)
+    assert r._backend_eta(st, mk_job("j", needs_vision=True)).total < INF
+    assert r._backend_eta(st, mk_job("j2", input_tokens=2000)).total == INF
+    # ...and the engine reporting images=False excludes vision jobs again
+    st.observed["vision"] = False
+    assert r._backend_eta(st, mk_job("j3", needs_vision=True)).total == INF
+
+
+def test_filter_model_and_context(tmp_path):
+    states = {"a": _loaded(mk_state("a", models=["m1"], max_context=1000))}
+    r = mk_router(states, tmp_path)
+    assert r._backend_eta(states["a"], mk_job("j", model="m2")).total == INF
+    assert r._backend_eta(states["a"], mk_job("j", input_tokens=2000)).total == INF
+    assert r.best_backend(mk_job("j", model="m2")) is None
+
+
+def test_filter_offline_disabled_avoided(tmp_path):
+    st = mk_state("a")
+    st.state = State.OFFLINE
+    r = mk_router({"a": st}, tmp_path)
+    assert r._backend_eta(st, mk_job("j")).total == INF
+    st.state = State.ONLINE_LOADED
+    st.backend.enabled = False
+    assert r._backend_eta(st, mk_job("j")).total == INF
+    st.backend.enabled = True
+    job = mk_job("j")
+    job.avoid = {"a"}
+    assert "avoid" in r._backend_eta(st, job).reason
+
+
+# ---------- ETA arithmetic ----------
+
+def test_cold_load_charged_to_idle_backend(tmp_path):
+    states = {"warm": _loaded(mk_state("warm", seed_decode_tps=100)),
+              "cold": mk_state("cold", seed_decode_tps=100, seed_cold_load_s=75)}
+    states["cold"].state = State.ONLINE_IDLE
+    r = mk_router(states, tmp_path)
+    br_warm = r._backend_eta(states["warm"], mk_job("j", out=200))
+    br_cold = r._backend_eta(states["cold"], mk_job("j", out=200))
+    assert br_cold.load_wait == pytest.approx(75)
+    assert br_cold.total > br_warm.total
+
+
+def test_mission_scenario_fast_cold_beats_slow_warm_on_long_jobs(tmp_path):
+    """The core rule: waiting out a cold load is worth it for long generations,
+    not for short ones. Numbers mirror the real cluster (pc 270 tps / 75 s load
+    vs s2 35 tps warm)."""
+    states = {"pc": _loaded(mk_state("pc", seed_decode_tps=270, seed_cold_load_s=75)),
+              "s2": mk_state("s2", seed_decode_tps=35)}
+    states["pc"].state = State.ONLINE_IDLE
+    states["s2"].state = State.ONLINE_LOADED
+    r = mk_router(states, tmp_path)
+    # short job (200 tok): warm slow box wins
+    assert r.best_backend(mk_job("j", out=200)).backend_id == "s2"
+    # long job (4000 tok): cold load amortises, fast box wins
+    #   pc: 75 + 4000/270 = 89.8 s   vs   s2: 4000/35 = 114.3 s
+    assert r.best_backend(mk_job("j", out=4000)).backend_id == "pc"
+
+
+def test_queue_residue_priced(tmp_path):
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=300))
+    a.active.append(InFlightHandle(rid="busy", dispatched_at=time.time() - 10,
+                                   eta_total_s=20.0))     # ~10 s left
+    b = _loaded(mk_state("b", seed_decode_tps=100))
+    r = mk_router({"a": a, "b": b}, tmp_path)
+    br = r._backend_eta(a, mk_job("j", out=100))
+    assert br.queue_wait == pytest.approx(10.0, abs=0.5)
+    # done handles must not count
+    a.active[0].done = True
+    br2 = r._backend_eta(a, mk_job("j", out=100))
+    assert br2.queue_wait == 0.0
+
+
+def test_sticky_cache_discount(tmp_path):
+    st = _loaded(mk_state("a", seed_prefill_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    job = mk_job("j", out=10)
+    job.input_tokens = 4000                       # 4 s of prefill at 1000 tps
+    job.session_key = "s1"
+    br_plain = r._backend_eta(st, job)
+    assert br_plain.prefill == pytest.approx(4.0)
+    job.sticky_preferred = "a"                    # prompt cache hit
+    br_hit = r._backend_eta(st, job)
+    assert br_hit.cache_discount > 0
+    assert br_hit.total < br_plain.total
+    assert br_hit.prefill == pytest.approx(4.0 * r.cache_hit_factor)
+
+
+def test_learned_speeds_override_seeds(tmp_path):
+    st = _loaded(mk_state("a", seed_decode_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    r.learner.record_request("a", prompt_tokens=100, output_tokens=10,
+                             prefill_s=0.1, decode_s=10.0)   # 1 tok/s reality
+    br = r._backend_eta(st, mk_job("j", out=10))
+    assert br.decode == pytest.approx(10.0)        # 10 tok at 1 tok/s
+    # without learning the seed would have said 10/1000 = 0.01 s
+    assert br.decode > 0.01 * 100
+
+
+# ---------- dispatch queue ----------
+
+async def test_dispatch_waits_for_free_slot(tmp_path):
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    j1 = mk_job("j1", out=10)
+    bid1, _, h1, _ = await r.submit(j1)
+    assert bid1 == "a" and len(a.active) == 1
+
+    t2 = asyncio.create_task(r.submit(mk_job("j2", out=10)))
+    await asyncio.sleep(0.05)                      # j2 must still be waiting
+    assert len(r.waiting) == 1
+    await r.finish(j1)
+    bid2, _, h2, bd2 = await asyncio.wait_for(t2, timeout=2)
+    assert bid2 == "a" and h2 is not h1
+    assert bd2["scores"]["a"] < INF
+
+
+async def test_queue_timeout(tmp_path):
+    a = _loaded(mk_state("a", slots=1))
+    a.active.append(InFlightHandle("busy", time.time(), 999.0))
+    r = mk_router({"a": a}, tmp_path, max_queue_wait_s=0.2)
+    with pytest.raises(TimeoutError):
+        await r.submit(mk_job("j"))
+    assert r.waiting == []
+
+
+async def test_queued_decision_reason_says_so(tmp_path):
+    """A job dispatched after waiting must say so in its reason: scoring
+    happens when the slot frees, so without the note it would report
+    'ready now' beside a non-zero waited column."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    j1 = mk_job("j1", out=10)
+    await r.submit(j1)
+    t2 = asyncio.create_task(r.submit(mk_job("j2", out=10)))
+    await asyncio.sleep(0.15)                       # j2 queues behind j1
+    assert "queued" not in r.decisions[-1]["reason"]  # j1: dispatched instantly
+    await r.finish(j1)
+    await asyncio.wait_for(t2, timeout=2)
+    d = r.decisions[-1]
+    assert d["waited_s"] >= 0.1
+    assert "queued" in d["reason"]
+
+
+async def test_dispatch_reason_leads_with_wait_and_carries_parts(tmp_path):
+    """Regression: 'ready now (queued 20.0s for a slot)' read as a
+    contradiction. A dispatched-after-wait reason must LEAD with the wait,
+    and the decision must carry the numeric breakdown + alternatives."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    j1 = mk_job("j1", out=10)
+    await r.submit(j1)
+    t2 = asyncio.create_task(r.submit(mk_job("j2", out=10)))
+    await asyncio.sleep(0.15)                       # j2 queues behind j1
+    assert r.decisions[-1]["reason"] == "ready now"  # j1: dispatched at once
+    await r.finish(j1)
+    await asyncio.wait_for(t2, timeout=2)
+    d = r.decisions[-1]
+    assert d["waited_s"] >= 0.1
+    assert d["reason"].startswith("queued") and "starts now" in d["reason"]
+    assert "ready now" not in d["reason"]
+    assert d["parts"]["decode_s"] > 0               # numeric breakdown present
+    assert d["alternatives"]["a"] < INF
+
+
+def test_cache_saving_claimed_only_when_visible(tmp_path):
+    """'cached prompt saves 0.0s' must never reach the UI: below ~0.05 s the
+    discount rounds to nothing and the claim only confused readers."""
+    a = _loaded(mk_state("a", seed_prefill_tps=2000))
+    r = mk_router({"a": a}, tmp_path)
+    small = r._backend_eta(a, mk_job("j1", input_tokens=100, session_key="k",
+                                     sticky_preferred="a"))
+    assert "saves" not in small.reason               # 0.04 s discount: hidden
+    big = r._backend_eta(a, mk_job("j2", input_tokens=20000, session_key="k",
+                                   sticky_preferred="a"))
+    assert "cached prompt saves" in big.reason       # 8.5 s discount: shown
+
+
+async def test_cancelled_waiter_removed_from_queue(tmp_path):
+    """Client disconnect while queued must not leave the job in the router."""
+    a = _loaded(mk_state("a", slots=1))
+    a.active.append(InFlightHandle("busy", time.time(), 999.0))
+    r = mk_router({"a": a}, tmp_path)
+    t = asyncio.create_task(r.submit(mk_job("j")))
+    while not r.waiting:
+        await asyncio.sleep(0.01)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    await asyncio.sleep(0.05)                      # let any cleanup task run
+    assert r.waiting == [], "cancelled job leaked into the waiting queue"
+
+
+async def test_two_slots_dispatch_in_parallel(tmp_path):
+    a = _loaded(mk_state("a", slots=2, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    j1 = mk_job("j1"); j2 = mk_job("j2")
+    await asyncio.gather(r.submit(j1), r.submit(j2))
+    assert len(a.active) == 2
+
+
+def test_stale_inflight_eta_priced_not_zero(tmp_path):
+    """A handle whose predicted finish has PASSED but whose job still runs
+    is stale (contention episodes do exactly this). It must not read as
+    'ready now' - price the overrun so far instead."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=300))
+    a.active.append(InFlightHandle(rid="stuck", dispatched_at=time.time() - 30,
+                                   eta_total_s=20.0))     # 10 s past its ETA
+    r = mk_router({"a": a}, tmp_path)
+    br = r._backend_eta(a, mk_job("j", out=100))
+    assert br.queue_wait == pytest.approx(10.0, abs=0.5)
+
+
+async def test_queue_diverts_to_free_machine_after_wait(tmp_path):
+    """An aged job behind a stuck best machine escapes to a free machine
+    instead of piling up to the queue cap (benchmark queue-storm fix)."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))   # best, stuck
+    # stuck just past its (tiny) ETA: stale residue ~0.1 s keeps "a" the
+    # nominal best, but its slot is full
+    a.active.append(InFlightHandle("stuck", time.time() - 1.0, 0.9))
+    b = _loaded(mk_state("b", slots=1, seed_decode_tps=10))     # free, slower
+    r = mk_router({"a": a, "b": b}, tmp_path,
+                  divert_wait_s=0.05, max_queue_wait_s=5.0)
+    bid, _st, h, _bd = await asyncio.wait_for(r.submit(mk_job("j", out=10)),
+                                              timeout=2)
+    assert bid == "b", "aged job must escape to the free machine"
+    assert h is not None and r.waiting == []
+
+
+async def test_young_job_keeps_waiting_for_best_machine(tmp_path):
+    """Divert must not fire early: a job younger than divert_wait_s still
+    waits for its (priced-honestly) best machine until the cap."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    a.active.append(InFlightHandle("stuck", time.time() - 1.0, 0.9))
+    b = _loaded(mk_state("b", slots=1, seed_decode_tps=10))
+    r = mk_router({"a": a, "b": b}, tmp_path,
+                  divert_wait_s=5.0, max_queue_wait_s=0.2)
+    with pytest.raises(TimeoutError):
+        await r.submit(mk_job("j", out=10))
+    assert r.waiting == []
+
+
+# ---------- anti-starvation aging ----------
+
+def test_aging_shrinks_priority_of_waiters(tmp_path):
+    states = {"a": _loaded(mk_state("a", seed_decode_tps=100))}
+    r = mk_router(states, tmp_path, aging_tau_s=30.0)
+    fresh = mk_job("fresh", out=6000)              # eta ~60 s
+    aged = mk_job("aged", out=10000)               # eta ~100 s
+    aged.created_at = time.time() - 120            # waited 4 tau
+    assert r._priority(aged) < r._priority(fresh), \
+        "a 4-tau-old long job must outrank a fresh shorter one"
+
+
+async def test_starvation_guarantee_dispatch_order(tmp_path):
+    """A long job that has waited long enough must be dispatched before a
+    fresh short job with a better raw ETA."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path, aging_tau_s=30.0)
+    a.active.append(InFlightHandle("busy", time.time(), 5.0))
+
+    long_job = mk_job("long", out=2000)            # eta 2 s
+    await asyncio.sleep(0)
+    long_job.created_at = time.time() - 600        # waited 20 tau
+    tl = asyncio.create_task(r.submit(long_job))
+    while not r.waiting:
+        await asyncio.sleep(0.01)
+    ts = asyncio.create_task(r.submit(mk_job("short", out=100)))   # eta 0.1 s, fresh
+    while len(r.waiting) < 2:
+        await asyncio.sleep(0.01)
+    assert r.waiting[0].rid == "long", "aged long job must jump the queue"
+
+    a.active.clear()
+    await r.on_event("slot_freed")
+    bj, _, _, _ = await asyncio.wait_for(tl, timeout=2)
+    assert long_job.backend_id == "a"
+    # short job is still queued behind the just-dispatched long one
+    assert [j.rid for j in r.waiting] == ["short"]
+    ts.cancel()
+    try:
+        await ts
+    except (asyncio.CancelledError, TimeoutError, RuntimeError):
+        pass
+
+
+# ---------- bookkeeping ----------
+
+async def test_decisions_recorded(tmp_path):
+    a = _loaded(mk_state("a"))
+    r = mk_router({"a": a}, tmp_path)
+    await r.submit(mk_job("j"))
+    assert r.decisions and r.decisions[-1]["backend"] == "a"
+    assert "eta_s" in r.decisions[-1]
+
+
+# ---------- hot-remove resilience (admin DELETE mid-flight) ----------
+
+async def test_finish_tolerates_removed_backend(tmp_path):
+    """Admin hot-remove pops the backend from states while a job is in
+    flight. finish() must not KeyError - a dead bookkeeping reference must
+    never stall the dispatch queue."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    b = _loaded(mk_state("b", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a, "b": b}, tmp_path)
+    job = mk_job("j1")
+    bid, _st, _h, _bd = await r.submit(job)
+    assert bid == "a"
+    r.states.pop("a")                      # simulate admin DELETE mid-flight
+    await r.finish(job)                    # must not raise
+    j2 = mk_job("j2")
+    bid2, _s2, _h2, _b2 = await asyncio.wait_for(r.submit(j2), timeout=2)
+    assert bid2 == "b", "queue must keep flowing after a hot-remove"
+
+
+def test_detach_handle_tolerates_removed_backend(tmp_path):
+    """The cancel/timeout cleanup path shares finish()'s bookkeeping; it too
+    must survive the backend disappearing."""
+    a = _loaded(mk_state("a", slots=1))
+    r = mk_router({"a": a}, tmp_path)
+    handle = InFlightHandle("j1", time.time(), 5.0)
+    a.active.append(handle)
+    job = mk_job("j1")
+    job.backend_id = "a"
+    job.handle = handle
+    r.states.pop("a")                      # hot-removed mid-flight
+    r._detach_handle(job)                  # must not raise
+    assert handle.done
+
+
+def test_unknown_state_charges_cold_load(tmp_path):
+    """A freshly added (never-probed) backend must not look instantly-ready:
+    charge the cold-load prior like an idle machine, so early jobs are not
+    dumped onto an unverified box before the first probe lands."""
+    st = mk_state("a", seed_cold_load_s=30.0)   # state starts UNKNOWN
+    assert st.state == State.UNKNOWN
+    r = mk_router({"a": st}, tmp_path)
+    br = r._backend_eta(st, mk_job("j"))
+    assert br.load_wait == 30.0
+
+
+# ---------- stress: cancel storms, total outage, flapping ----------
+
+async def test_cancel_storm_keeps_queue_consistent(tmp_path):
+    """Many clients disconnect at once while queued: the queue must drain
+    cleanly and keep serving afterwards (no leaked waiters, no stalled pump)."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    j0 = mk_job("j0")
+    bid0, _s0, _h0, _bd0 = await r.submit(j0)      # occupies the only slot
+    assert bid0 == "a"
+    tasks = [asyncio.create_task(r.submit(mk_job(f"c{i}"))) for i in range(20)]
+    await asyncio.sleep(0.1)                       # let them all queue up
+    assert len(r.waiting) == 20
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert r.waiting == [], "cancelled waiters must not leak"
+    await r.finish(j0)                             # slot frees
+    bid, _s1, _h1, _bd1 = await asyncio.wait_for(r.submit(mk_job("next")), timeout=2)
+    assert bid == "a", "queue must keep flowing after a cancel storm"
+
+
+async def test_all_offline_waits_then_recovers(tmp_path):
+    """With every backend offline, submit waits (a machine may come back)
+    and times out cleanly; if one recovers while a job waits, it dispatches."""
+    a = mk_state("a", slots=1)
+    a.state = State.OFFLINE
+    r = mk_router({"a": a}, tmp_path, max_queue_wait_s=0.3)
+    with pytest.raises(TimeoutError):
+        await r.submit(mk_job("j"))
+    assert r.waiting == []
+
+    jf = mk_job("j2")                              # recovery while waiting
+    t = asyncio.create_task(r.submit(jf))
+    await asyncio.sleep(0.05)
+    assert len(r.waiting) == 1
+    a.state = State.ONLINE_LOADED
+    await r.on_event("state_change")
+    bid, _s, _h, _bd = await asyncio.wait_for(t, timeout=2)
+    assert bid == "a"
+
+
+async def test_flapping_backend_no_leak_no_stall(tmp_path):
+    """A machine that dies and returns while jobs wait must park them (not
+    drop or duplicate) and dispatch them the moment it is back."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    for i in range(3):
+        busy = InFlightHandle(f"busy{i}", time.time(), 999.0)
+        a.active.append(busy)                     # slot occupied -> job waits
+        jf = mk_job(f"f{i}")
+        t = asyncio.create_task(r.submit(jf))
+        await asyncio.sleep(0.05)
+        assert len(r.waiting) == 1
+        a.state = State.OFFLINE                   # dies mid-wait
+        await r.on_event("state_change")
+        assert len(r.waiting) == 1, "waiter must park, not vanish"
+        a.state = State.ONLINE_LOADED             # returns...
+        a.active.remove(busy)                     # ...and its slot frees
+        await r.on_event("state_change")
+        bid, _s, _h, _bd = await asyncio.wait_for(t, timeout=2)
+        assert bid == "a"
+        await r.finish(jf)
+    assert r.waiting == []

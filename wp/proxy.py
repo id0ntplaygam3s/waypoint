@@ -1,0 +1,512 @@
+"""Request pipeline: auth -> model/alias resolution -> capability extraction ->
+stickiness -> router dispatch -> upstream call (stream or not) -> learning.
+
+Failover contract (mission):
+  - connection-level failure or HTTP error BEFORE first output token:
+    avoid that backend, re-queue on the router (bounded retries).
+  - AFTER output has started: never failover. The stream is relayed as-is; on
+    upstream error the client stream is terminated.
+  - client disconnect: cancel upstream immediately, free the slot.
+
+Streaming design: one shared async iterator over the upstream SSE lines.
+  Phase 1 (pre-output, inside chat()): eagerly await the FIRST line with a
+  watchdog deadline = predicted TTFT + grace. Overrun or error here raises
+  _PreOutputError => safe failover.
+  Phase 2 (post-dispatch): the returned async generator yields the first line
+  then drains the same iterator. Errors here raise _PostOutputError semantics:
+  the stream simply terminates (never re-routes).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+import uuid
+
+import httpx
+
+from .backends import BackendState, InFlightHandle, State
+from .config import Config
+from .router import Job, Router
+from .stats import Learner
+
+log = logging.getLogger("waypoint.proxy")
+
+MAX_RETRIES = 2
+OVERRUN_GRACE_S = 3.0
+DEFAULT_TTFT_S = 30.0
+
+
+class _PreOutputError(Exception):
+    """Failure before any output reached the client: failover allowed."""
+
+
+class _PostOutputError(Exception):
+    """Failure after output started: failover forbidden."""
+
+
+def estimate_tokens(body: dict) -> int:
+    """chars/4 heuristic; corrected by real usage numbers as the learner sees them."""
+    chars = 0
+    for m in body.get("messages", []):
+        c = m.get("content")
+        if isinstance(c, str):
+            chars += len(c)
+        elif isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict):
+                    if part.get("type") == "text":
+                        chars += len(part.get("text", ""))
+                    elif part.get("type") == "image_url":
+                        chars += 768
+    return max(chars // 4, 1)
+
+
+def needs_vision(body: dict) -> bool:
+    for m in body.get("messages", []):
+        c = m.get("content")
+        if isinstance(c, list):
+            if any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
+                return True
+    return False
+
+
+def predict_output_len(out_means: list[float], body: dict, default: float) -> float:
+    """Predicted completion length for ETA scoring.
+
+    Preference order: the learned mean output length (what this fleet actually
+    produces), capped by the client's max_tokens (a hard upper bound), falling
+    back to the configured default when nothing is known. The old code trusted
+    max_tokens outright, so one client asking for 32768 tokens made every ETA
+    ~32768/decode_tps (~5 minutes) while real responses ran ~200 tokens.
+    """
+    learned = [m for m in out_means if m and m > 0]
+    mean = sum(learned) / len(learned) if learned else 0.0
+    cap = body.get("max_tokens") or body.get("max_completion_tokens") or 0
+    if cap:
+        cap = float(cap)
+        return min(cap, mean) if mean > 0 else cap
+    return mean if mean > 0 else default
+
+
+def _sse_chunk_content(line: str) -> bool:
+    """True when an SSE line carries real output (text or tool-call deltas).
+
+    Real engines interleave keep-alive comments (": ping"), role-only chunks
+    and empty deltas with content. The old code treated the FIRST SSE line as
+    the first token and counted every "data:" line as a token, so heartbeats
+    masqueraded as TTFT and output-length samples were inflated.
+    """
+    if not line.startswith("data:"):
+        return False
+    data = line[5:].strip()
+    if not data or data == "[DONE]":
+        return False
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return False
+    for ch in obj.get("choices") or []:
+        delta = ch.get("delta") or {}
+        if delta.get("content") or delta.get("tool_calls"):
+            return True
+    return False
+
+
+def _sse_chunk_finished(line: str) -> bool:
+    """True for the terminal chunk carrying a finish_reason (even if empty)."""
+    if not line.startswith("data:"):
+        return False
+    data = line[5:].strip()
+    if not data or data == "[DONE]":
+        return False
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return False
+    for ch in obj.get("choices") or []:
+        if ch.get("finish_reason"):
+            return True
+    return False
+
+
+def session_key(body: dict, headers) -> str:
+    explicit = headers.get("x-waypoint-session")
+    if explicit:
+        return explicit
+    msgs = body.get("messages", [])
+    prefix = json.dumps(msgs[:2], sort_keys=True)[:4000]
+    return hashlib.sha256(prefix.encode()).hexdigest()[:16]
+
+
+class ProxyResult:
+    def __init__(self, status_code: int, body: bytes | None = None,
+                 stream=None, backend_id: str = "", note: str = ""):
+        self.status_code = status_code
+        self.body = body
+        self.stream = stream
+        self.backend_id = backend_id
+        self.note = note
+
+
+class Proxy:
+    def __init__(self, config: Config, states: dict[str, BackendState],
+                 router: Router, learner: Learner, prober=None):
+        self.config = config
+        self.states = states
+        self.router = router
+        self.learner = learner
+        self.prober = prober          # optional: passive failure marking
+        self.sessions: dict[str, tuple[str, float]] = {}   # key -> (backend_id, ts)
+        # trust_env=False: home-lab router talks LAN-direct; never route backend
+        # traffic through ambient HTTP(S)_PROXY settings (also dodges httpx
+        # NO_PROXY parsing quirks on some Python versions).
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(config.settings.request_timeout_s, connect=5.0),
+            trust_env=False)
+
+    # ---------- model / alias resolution ----------
+    def resolve_model(self, requested: str) -> tuple[str, str | None]:
+        s = self.config.settings
+        if requested in ("auto", "fast", "best"):
+            model = s.default_model
+            if not model:
+                models = {m for b in self.config.backends if b.enabled
+                          for m in b.client_models()}
+                if len(models) == 1:
+                    model = next(iter(models))
+            return model or "", requested
+        return requested, None
+
+    def capable_states(self, job: Job) -> list[BackendState]:
+        out = []
+        for st in self.states.values():
+            b = st.backend
+            if not b.enabled or st.state == State.OFFLINE:
+                continue
+            if job.needs_tools and not b.tools:
+                continue
+            if job.needs_vision and not st.cap("vision", b.vision):
+                continue
+            if job.model and b.client_models() and job.model not in b.client_models():
+                continue
+            out.append(st)
+        return out
+
+    def pick_alias_backend(self, alias: str, job: Job) -> BackendState | None:
+        cands = [st for st in self.capable_states(job) if st.id not in job.avoid]
+        if not cands:
+            return None
+        if alias == "fast":
+            def speed(st):
+                stats = self.learner.get(st.id)
+                return stats.decode_tps or st.backend.seed_decode_tps
+            return max(cands, key=speed)
+        if alias == "best":
+            order = self.config.settings.best_order      # user-configured (rule 5)
+            for bid in order:
+                hit = next((st for st in cands if st.id == bid), None)
+                if hit:
+                    return hit
+            return max(cands, key=lambda st: st.backend.quality)
+        return None    # "auto" => ETA routing
+
+    # ---------- stickiness ----------
+    def sticky_backend(self, key: str) -> str:
+        ent = self.sessions.get(key)
+        if ent and time.time() - ent[1] < self.config.settings.stickiness_ttl_s:
+            return ent[0]
+        return ""
+
+    def remember_session(self, key: str, backend_id: str) -> None:
+        self.sessions[key] = (backend_id, time.time())
+
+    # ---------- main ----------
+    async def chat(self, body: dict, headers) -> ProxyResult:
+        requested = body.get("model", "")
+        model, alias = self.resolve_model(requested)
+        if not model:
+            return ProxyResult(400, json.dumps({"error": {
+                "message": f"cannot resolve model '{requested}': set settings.default_model "
+                           f"or request a concrete model id",
+                "type": "invalid_request_error"}}).encode(), note="alias-unresolved")
+
+        in_tokens = estimate_tokens(body)
+        skey = session_key(body, headers)
+        sticky = self.sticky_backend(skey)
+
+        out_means = [self.learner.get(st.id).out_tokens_mean for st in self.states.values()]
+        out_pred = predict_output_len(out_means, body,
+                                      self.config.settings.output_len_default)
+
+        job = Job(rid=f"j_{uuid.uuid4().hex[:10]}", input_tokens=in_tokens,
+                  output_pred=float(out_pred), needs_tools=bool(body.get("tools")),
+                  needs_vision=needs_vision(body), model=model,
+                  session_key=skey, sticky_preferred=sticky)
+
+        last_err = ""
+        try:
+            for attempt in range(MAX_RETRIES + 1):
+                if not any(st.id not in job.avoid for st in self.capable_states(job)):
+                    if attempt == 0:
+                        return ProxyResult(503, json.dumps({"error": {
+                            "message": f"no capable backend for model={model}",
+                            "type": "server_error"}}).encode(), note="no-capable-backend")
+                    return ProxyResult(502, json.dumps({"error": {
+                        "message": f"all backends failed pre-output: {last_err}",
+                        "type": "server_error"}}).encode(), note="exhausted-retries")
+                if alias and alias != "auto":
+                    st = self.pick_alias_backend(alias, job)
+                    if st is None:
+                        return ProxyResult(503, json.dumps({"error": {
+                            "message": f"no capable backend for '{alias}' (model={model})",
+                            "type": "server_error"}}).encode(), note="no-capable-backend")
+                    handle = InFlightHandle(rid=job.rid, dispatched_at=time.time(), eta_total_s=60.0)
+                    st.active.append(handle)
+                    job.handle = handle
+                    job.backend_id = st.id          # so finish()/cleanup can find it
+                    backend_id = st.id
+                else:
+                    try:
+                        backend_id, st, handle, _bd = await self.router.submit(job)
+                    except (TimeoutError, RuntimeError) as e:
+                        return ProxyResult(502, json.dumps({"error": {
+                            "message": f"router could not dispatch: {e}",
+                            "type": "server_error"}}).encode(), note="exhausted-retries")
+
+                t_start = time.time()
+                try:
+                    result = await self._call(st, body, job, handle, t_start, skey)
+                    result.backend_id = backend_id
+                    if self.prober and result.status_code < 400:
+                        self.prober.note_success(backend_id)
+                    return result
+                except _PreOutputError as e:
+                    last_err = str(e)
+                    job.avoid.add(backend_id)
+                    if self.prober:
+                        self.prober.note_request_failure(backend_id, str(e))
+                    await self.router.finish(job)
+                    log.warning("backend %s pre-output failure (%s); retry %d/%d",
+                                backend_id, last_err, attempt + 1, MAX_RETRIES)
+                    continue
+                except _PostOutputError as e:
+                    await self.router.finish(job)
+                    log.error("backend %s failed mid-stream: %s (no failover after output)", backend_id, e)
+                    return ProxyResult(500, json.dumps({"error": {
+                        "message": f"upstream {backend_id} failed mid-stream: {e}",
+                        "type": "server_error"}}).encode(), backend_id=backend_id,
+                        note="post-output-error")
+        except asyncio.CancelledError:
+            # client disconnect while queued or pre-output: free whatever we hold
+            if job.backend_id and job.handle and not job.handle.done:
+                st = self.states[job.backend_id]
+                job.handle.done = True
+                try:
+                    st.active.remove(job.handle)
+                except ValueError:
+                    pass
+            raise
+        return ProxyResult(502, json.dumps({"error": {
+            "message": f"all backends failed pre-output: {last_err}",
+            "type": "server_error"}}).encode(), note="exhausted-retries")
+
+    # ---------- upstream calls ----------
+    async def _call(self, st: BackendState, body: dict, job: Job,
+                    handle: InFlightHandle, t_start: float, skey: str) -> ProxyResult:
+        b = st.backend
+        url = b.base_url.rstrip("/") + "/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        key = b.resolved_key()
+        if key:                       # keyless LAN engines are legitimate
+            headers["Authorization"] = f"Bearer {key}"
+        payload = dict(body)
+        payload["model"] = b.client_models().get(job.model, job.model)
+        was_idle = st.state == State.ONLINE_IDLE
+
+        streaming = bool(body.get("stream"))
+        try:
+            req = self.client.build_request("POST", url, json=payload, headers=headers)
+            if streaming:
+                # SSE servers send response headers on acceptance, so the
+                # predicted-first-token clock is the right watchdog for the
+                # connect+headers wait: a black-holed stream must fail over
+                # here, not at the global request timeout.
+                deadline = ((handle.first_token_expected_at or (t_start + DEFAULT_TTFT_S))
+                            + OVERRUN_GRACE_S)
+                resp = await asyncio.wait_for(self.client.send(req, stream=True),
+                                              timeout=max(deadline - time.time(), 0.1))
+            else:
+                # Non-streaming: headers legitimately arrive only when
+                # generation completes, so no TTFT window applies here -
+                # the httpx client timeout is the backstop.
+                resp = await self.client.send(req, stream=True)
+        except asyncio.TimeoutError as e:
+            raise _PreOutputError(
+                f"overrun: no response within predicted TTFT "
+                f"({deadline - t_start:.1f}s window)") from e
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError, OSError) as e:
+            raise _PreOutputError(f"connect failed: {type(e).__name__}: {e}") from e
+        except httpx.TimeoutException as e:
+            raise _PreOutputError(f"timeout waiting upstream: {type(e).__name__}") from e
+
+        try:
+            if resp.status_code >= 500:
+                await resp.aclose()
+                raise _PreOutputError(f"HTTP {resp.status_code} from upstream")
+            if resp.status_code >= 400:
+                body_b = await resp.aread()
+                await resp.aclose()
+                await self.router.finish(job)
+                return ProxyResult(resp.status_code, body_b)
+
+            if body.get("stream"):
+                return await self._stream(resp, st, job, handle, t_start, skey, was_idle)
+
+            r = await resp.aread()
+            await resp.aclose()
+            try:
+                usage = (json.loads(r).get("usage") or {})
+            except Exception:  # noqa: BLE001
+                usage = {}
+            self._record_learning(st, job, t_start, was_idle,
+                                  prompt=usage.get("prompt_tokens"),
+                                  completion=usage.get("completion_tokens"))
+            await self.router.finish(job)
+            self.remember_session(skey, b.id)
+            return ProxyResult(200, r)
+        except _PreOutputError:
+            await resp.aclose()
+            raise
+        except (httpx.HTTPError, OSError) as e:
+            await resp.aclose()
+            # status line arrived (pre-output) => safe failover
+            raise _PreOutputError(f"{type(e).__name__}: {e}") from e
+
+    async def _stream(self, resp, st: BackendState, job: Job, handle: InFlightHandle,
+                      t_start: float, skey: str, was_idle: bool) -> ProxyResult:
+        b = st.backend
+        it = resp.aiter_lines().__aiter__()
+
+        # ---- phase 1: eagerly get the first CONTENT-bearing SSE line ----
+        # Keep-alive comments, role-only chunks and empty deltas are not
+        # output: they must not set TTFT nor count as tokens. They are held
+        # in `pending` and relayed (in order) before the first content chunk.
+        deadline = (handle.first_token_expected_at or (t_start + DEFAULT_TTFT_S)) + OVERRUN_GRACE_S
+        pending: list[str] = []
+        first_line: str | None = None
+        first_token_at: float | None = None
+        try:
+            while True:
+                line = await asyncio.wait_for(it.__anext__(),
+                                              timeout=max(deadline - time.time(), 0.1))
+                if _sse_chunk_content(line) or _sse_chunk_finished(line):
+                    first_line = line
+                    first_token_at = time.time()
+                    handle.first_token_at = first_token_at
+                    break
+                pending.append(line)
+        except asyncio.TimeoutError as e:
+            await resp.aclose()
+            raise _PreOutputError(
+                f"overrun: no first token within predicted TTFT "
+                f"({deadline - t_start:.1f}s window)") from e
+        except StopAsyncIteration:
+            await resp.aclose()
+            raise _PreOutputError("upstream closed before first token") from e
+        except (httpx.HTTPError, OSError) as e:
+            await resp.aclose()
+            raise _PreOutputError(f"{type(e).__name__}: {e}") from e
+
+        token_count = 0
+        started = False
+
+        async def gen():
+            nonlocal token_count, started
+            try:
+                # relay what phase 1 consumed (heartbeats) then the first token
+                for ln in pending:
+                    yield _as_sse_bytes(ln)
+                yield _as_sse_bytes(first_line)
+                started = True
+                if _sse_chunk_content(first_line):
+                    token_count += 1
+                async for line in it:
+                    if _sse_chunk_content(line):
+                        # content chunks only: heartbeats and empty deltas
+                        # are not tokens
+                        token_count += 1
+                    yield _as_sse_bytes(line)
+                # normal completion
+                self._record_learning(st, job, t_start, was_idle, prompt=None,
+                                      completion=token_count, first_token_at=first_token_at)
+                self.remember_session(skey, b.id)
+            except (httpx.HTTPError, OSError) as e:
+                log.error("stream error from %s after output started: %s", b.id, e)
+            finally:
+                await resp.aclose()
+                await self.router.finish(job)
+
+        return ProxyResult(200, None, stream=gen())
+
+    # ---------- learning ----------
+    def _record_learning(self, st: BackendState, job: Job, t_start: float, was_idle: bool,
+                         prompt: int | None = None, completion: int | None = None,
+                         first_token_at: float | None = None) -> None:
+        try:
+            now = time.time()
+            if first_token_at is None and completion:
+                # non-stream: only the total wall time is known (wake +
+                # prefill + decode). When the engine was idle at dispatch,
+                # split the wake off using learned/seed rates and record it
+                # as a cold sample - otherwise the wake folds into the
+                # decode estimate and poisons it (s2 incident).
+                total = max(now - t_start, 0.001)
+                if was_idle:
+                    est = self.learner.get(st.id)
+                    b = st.backend
+                    prefill_tps = est.prefill_tps or b.seed_prefill_tps or 1500.0
+                    decode_tps = est.decode_tps or b.seed_decode_tps or 50.0
+                    ptok = prompt or job.input_tokens
+                    est_prefill = ptok / max(prefill_tps, 1.0)
+                    est_decode = completion / max(decode_tps, 1.0)
+                    cold = max(total - est_prefill - est_decode, 0.0)
+                    prefill_s = max(min(est_prefill, total - cold), 0.001)
+                    decode_s = max(total - cold - prefill_s, 0.001)
+                else:
+                    cold = 0.0
+                    prefill_s = 0.0
+                    decode_s = total
+            else:
+                prefill_s = max((first_token_at or now) - t_start, 0.001)
+                decode_s = max(now - (first_token_at or now), 0.001)
+                cold = 0.0
+                if was_idle and prefill_s > 0:
+                    # crude separation of wake time from prefill work
+                    est_prefill = job.input_tokens / max(self.learner.get(st.id).prefill_tps or 1500.0, 1.0)
+                    cold = max(prefill_s - est_prefill, 0.0)
+                    prefill_s -= cold
+            self.learner.record_request(
+                st.id,
+                prompt_tokens=prompt or job.input_tokens,
+                output_tokens=completion or 0,
+                prefill_s=prefill_s,
+                decode_s=decode_s,
+                cold_load_s=cold if cold > 0 else None,
+                seed_decode_tps=st.backend.seed_decode_tps,
+                seed_prefill_tps=st.backend.seed_prefill_tps,
+                seed_cold_load_s=st.backend.seed_cold_load_s,
+            )
+        except Exception:  # noqa: BLE001 - learning must never break serving
+            log.exception("learning failed")
+
+    async def aclose(self) -> None:
+        await self.client.aclose()
+
+
+def _as_sse_bytes(line: str) -> bytes:
+    if line.endswith(": keep-alive") or not line.strip():
+        return line.encode() + b"\n\n"
+    return line.encode() + b"\n\n"
