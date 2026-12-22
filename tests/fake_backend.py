@@ -24,6 +24,19 @@ Fault levers (for tests, via REST control API on the same port):
                                           -> budget eaten by thinking: no
                                               content, finish=length
   POST /_lever {"usage_in_stream": true}  -> final stream chunk carries usage
+  POST /_lever {"tool_tearing": true}     -> tool names/arguments arrive torn
+                                              across chunks (some engines
+                                              stream function calls this way)
+  POST /_lever {"legacy_function_call": true}
+                                          -> legacy delta.function_call shape,
+                                              finish_reason "function_call"
+  POST /_lever {"done_marker": true}      -> terminal "data: [DONE]" line
+                                              (llama.cpp/vLLM convention)
+  POST /_lever {"junk_lines": true}       -> malformed/incomplete SSE frames
+                                              injected around the output
+  POST /_lever {"no_usage_nonstream": true}
+                                          -> non-stream responses omit usage
+                                              (some engines/wrappers do)
   POST /_lever {"slots": 2}               -> change parallelism
   POST /_lever {"fail_next": 2}           -> fail next N requests with 500
   POST /_lever {"noise": true}            -> stream heartbeats (SSE comment +
@@ -138,6 +151,12 @@ class FakeEngine:
         self.reasoning_interleave = False
         self.exhausted_by_reasoning = False
         self.usage_in_stream = False
+        # protocol-shape levers (compatibility matrix work):
+        self.tool_tearing = False
+        self.legacy_function_call = False
+        self.done_marker = False
+        self.junk_lines = False
+        self.no_usage_nonstream = False
         self.requests_started = 0
         self._lock = asyncio.Lock()
         self._unload_task: asyncio.Task | None = None
@@ -229,9 +248,13 @@ class FakeEngine:
                                    and self.exhausted_by_reasoning) else fin.tokens
             await asyncio.sleep(prefill_s + decode_s + r_s)
             self._complete(fin)
-            return JSONResponse(_chat_completion(
+            resp = _chat_completion(
                 body, content_tokens, reasoning=self.reasoning_tokens,
-                exhausted=self.exhausted_by_reasoning))
+                exhausted=self.exhausted_by_reasoning)
+            if self.no_usage_nonstream:
+                # engines that omit usage on non-stream responses
+                resp.pop("usage", None)
+            return JSONResponse(resp)
         finally:
             if not body.get("stream"):
                 async with self._lock:
@@ -248,6 +271,11 @@ class FakeEngine:
                 await asyncio.sleep(0.01)
                 yield _sse(chunk_id, {}, finish=None)
                 await asyncio.sleep(0.01)
+            if self.junk_lines:
+                # malformed frames a buggy engine might emit before output:
+                # broken JSON and an unknown-shape payload. Not generation.
+                yield "data: {not json\n\n"
+                yield 'data: {"weird": [1, 2, 3]}\n\n'
             # cold load was already slept in maybe_wake() before the response
             # started — counting wake_s again here would double-charge it and
             # blow the router's TTFT window (load_wait + prefill, counted once)
@@ -277,18 +305,55 @@ class FakeEngine:
                         yield _sse(chunk_id, {}, finish="length")
                         if self.usage_in_stream:
                             yield _usage_sse(chunk_id, body, self.reasoning_tokens, 0)
+                        if self.junk_lines:
+                            yield 'data: {"truncated": true\n\n'
+                        if self.done_marker:
+                            yield "data: [DONE]\n\n"
                         self._complete(fin)
                         return
-                if tool_calls is not None:
-                    # stream tool-call deltas (mimic OpenAI shape)
-                    for i, (name, args) in enumerate(tool_calls):
-                        delta = {"tool_calls": [{"index": i, "id": f"call_{fin.rid}_{i}",
-                                                 "type": "function", "function": {"name": name, "arguments": ""}}]}
+                if tool_calls is not None and self.legacy_function_call:
+                    # legacy OpenAI shape: delta.function_call fragments,
+                    # terminal finish_reason "function_call" (single call)
+                    name, args = tool_calls[0]
+                    fin.tokens_emitted += 1
+                    yield _sse(chunk_id,
+                               {"function_call": {"name": name, "arguments": ""}},
+                               role=role)
+                    await asyncio.sleep(per_tok)
+                    for k in range(0, len(args), 6):
                         fin.tokens_emitted += 1
-                        yield _sse(chunk_id, delta, role=role)
+                        yield _sse(chunk_id,
+                                   {"function_call": {"arguments": args[k:k + 6]}})
                         await asyncio.sleep(per_tok)
+                    yield _sse(chunk_id, {}, finish="function_call")
+                elif tool_calls is not None:
+                    # stream tool-call deltas (mimic OpenAI shape); with
+                    # tool_tearing the name and arguments arrive torn across
+                    # chunks - some engines stream function calls this way
+                    for i, (name, args) in enumerate(tool_calls):
+                        if self.tool_tearing:
+                            name_parts = [name[:3], name[3:6], name[6:]]
+                            arg_parts = [args[k:k + 4]
+                                         for k in range(0, len(args), 4)]
+                        else:
+                            name_parts, arg_parts = [name], [args]
                         fin.tokens_emitted += 1
-                        yield _sse(chunk_id, {"tool_calls": [{"index": i, "function": {"arguments": args}}]})
+                        yield _sse(chunk_id, {"tool_calls": [{
+                            "index": i, "id": f"call_{fin.rid}_{i}",
+                            "type": "function",
+                            "function": {"name": name_parts[0], "arguments": ""}}]},
+                            role=role)
+                        await asyncio.sleep(per_tok)
+                        for frag in name_parts[1:]:
+                            fin.tokens_emitted += 1
+                            yield _sse(chunk_id, {"tool_calls": [
+                                {"index": i, "function": {"name": frag}}]})
+                            await asyncio.sleep(per_tok)
+                        for frag in arg_parts:
+                            fin.tokens_emitted += 1
+                            yield _sse(chunk_id, {"tool_calls": [
+                                {"index": i, "function": {"arguments": frag}}]})
+                            await asyncio.sleep(per_tok)
                     yield _sse(chunk_id, {}, finish="tool_calls")
                 else:
                     first = True
@@ -313,12 +378,22 @@ class FakeEngine:
                             first = False
                         fin.tokens_emitted += 1
                         yield _sse(chunk_id, delta)
+                        if self.junk_lines and fin.tokens_emitted % 10 == 0:
+                            # null-content delta mid-stream: valid frame,
+                            # not generation - some engines send these
+                            yield ('data: {"choices": [{"delta": '
+                                   '{"content": null}}]}\n\n')
                         await asyncio.sleep(per_tok)
                     yield _sse(chunk_id, {}, finish="stop")
                 if self.usage_in_stream:
                     # engines that report usage in-stream send it as a final
                     # chunk with empty choices (OpenAI shape)
                     yield _usage_sse(chunk_id, body, self.reasoning_tokens, fin.tokens)
+                if self.junk_lines:
+                    # an incomplete frame right before the terminator
+                    yield 'data: {"truncated": true\n\n'
+                if self.done_marker:
+                    yield "data: [DONE]\n\n"
                 self._complete(fin)
             except asyncio.CancelledError:
                 # client disconnected mid-stream: stop generating, record partial
@@ -386,10 +461,16 @@ def _requested_output(body: dict) -> int:
 
 
 def _tool_call_plan(body: dict, n_tokens: int):
-    """If the request forces a tool call (marker in last message), emit one."""
+    """If the request forces a tool call (marker in last message), emit one
+    (%%TOOL%%) or two parallel calls (%%TOOLS2%%)."""
     msgs = body.get("messages", [])
-    if msgs and isinstance(msgs[-1].get("content"), str) and "%%TOOL%%" in msgs[-1]["content"]:
-        return [("get_weather", '{"city": "London"}')]
+    if msgs and isinstance(msgs[-1].get("content"), str):
+        marker = msgs[-1]["content"]
+        if "%%TOOLS2%%" in marker:
+            return [("get_weather", '{"city": "London"}'),
+                    ("get_time", '{"tz": "UTC"}')]
+        if "%%TOOL%%" in marker:
+            return [("get_weather", '{"city": "London"}')]
     return None
 
 
