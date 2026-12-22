@@ -204,7 +204,10 @@ class App:
 
     # ---------- admin ----------
     async def admin_login(self, request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:   # JSONDecodeError / UnicodeDecodeError both subclass it
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
         pw = body.get("password", "")
         stored = self.config.settings.admin_password_hash
         if not stored or not verify_password(pw, stored):
@@ -244,7 +247,10 @@ class App:
             if not hmac.compare_digest(csrf, request.cookies.get("wp_session", "")):
                 return JSONResponse({"error": "csrf token required"}, status_code=403)
         path = request.path_params.get("sub", "")
-        return await self._admin_route(request, path)
+        try:
+            return await self._admin_route(request, path)
+        except ValueError:   # malformed JSON body from any admin JSON endpoint
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
 
     async def _admin_route(self, request, path: str):
         cfg = self.config

@@ -3,6 +3,35 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.3.3 — 2026-12-22
+
+Stock-engine compatibility release: verified against a real stock
+llama.cpp server (b13595, Windows CPU build) plus a tiny Qwen2.5-0.5B GGUF.
+
+### Fixed
+
+- `/health` bodies without load-state keys (stock llama.cpp answers plain
+  `{"status":"ok"}`) are now treated as **loaded** instead of idle. Before,
+  every stock engine was classified `online_idle` forever, so the router
+  charged a phantom cold-load wait on every dispatch (and, with a
+  `seed_cold_load_s` set, systematically avoided perfectly warm boxes).
+  Explicit `loaded`/`loading` keys still win, so engines that report their
+  unload state are unaffected. Regression tests in `tests/test_prober.py`.
+
+### Added
+
+- `python -m wp.passwd '<password>'` CLI prints the admin password hash —
+  the README quick start no longer needs a local Python checkout for the
+  hashing step (`docker compose run --rm waypoint python -m wp.passwd …`).
+- README: per-engine compatibility facts from the real stock-llama.cpp
+  test run, and a simulated-router benchmark table with reproduce commands.
+
+### Changed
+
+- Malformed JSON request bodies (admin login, admin write endpoints) now
+  return a clean `400 invalid JSON body` instead of an unhandled-decoder
+  `500` with a stack trace. Regression test in `tests/test_server.py`.
+
 ## 0.3.2 — 2026-12-22
 
 ### Changed

@@ -369,3 +369,46 @@ def test_note_health_discriminators():
     p._note_health(st, {"model": 42, "images": "yes"})
     assert "model" not in st.observed
     assert "vision" not in st.observed
+
+
+# ---------- stock-engine health bodies (no load-state keys) ----------
+
+
+def test_state_from_health_without_load_keys():
+    """Engines that do not report load state (stock llama.cpp answers plain
+    {"status":"ok"} - verified against b13595) must count as LOADED, not
+    IDLE: reporting them idle forever charges a phantom cold load on every
+    dispatch. Explicit loaded/loading keys still win."""
+    f = Prober._state_from_health
+    # stock llama.cpp /health shape
+    assert f({"status": "ok"}) == State.ONLINE_LOADED
+    assert f({}) == State.ONLINE_LOADED
+    # explicit reporting is respected
+    assert f({"loading": True}) == State.ONLINE_LOADING
+    assert f({"loading": True, "loaded": False}) == State.ONLINE_LOADING
+    assert f({"loaded": True}) == State.ONLINE_LOADED
+    assert f({"loaded": False}) == State.ONLINE_IDLE
+    assert f({"status": "ok", "loaded": False}) == State.ONLINE_IDLE
+
+
+async def test_stock_health_backend_not_phantom_cold(fake_launcher, probe_client, tmp_path):
+    """Regression (0.3.3): a backend whose /health carries no load-state
+    keys is probed to ONLINE_LOADED with zero failures, and the router
+    charges it no cold-load wait even with a seed configured."""
+    from conftest import mk_router
+    h = fake_launcher(bare_health=True)
+    st = _mk(h.base_url, seed_cold_load_s=30.0)   # worst case: big cold prior
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED), \
+            f"stock-health backend stuck at {st.state} (err={st.last_error})"
+        assert st.failures == 0
+        # routing impact: no phantom load_wait despite the 30 s seed
+        router = mk_router({"b": st}, tmp_path)
+        from conftest import mk_job
+        br = router.best_backend(mk_job("r1"))
+        assert br is not None and br.load_wait == 0.0, \
+            f"phantom cold load charged: {br.reason}"
+    finally:
+        await p.stop()

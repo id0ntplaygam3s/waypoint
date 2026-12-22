@@ -291,6 +291,43 @@ async def test_admin_login_and_csrf(fake_launcher, waypoint_launcher, tmp_path):
         assert any(b["id"] == "a" for b in r.json()), "backend a must keep its id"
 
 
+async def test_malformed_json_is_400_not_500(fake_launcher, waypoint_launcher,
+                                             tmp_path):
+    """A broken request body must get a clean 400, not an unhandled
+    JSONDecodeError 500 with a stack trace (0.3.3 hardening)."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        # /admin/login
+        r = await c.post("/admin/login", content=b"{password: nope}",
+                         headers={"Content-Type": "application/json"})
+        assert r.status_code == 400
+        assert "invalid JSON" in r.json()["error"]
+
+        # authenticated admin write endpoints: auth + CSRF pass, body is junk
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        h = {"X-CSRF-Token": csrf, "Content-Type": "application/json"}
+        for method, path in (("POST", "/admin/api/backends"),
+                             ("PATCH", "/admin/api/backends/a"),
+                             ("PATCH", "/admin/api/settings"),
+                             ("POST", "/admin/api/password")):
+            r = await c.request(method, path, content=b"not json at all",
+                                headers=h)
+            assert r.status_code == 400, f"{path}: {r.status_code} {r.text[:80]}"
+            assert "invalid JSON" in r.json()["error"]
+
+        # /v1 keeps its own guard (already present before 0.3.3)
+        r = await c.post("/v1/chat/completions", content=b"{",
+                         headers={"Authorization": f"Bearer {API_KEY}",
+                                  "Content-Type": "application/json"})
+        assert r.status_code == 400
+
+
 async def test_admin_session_persists_slides_and_logout_kills(
         fake_launcher, waypoint_launcher, tmp_path):
     """The cookie carries max-age so it survives browser restarts, activity
