@@ -1,0 +1,1136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waypoint</title>
+<!-- favicon: dark tile + accent circle-W, matches the header logo -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0e14'/%3E%3Ccircle cx='16' cy='16' r='10.5' fill='none' stroke='%235aa2ff' stroke-width='2'/%3E%3Ctext x='16' y='21.5' font-family='Consolas,monospace' font-size='14' font-weight='bold' text-anchor='middle' fill='%235aa2ff'%3EW%3C/text%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0b0e14; --bg2: #10141c; --panel: #141922; --raised: #1a2029;
+    --border: #262d3a; --border2: #39414f;
+    --text: #e8edf4; --muted: #98a2b3; --faint: #79828f;
+    --accent: #5aa2ff; --accent-deep: #2f6fd0;
+    --green: #4ac26b; --blue: #5aa2ff; --amber: #e3b341; --red: #f47067; --gray: #7d8590;
+    --radius: 10px; --radius-sm: 7px;
+    --shadow: 0 6px 20px rgba(0, 0, 0, .28);
+    --mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { color-scheme: dark; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 var(--mono); }
+
+  /* ---------- header ---------- */
+  header { position: sticky; top: 0; z-index: 10; display: flex; align-items: center;
+           gap: 12px; flex-wrap: wrap; padding: 12px 22px;
+           background: color-mix(in srgb, var(--bg) 88%, transparent);
+           backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 16px; letter-spacing: .4px; display: flex;
+              align-items: center; gap: 9px; }
+  header h1 .logo { color: var(--accent); }
+
+  /* ---------- credits footer ---------- */
+  #credits { padding: 26px 22px 34px; text-align: center; color: var(--faint);
+             font-size: 12px; letter-spacing: .02em; }
+  #credits .cred { color: var(--muted); }
+  .chip { font-size: 11.5px; color: var(--muted); background: var(--raised);
+          border: 1px solid var(--border); border-radius: 20px; padding: 2px 10px; }
+  #live { margin-left: auto; font-size: 12px; color: var(--muted);
+          display: inline-flex; align-items: center; gap: 7px; }
+  #live::before { content: ""; width: 8px; height: 8px; border-radius: 50%;
+                  background: var(--green); box-shadow: 0 0 6px var(--green); }
+  #live.bad { color: var(--red); }
+  #live.bad::before { background: var(--red); box-shadow: 0 0 6px var(--red); }
+
+  main { max-width: 1150px; margin: 0 auto; padding: 20px 22px 70px; }
+
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1.4px;
+       color: var(--muted); margin: 30px 0 12px; display: flex; align-items: baseline;
+       gap: 10px; }
+  h2 .hint { text-transform: none; letter-spacing: 0; font-size: 11.5px; color: var(--faint); }
+  h3 { margin: 0 0 12px; font-size: 14px; }
+
+  /* ---------- fleet cards ---------- */
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+          padding: 13px 15px; box-shadow: var(--shadow); }
+  .card .top { display: flex; align-items: center; gap: 9px; }
+  .card .name { font-weight: 600; font-size: 14.5px; }
+  .card .sub { color: var(--faint); font-size: 11.5px; margin-top: 1px;
+               white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kv { display: flex; flex-wrap: wrap; gap: 3px 20px; margin-top: 9px;
+        color: var(--muted); font-size: 12px; }
+  .kv b { color: var(--text); font-weight: 500; }
+  .err { color: var(--red); font-size: 12px; margin-top: 7px;
+         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .badge { font-size: 11px; padding: 1px 9px; border-radius: 20px; border: 1px solid;
+           white-space: nowrap; }
+  .b-green { color: var(--green); border-color: color-mix(in srgb, var(--green) 55%, transparent);
+             background: color-mix(in srgb, var(--green) 12%, transparent); }
+  .b-blue  { color: var(--blue);  border-color: color-mix(in srgb, var(--blue) 55%, transparent);
+             background: color-mix(in srgb, var(--blue) 12%, transparent); }
+  .b-amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 55%, transparent);
+             background: color-mix(in srgb, var(--amber) 12%, transparent); }
+  .b-red   { color: var(--red);   border-color: color-mix(in srgb, var(--red) 55%, transparent);
+             background: color-mix(in srgb, var(--red) 12%, transparent); }
+  .b-gray  { color: var(--gray);  border-color: color-mix(in srgb, var(--gray) 55%, transparent);
+             background: color-mix(in srgb, var(--gray) 12%, transparent); }
+
+  /* ---------- tables ---------- */
+  .tablewrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius);
+               background: var(--panel); box-shadow: var(--shadow); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border);
+           font-size: 12.5px; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; background: var(--raised);
+       font-size: 11px; text-transform: uppercase; letter-spacing: .7px; }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: color-mix(in srgb, var(--raised) 55%, transparent); }
+  td.wrap { white-space: normal; }
+  td.num, th.num { text-align: right; }
+  .muted { color: var(--muted); }
+  .small { font-size: 11.5px; }
+  .mono-small { font-size: 11.5px; color: var(--faint); }
+
+  /* ---------- controls ---------- */
+  button { background: var(--raised); color: var(--text); border: 1px solid var(--border2);
+           border-radius: var(--radius-sm); padding: 6px 13px; font: inherit; font-size: 12.5px;
+           cursor: pointer; transition: border-color .12s, background .12s; }
+  button:hover { border-color: var(--muted); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button.primary { background: var(--accent-deep); border-color: var(--accent-deep); color: #fff; }
+  button.primary:hover { background: var(--accent); border-color: var(--accent); }
+  button.danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
+  button.danger:hover { background: color-mix(in srgb, var(--red) 14%, transparent); }
+  button:disabled { opacity: .45; cursor: default; }
+  input, select, textarea { background: var(--bg2); color: var(--text);
+           border: 1px solid var(--border2); border-radius: var(--radius-sm);
+           padding: 7px 10px; font: inherit; font-size: 12.5px; width: 100%; }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  input:disabled, select:disabled { opacity: .5; }
+  textarea { resize: vertical; min-height: 58px; }
+  select { appearance: none;
+           background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%2398a2b3' fill='none' stroke-width='1.5'/%3E%3C/svg%3E");
+           background-repeat: no-repeat; background-position: right 10px center; padding-right: 28px; }
+
+  /* toggle switch */
+  .switch { display: inline-flex; align-items: center; gap: 9px; cursor: pointer;
+            font-size: 12.5px; user-select: none; }
+  .switch input { appearance: none; width: 34px; height: 19px; border-radius: 19px;
+            background: var(--raised); border: 1px solid var(--border2); position: relative;
+            transition: background .15s, border-color .15s; cursor: pointer; margin: 0;
+            flex: none; padding: 0; }
+  .switch input::after { content: ""; position: absolute; width: 13px; height: 13px;
+            border-radius: 50%; background: var(--muted); top: 2px; left: 2px;
+            transition: left .15s, background .15s; }
+  .switch input:checked { background: var(--accent-deep); border-color: var(--accent-deep); }
+  .switch input:checked::after { left: 17px; background: #fff; }
+  .switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .spacer { flex: 1; }
+
+  /* ---------- panels & forms ---------- */
+  .panel { background: var(--panel); border: 1px solid var(--border);
+           border-radius: var(--radius); padding: 16px 18px; box-shadow: var(--shadow); }
+  fieldset { border: 1px solid var(--border); border-radius: var(--radius-sm);
+             padding: 12px 14px 14px; margin: 0 0 14px; min-width: 0; }
+  legend { padding: 0 7px; font-size: 10.5px; text-transform: uppercase;
+           letter-spacing: 1.1px; color: var(--muted); }
+  .fgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+           gap: 12px 16px; }
+  .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .field > span { font-size: 11.5px; color: var(--text); }
+  .field > span .why { display: block; font-size: 11px; color: var(--faint); }
+  .field.wide { grid-column: 1 / -1; }
+  .actions { margin-top: 4px; }
+
+  /* best-order list */
+  .orderlist { display: flex; flex-direction: column; gap: 6px; }
+  .orderrow { display: flex; align-items: center; gap: 8px; background: var(--bg2);
+              border: 1px solid var(--border); border-radius: var(--radius-sm);
+              padding: 5px 10px; }
+  .orderrow .pos { width: 20px; height: 20px; border-radius: 50%; background: var(--raised);
+              border: 1px solid var(--border2); color: var(--muted); font-size: 11px;
+              display: inline-flex; align-items: center; justify-content: center; flex: none; }
+  .orderrow b { font-weight: 500; }
+  .orderrow button { padding: 2px 9px; font-size: 12px; }
+
+  /* settings facts grid */
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+  .fact { background: var(--bg2); border: 1px solid var(--border);
+          border-radius: var(--radius-sm); padding: 8px 11px; min-width: 0; }
+  .fact span { display: block; font-size: 10px; text-transform: uppercase;
+          letter-spacing: .9px; color: var(--faint); margin-bottom: 2px; }
+  .fact b { font-weight: 500; font-size: 12.5px; word-break: break-word; }
+
+  /* login */
+  #login { max-width: 460px; }
+  #login .row { margin: 0; }
+
+  #toast { position: fixed; bottom: 20px; right: 20px; background: var(--raised);
+           border: 1px solid var(--border2); border-left: 3px solid var(--accent);
+           border-radius: var(--radius-sm); padding: 11px 16px; font-size: 12.5px;
+           display: none; max-width: 440px; box-shadow: var(--shadow); z-index: 20; }
+  #toast.bad { border-left-color: var(--red); color: var(--red); }
+
+  /* ---------- connection banner (poll failure) ---------- */
+  .banner { background: color-mix(in srgb, var(--red) 12%, var(--panel));
+           border: 1px solid color-mix(in srgb, var(--red) 45%, transparent);
+           color: var(--red); border-radius: var(--radius-sm);
+           padding: 9px 14px; font-size: 12.5px; margin-bottom: 14px; }
+
+  /* ---------- loading placeholders ---------- */
+  .loading { color: var(--faint); font-size: 12.5px; padding: 14px 4px; }
+  .cards .loading { grid-column: 1 / -1; }
+
+  /* ---------- admin area (visually split from the live view) ---------- */
+  #admin { margin-top: 42px; padding-top: 4px; border-top: 1px dashed var(--border2); }
+  #admin > h2:first-child { margin-top: 18px; }
+  #admin h2 { color: var(--accent); }
+
+  /* read-only facts look read-only: dashed, sunken, no hover affordance */
+  .fact { border-style: dashed; background: color-mix(in srgb, var(--bg2) 70%, var(--bg)); }
+
+  /* ---------- decisions: expandable rows ---------- */
+  tr.dec { cursor: pointer; }
+  tr.dec:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  tr.dec td:first-child { white-space: nowrap; }
+  tr.dec .chev { display: inline-block; color: var(--faint); transition: transform .12s;
+                 font-size: 10px; margin-right: 6px; }
+  tr.dec[aria-expanded="true"] .chev { transform: rotate(90deg); }
+  tr.det > td { background: color-mix(in srgb, var(--bg2) 65%, transparent);
+                white-space: normal; padding: 12px 16px 14px 34px; }
+  /* scope to the inner wrapper: the row itself is also class="det" and must
+     stay a table row (a grid <tr> blockifies its <td> and breaks columns) */
+  td > .det { display: grid; grid-template-columns: minmax(260px, 1.2fr) minmax(200px, 1fr);
+         gap: 10px 26px; font-size: 12px; }
+  .det-label { display: block; font-size: 10px; text-transform: uppercase;
+         letter-spacing: .9px; color: var(--faint); margin-bottom: 5px; }
+  .det-bars { display: flex; height: 9px; border-radius: 5px; overflow: hidden;
+         background: var(--raised); margin-bottom: 6px; max-width: 420px; }
+  .det-bars i { display: block; height: 100%; }
+  .seg-queue { background: var(--amber); }
+  .seg-load { background: color-mix(in srgb, var(--amber) 55%, var(--red)); }
+  .seg-prefill { background: var(--blue); }
+  .seg-decode { background: var(--green); }
+  .seg-cache { background: repeating-linear-gradient(45deg,
+      color-mix(in srgb, var(--green) 60%, transparent) 0 4px, transparent 4px 8px); }
+  .det-nums { color: var(--muted); }
+  .det-nums b { color: var(--text); font-weight: 500; }
+  .det-legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--faint);
+         font-size: 11px; margin-top: 4px; }
+  .det-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px;
+         margin-right: 5px; vertical-align: baseline; }
+
+  /* ---------- hover tooltips (data-tip) ---------- */
+  #tip { position: fixed; z-index: 60; display: none; max-width: 340px;
+         background: var(--raised); color: var(--text);
+         border: 1px solid var(--border2); border-radius: var(--radius-sm);
+         padding: 8px 11px; font-size: 12px; line-height: 1.5;
+         box-shadow: var(--shadow); pointer-events: none; }
+  th[data-tip], .field > span[data-tip], .fact[data-tip], .switch[data-tip] { cursor: help; }
+
+  @media (max-width: 640px) {
+    header { padding: 10px 14px; }
+    main { padding: 14px 12px 60px; }
+    #live { margin-left: 0; width: 100%; }
+    .cards { grid-template-columns: 1fr; }
+    td > .det { grid-template-columns: 1fr; }
+  }
+  /* the page is public; login only unlocks mutations. body.locked hides
+     every control that changes something, .visitor-only is the inverse. */
+  body.locked .admin-only { display: none !important; }
+  body:not(.locked) .visitor-only { display: none !important; }
+</style>
+</head>
+<body class="locked">
+<header>
+  <h1><span class="logo">ⓦ</span> Waypoint</h1>
+  <span class="chip" id="version" data-tip="The Waypoint version running. After updating the image/container this should match the new tag."></span>
+  <span class="chip" id="queuesum" data-tip="Requests waiting for a free inference slot right now. Persistent queueing under normal load means you need more slots or more backends."></span>
+  <span id="live" data-tip="The dashboard polls the router every 2 s. Red means this browser cannot reach Waypoint.">connecting…</span>
+</header>
+<main>
+  <div class="banner" id="banner" hidden data-tip="Shown when this browser cannot reach the router. Routing keeps working — only the dashboard feed is affected."></div>
+
+  <h2>Fleet</h2>
+  <div class="cards" id="fleet"><div class="loading">loading fleet…</div></div>
+
+  <h2>Recent routing decisions <span class="hint">click a row for the ETA breakdown</span></h2>
+  <div class="tablewrap">
+    <table id="decisions">
+      <thead><tr><th data-tip="When the router made this decision. Click a row (or focus it and press Enter) for the full breakdown.">when</th><th data-tip="Model the client asked for (after alias resolution).">model</th><th data-tip="Backend this request was routed to.">→ backend</th>
+      <th class="num" data-tip="Predicted time-to-completion when the router chose: queue wait + model load if cold + prefill + generation, minus any prompt-cache saving.">ETA</th><th class="num" data-tip="Measured decision-to-completion time, next to the prediction. &quot;~&quot; means the request is still running.">actual</th><th data-tip="Why this backend won. A wait for a free slot is stated first.">reason</th><th aria-label="expand"></th></tr></thead>
+      <tbody><tr><td colspan="7" class="loading">loading…</td></tr></tbody>
+    </table>
+  </div>
+
+  <section id="admin">
+  <h2>Admin <span class="hint" id="adminhint">sign in to add / edit / delete and change settings</span></h2>
+
+  <div id="login" class="panel visitor-only">
+    <h3>Log in to make changes</h3>
+    <div class="mono-small" style="margin-bottom:8px">this page is public — signing in enables add / edit / delete
+      and settings</div>
+    <div class="row"><input type="password" id="pw" placeholder="admin password"
+         autocomplete="current-password" style="flex:1">
+    <button class="primary" id="loginbtn">Log in</button></div>
+    <div class="err" id="loginerr"></div>
+  </div>
+
+  <div class="row admin-only">
+    <span class="muted small">logged in · data refreshes itself every few seconds · you stay signed in across reloads</span>
+    <span class="spacer"></span>
+    <button id="signoutbtn" data-tip="Back to the public read-only view — nothing is deleted.">Sign out</button>
+  </div>
+
+    <h2>Learned speeds <span class="hint">from real traffic · EWMA · config seeds are priors</span></h2>
+    <div class="tablewrap">
+      <table id="stats">
+        <thead><tr><th data-tip="Which backend these numbers are for.">backend</th><th class="num" data-tip="Learned output-generation speed — a moving average (EWMA) of recent requests; config seeds act as priors until traffic re-learns.">decode tok/s</th><th class="num" data-tip="Learned prompt-processing speed, same EWMA rules as decode.">prefill tok/s</th>
+        <th class="num" data-tip="Learned time to load the model from cold. Stays — until a cold request has actually been observed.">cold load s</th><th class="num" data-tip="Average output length learned from traffic — used to predict generation time.">avg out tokens</th><th class="num" data-tip="Requests contributing to the speed estimates.">samples</th>
+        <th class="num" data-tip="Total requests completed on this backend.">total requests</th><th class="admin-only"></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row admin-only">
+      <button id="resetallbtn" class="danger" data-tip="Delete learned stats for every backend and start over from config seeds. Traffic re-learns within a few requests.">Delete all learned stats</button>
+      <span class="mono-small">forgets everything; config seeds take over until re-learned</span>
+    </div>
+
+    <h2>Backends</h2>
+    <div class="tablewrap">
+      <table id="backends">
+        <thead><tr><th data-tip="Stable identifier — used in stats, config and the API. Cannot be changed after creation.">id</th><th data-tip="Friendly label shown on dashboard cards.">name</th><th data-tip="The engine's OpenAI-compatible endpoint. The &quot;reports:&quot; line is what the engine says it currently serves.">base url</th><th data-tip="Live health from probes — probes never wake a sleeping engine.">state</th><th class="num" data-tip="In-flight requests on this backend right now.">active</th>
+        <th class="num" data-tip="Consecutive probe failures — Waypoint stops routing to it after a few.">failures</th><th data-tip="✓ routes traffic · ✗ excluded from routing.">enabled</th><th class="num" data-tip="Concurrent requests this machine handles — set to what the engine is verified for.">slots</th><th class="admin-only"></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row admin-only"><button class="primary" id="addbtn" data-tip="Add a machine to the fleet — Waypoint starts probing it as soon as you save.">+ Add backend</button></div>
+
+    <div class="panel admin-only" id="editform" style="display:none; margin-top:12px">
+      <h3 id="formtitle">Add backend</h3>
+      <fieldset>
+        <legend>connection</legend>
+        <div class="fgrid">
+          <div class="field"><span data-tip="Short permanent identifier used in stats, config and API calls (e.g. &quot;pc&quot;, &quot;s1&quot;) — cannot be changed after creation.">id *<span class="why">stable identifier; used in stats and config</span></span>
+            <input id="f_id" autocomplete="off"></div>
+          <div class="field"><span data-tip="Cosmetic label shown on dashboard cards — change freely.">name *<span class="why">friendly label for the dashboard</span></span>
+            <input id="f_name" autocomplete="off"></div>
+          <div class="field"><span data-tip="Where this engine speaks OpenAI-compatible HTTP, e.g. http://192.0.2.10:8080/v1. Waypoint appends the endpoint paths itself.">base url *<span class="why">OpenAI-compatible endpoint</span></span>
+            <input id="f_base_url" placeholder="http://host:port/v1" autocomplete="off"></div>
+          <div class="field"><span data-tip="Probe endpoint; blank derives it from base url. Probes run every few seconds but never wake a sleeping engine — if your health endpoint forces a model load, point this somewhere harmless.">health url<span class="why">blank = derived from base url; probes never wake the engine</span></span>
+            <input id="f_health_url" placeholder="http://host:port/health" autocomplete="off"></div>
+          <div class="field"><span data-tip="Key Waypoint sends to this engine. Leave blank unless it requires one — prefer the env var below so the secret stays out of config.">api key (direct)<span class="why">leave blank unless the engine needs one; prefer an env var</span></span>
+            <input id="f_api_key" type="password" autocomplete="new-password"></div>
+          <div class="field"><span data-tip="Name of the env var on the Waypoint container holding the upstream key (e.g. WP_KEY_S1) — cleaner than pasting the key itself.">api key env var<span class="why">name of the environment variable holding the upstream key</span></span>
+            <input id="f_api_key_env" placeholder="e.g. WP_KEY_S1" autocomplete="off"></div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>served models</legend>
+        <div class="fgrid">
+          <div class="field"><span data-tip="Model ids this box serves, comma separated. Requests for anything else are never sent here.">models<span class="why">upstream model ids this box serves (comma separated)</span></span>
+            <input id="f_models" placeholder="mistral-7b-instruct, …" autocomplete="off"></div>
+          <div class="field wide"><span data-tip="Rename models for clients: client-name=upstream-wire-id per line. Use when two boxes serve the same logical model under different ids. Blank = serve the models list as-is.">serves — client name → upstream wire id, one per line<span class="why">blank = serve `models` as-is; lets one logical model reach boxes with different upstream ids</span></span>
+            <textarea id="f_serves" rows="3" placeholder="mistral-7b=mistral-7b-instruct-q4_k_m"></textarea></div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>capacity &amp; learning seeds</legend>
+        <div class="fgrid">
+          <div class="field"><span data-tip="Parallel requests this machine truly handles. Too high → requests queue longer than the router thinks; too low → the box sits idle.">slots<span class="why">parallel inference slots (verified per machine)</span></span>
+            <input id="f_slots" type="number" min="1"></div>
+          <div class="field"><span data-tip="Context window you expect. 0 = unknown. While the engine is reachable, whatever it reports from /health wins.">max context<span class="why">0 = unknown; engine-reported window wins while reachable</span></span>
+            <input id="f_max_context" type="number"></div>
+          <div class="field"><span data-tip="Prior guess of generation speed (tok/s), used only until real traffic re-learns. 0 = no prior — the router stays cautious until it has samples.">seed decode tok/s<span class="why">0 = no prior; real traffic takes over</span></span>
+            <input id="f_seed_decode_tps" type="number" step="any"></div>
+          <div class="field"><span data-tip="Prior guess of prompt-processing speed. Same rules as the decode seed.">seed prefill tok/s<span class="why">0 = no prior</span></span>
+            <input id="f_seed_prefill_tps" type="number" step="any"></div>
+          <div class="field"><span data-tip="Prior guess of cold model load time. Key for idle-unload boxes: the router adds this to a sleeping backend's ETA so it doesn't win unfairly.">seed cold load s<span class="why">seconds to load the model when unloaded; 0 = no prior</span></span>
+            <input id="f_seed_cold_load_s" type="number" step="any"></div>
+          <div class="field"><span data-tip="Idle time before this engine unloads the model — an informational mirror of the engine's own setting; predicts cold loads, changes nothing.">idle unload s<span class="why">engine unloads after this idle (0 = never); informational</span></span>
+            <input id="f_idle_unload_s" type="number" step="any"></div>
+          <div class="field"><span data-tip="0–10 quality score. Used only to pick &quot;best&quot; when the best-order list is empty.">quality<span class="why">higher = better; decides &quot;best&quot; when best order is empty</span></span>
+            <input id="f_quality" type="number"></div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>capabilities</legend>
+        <div class="row">
+          <label class="switch" data-tip="Off keeps this backend in config but never routes to it — useful during maintenance without deleting."><input type="checkbox" id="f_enabled"> routes traffic</label>
+          <label class="switch" data-tip="Off = requests using tool/function calls are never sent to this backend."><input type="checkbox" id="f_tools"> tool calls</label>
+          <label class="switch" data-tip="Whether this engine accepts images. If the engine reports vision from /health, that report wins."><input type="checkbox" id="f_vision"> vision (engine report wins)</label>
+        </div>
+      </fieldset>
+      <div class="row actions">
+        <button class="primary" id="savebtn" data-tip="Validate and save — on add, Waypoint begins probing the new backend immediately.">Save</button>
+        <button id="cancelbtn" data-tip="Close without saving.">Cancel</button>
+        <span class="err" id="formerr"></span>
+      </div>
+    </div>
+
+    <h2>Settings</h2>
+    <div class="panel" id="settings">
+      <div class="mono-small visitor-only" id="settings_view" style="margin-bottom:10px"></div>
+      <div class="fgrid admin-only">
+        <div class="field"><span data-tip="What &quot;auto&quot; / &quot;fast&quot; / &quot;best&quot; resolve to when a client names no model. Must be a real model name — unset or circular makes routed requests fail.">default model<span class="why">what auto / fast / best resolve to when a request names no model</span></span>
+          <select id="s_default_model" data-tip="Pick the model that model-less requests should use. &quot;auto&quot; is not an option here — it would be circular."><option value="">(unset)</option></select></div>
+        <div class="field"><span data-tip="Shadow strategies are simulated beside the real ETA router for comparison only — traffic never follows them. Useful for checking how much the smart routing is actually winning.">shadow strategies<span class="why">alternatives tracked beside the ETA router; comparison only</span></span>
+          <div class="row" style="margin:0">
+            <label class="switch" data-tip="Also track what plain round-robin would have done — comparison only."><input type="checkbox" id="ss_round_robin"> round_robin</label>
+            <label class="switch" data-tip="Also track what fixed-priority order would have done — comparison only."><input type="checkbox" id="ss_fixed_priority"> fixed_priority</label>
+          </div>
+          <input id="s_shadow_custom" data-tip="Extra shadow strategies to track, comma separated. Comparison only." placeholder="extra strategies (comma separated)" autocomplete="off"></div>
+        <div class="field wide"><span data-tip="Backend order, best first — &quot;best&quot; requests walk this list and take the first machine that can handle the job. Empty = quality scores decide.">best order<span class="why">backend ids, best first — drives the &quot;best&quot; alias; empty = quality scores decide</span></span>
+          <div class="orderlist" id="s_best_list"></div>
+          <select id="s_best_add" data-tip="Append a backend to the &quot;best&quot; order — reorder with the arrows afterwards." style="max-width:260px"><option value="">+ add backend…</option></select></div>
+      </div>
+      <div class="row actions admin-only">
+        <button class="primary" id="savesettingsbtn" data-tip="Apply routing settings — later decisions use them immediately.">Save settings</button>
+        <span class="err" id="settingserr"></span>
+      </div>
+      <div class="facts" id="facts" style="margin-top:14px"></div>
+      <div class="mono-small" style="margin-top:8px" data-tip="These values come from config or the app deployment — the dashboard shows them read-only.">greyed facts live in config / app settings — restart to change</div>
+    </div>
+
+    <h2 class="admin-only">Change admin password</h2>
+    <div class="panel admin-only">
+      <div class="fgrid">
+        <div class="field"><span data-tip="The password you log in with today.">current password</span>
+          <input type="password" id="p_cur" autocomplete="current-password"></div>
+        <div class="field"><span data-tip="At least 8 characters — length matters more than symbols here.">new password<span class="why">min 8 characters</span></span>
+          <input type="password" id="p_new" autocomplete="new-password"></div>
+        <div class="field"><span data-tip="Type it again to catch typos.">repeat new password</span>
+          <input type="password" id="p_new2" autocomplete="new-password"></div>
+      </div>
+      <div class="row actions">
+        <button class="primary" id="savepwbtn" data-tip="Change the admin password — other logged-in browsers are signed out, this one stays.">Change password</button>
+        <span class="err" id="pwerr"></span>
+      </div>
+      <div class="mono-small" style="margin-top:6px">
+        other logged-in browsers are signed out; this one stays logged in</div>
+    </div>
+  </section>
+</main>
+<footer id="credits">waypoint · built by <span class="cred">id0ntplaygam3s</span></footer>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const CSRF_KEY = "wp.admin_csrf";   // localStorage: survives reload + browser restart
+let csrf = "";            // current session token; cookie carries the session
+let editingId = null;     // null = closed, "" = new backend
+let lastStatus = null;
+let adminUnlocked = false;
+let lastAdminPull = 0;    // throttle for the admin-data auto-refresh
+// settings-widget state (rebuilt from the server until the admin edits them)
+let knownModels = [];     // union of client-facing model names across backends
+let backendIds = [];      // configured backend ids, in config order
+let bestOrder = [];       // best_order list being edited
+let bestDirty = false;    // admin changed it since last server sync
+let shadowDirty = false;
+
+const STATE_CLASS = {
+  online_loaded: "b-green", online_idle: "b-blue", loading: "b-amber",
+  suspect: "b-amber", offline: "b-red", unknown: "b-gray", disabled: "b-gray",
+};
+const STATE_COLOR = {
+  online_loaded: "var(--green)", online_idle: "var(--blue)", loading: "var(--amber)",
+  suspect: "var(--amber)", offline: "var(--red)", unknown: "var(--gray)",
+  disabled: "var(--gray)",
+};
+const KNOWN_SHADOWS = ["round_robin", "fixed_priority"];
+// plain words for the badges; the raw engine state stays in the tooltip
+const STATE_LABEL = {
+  online_loaded: "loaded", online_idle: "asleep", online_loading: "loading",
+  suspect: "suspect", offline: "offline", unknown: "unknown", disabled: "off",
+};
+const STATE_TIP = {
+  online_loaded: "Model loaded and ready — new requests start here immediately.",
+  online_idle: "Engine up but the model was unloaded by idle timeout — the first request pays a reload.",
+  loading: "Model is (re)loading — requests to this backend wait until it is ready.",
+  suspect: "Health probes are failing but not conclusive yet — Waypoint avoids routing here.",
+  offline: "Unreachable — no traffic goes here until probes recover.",
+  unknown: "No health data yet (just added, or never probed successfully).",
+  disabled: "Switched off in the backend form — kept in config, never routed to.",
+};
+const esc = s => String(s).replace(/[&<>"']/g,
+  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ---------- hover tooltips: any element carrying data-tip ----------
+const tipEl = document.createElement("div");
+tipEl.id = "tip";
+document.body.appendChild(tipEl);
+let tipTarget = null;
+function showTip(t) {
+  const txt = t.getAttribute("data-tip");
+  if (!txt) return;
+  tipTarget = t;
+  tipEl.textContent = txt;
+  tipEl.style.display = "block";
+  const r = t.getBoundingClientRect(), tr = tipEl.getBoundingClientRect();
+  let x = r.left + r.width / 2 - tr.width / 2;
+  x = Math.max(8, Math.min(x, innerWidth - tr.width - 8));
+  let y = r.top - tr.height - 8;
+  if (y < 8) y = Math.min(r.bottom + 8, innerHeight - tr.height - 8);   // flip below
+  tipEl.style.left = x + "px";
+  tipEl.style.top = y + "px";
+}
+function hideTip() { tipTarget = null; tipEl.style.display = "none"; }
+function pruneTip() { if (tipTarget && !document.contains(tipTarget)) hideTip(); }
+document.addEventListener("mouseover", e => {
+  const t = e.target.closest && e.target.closest("[data-tip]");
+  if (t) { if (t !== tipTarget) showTip(t); }
+  else if (tipTarget) hideTip();
+});
+document.addEventListener("focusin", e => {
+  const t = e.target.closest && e.target.closest("[data-tip]");
+  if (t) showTip(t);
+});
+document.addEventListener("focusout", hideTip);
+addEventListener("scroll", hideTip, true);
+addEventListener("resize", hideTip);
+
+function toast(msg, bad) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = bad ? "bad" : "";
+  t.style.display = "block";
+  clearTimeout(t._h);
+  t._h = setTimeout(() => (t.style.display = "none"), 4000);
+}
+
+function ago(ts) {
+  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  return Math.round(s / 3600) + "h ago";
+}
+
+// ---------- shared formatting: every duration/number reads the same way ----------
+function fmtDur(v) {
+  if (v === null || v === undefined || v === "" || isNaN(+v)) return "—";
+  const s = +v;
+  if (s < 0) return "—";
+  if (s < 10) return s.toFixed(1) + "s";
+  if (s < 60) return Math.round(s) + "s";
+  const m = Math.floor(s / 60), r = Math.round(s % 60);
+  if (m < 60) return r ? m + "m " + r + "s" : m + "m";
+  const h = Math.floor(m / 60), rm = m % 60;
+  return rm ? h + "h " + rm + "m" : h + "h";
+}
+function fmtNum(v) {
+  if (v === null || v === undefined || v === "" || isNaN(+v)) return "—";
+  const n = +v;
+  if (Math.abs(n) >= 10000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+async function api(path, method, body) {
+  const opts = { method, credentials: "same-origin" };
+  // mutations always carry the CSRF token - including bodyless DELETEs
+  if (method !== "GET" && csrf) opts.headers = { "X-CSRF-Token": csrf };
+  if (body !== undefined) {
+    opts.headers = opts.headers || {};
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  if (r.status === 401 && path.startsWith("/admin/api")) { lockAdmin(); throw new Error("session expired — log in again"); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+// ---------- fleet + decisions (public /_status, 2 s poll) ----------
+
+function renderFleet(st) {
+  const fleet = $("fleet");
+  const entries = Object.entries(st.backends || {});
+  if (!entries.length) {
+    fleet.innerHTML = `<div class="loading">no backends configured` +
+      (adminUnlocked ? ` — add one under Admin below.`
+                     : ` — the operator can add one after signing in under Admin below.`) +
+      `</div>`;
+    return;
+  }
+  fleet.innerHTML = "";
+  for (const [bid, b] of entries) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const cls = STATE_CLASS[b.state] || "b-gray";
+    card.style.borderLeft = "3px solid " + (STATE_COLOR[b.state] || "var(--gray)");
+    // what the box is doing right now, in one line
+    let unload = "";
+    if (b.state === "online_idle") unload = `asleep — the first request pays a cold load`;
+    else if (b.state === "online_loading") unload = `loading the model now`;
+    else if (b.state === "online_loaded" && b.idle_unload_s > 0) {
+      // the engine's idle timer restarts with each request; last_busy_s is
+      // the age of the most recent one, so the remainder is the countdown
+      if (b.last_busy_s == null) unload = `unloads after <b>${fmtDur(b.idle_unload_s)}</b> idle`;
+      else {
+        const left = b.idle_unload_s - b.last_busy_s;
+        unload = left > 0.5 ? `unloads in <b>~${fmtDur(left)}</b> idle` : `unloading…`;
+      }
+    } else if (b.state === "online_loaded") unload = `stays loaded`;
+    card.innerHTML =
+      `<div class="top"><span class="badge ${cls}" data-tip="Engine state &quot;${esc(b.state)}&quot;. ${esc(STATE_TIP[b.state] || "")}">${esc(STATE_LABEL[b.state] || b.state)}</span>` +
+      `<span class="name" data-tip="Backend id — edit its settings in the Backends table under Admin.">${esc(bid)}</span></div>` +
+      (b.model ? `<div class="sub" data-tip="Model the engine currently reports it serves.">${esc(b.model)}</div>` : "") +
+      `<div class="kv">` +
+      `<span data-tip="In-flight requests right now vs the parallel slots this machine handles.">slots <b>${b.active} / ${b.slots ?? "?"}</b></span>` +
+      `<span data-tip="Learned output speed from real traffic (moving average). &quot;—&quot; until a request completes here — config seeds may be guiding routing meanwhile.">decode <b>${b.decode_tps ? fmtNum(b.decode_tps) + " tok/s" : "—"}</b></span>` +
+      `<span data-tip="Round-trip time of the last health probe. Rising numbers can mean the box is getting busy.">latency <b>${b.latency_ms == null ? "—" : b.latency_ms + " ms"}</b></span></div>` +
+      (unload ? `<div class="kv"><span data-tip="Idle-unload window as reported by the engine — the countdown restarts with each request. After unload the first request pays a cold load.">${unload}</span></div>` : "") +
+      (b.last_error ? `<div class="err" data-tip="Last error seen from this backend.">${esc(b.last_error)}</div>` : "");
+    fleet.appendChild(card);
+  }
+}
+
+// expanded rows survive the 2 s repaint via this set; a repaint is skipped
+// entirely while nothing changed and nothing is running, so reading a row
+// in peace is the normal case
+const expandedDec = new Set();
+let lastDecJson = "";
+
+function decKey(d) { return d.rid + "@" + d.ts; }
+
+function detRow(d) {
+  const p = d.parts || {};
+  const hasParts = p.queue_wait_s !== undefined;
+  // queue segment: the wait actually served (waited_s — agrees with the
+  // reason column); older records without it fall back to the prediction
+  const queueS = d.waited_s != null ? d.waited_s : (p.queue_wait_s || 0);
+  const total = queueS + (p.load_wait_s || 0) +
+                (p.prefill_s || 0) + (p.decode_s || 0);
+  const seg = (v, cls, name) => (v > 0 && total > 0)
+    ? `<i class="${cls}" style="width:${(100 * v / total).toFixed(1)}%" ` +
+      `data-tip="${name}: ${fmtDur(v)}"></i>` : "";
+  const bars = hasParts
+    ? `<div class="det-bars">${seg(queueS, "seg-queue", "waited for a free slot")}` +
+      seg(p.load_wait_s, "seg-load", "cold model load") +
+      seg(p.prefill_s, "seg-prefill", "prompt processing") +
+      seg(p.decode_s, "seg-decode", "token generation") +
+      (p.cache_saves_s
+        ? `<i class="seg-cache" style="width:12%" data-tip="prompt-cache saving: -${fmtDur(p.cache_saves_s)}"></i>`
+        : "") +
+      `</div>`
+    : "";
+  const nums = hasParts
+    ? [`queue <b>${fmtDur(queueS)}</b>`, `cold load <b>${fmtDur(p.load_wait_s)}</b>`,
+       `prefill <b>${fmtDur(p.prefill_s)}</b>`, `generation <b>${fmtDur(p.decode_s)}</b>`]
+        .join(" · ") +
+      (p.cache_saves_s ? ` · cache saves <b>−${fmtDur(p.cache_saves_s)}</b>` : "")
+    : `breakdown unavailable (recorded by an older version)`;
+  const alts = Object.entries(d.alternatives || {})
+    .filter(([bid]) => bid !== d.backend)
+    .sort((a, b) => a[1] - b[1])
+    .map(([bid, s]) => `${esc(bid)} <b>${fmtDur(s)}</b>`)
+    .join(" · ");
+  const run = d.actual_s == null
+    ? ` · <span class="muted">still running</span>`
+    : ` · actual <b>${fmtDur(d.actual_s)}</b>` +
+      (d.ttft_s != null ? ` · first token <b>${fmtDur(d.ttft_s)}</b>` : "");
+  // eta_s is the prediction made at dispatch; the wait already happened
+  const waitNote = queueS >= 0.05 ? `${fmtDur(queueS)} wait + ` : "";
+  return `<tr class="det"><td colspan="7"><div class="det">` +
+    `<div><span class="det-label">ETA breakdown — ${waitNote}predicted ${fmtDur(d.eta_s)}</span>` +
+    bars + `<div class="det-nums">${nums}</div>` +
+    `<div class="det-legend"><span><i class="seg-queue"></i>queue</span>` +
+    `<span><i class="seg-load"></i>cold load</span><span><i class="seg-prefill"></i>prefill</span>` +
+    `<span><i class="seg-decode"></i>generation</span></div></div>` +
+    `<div><span class="det-label">alternatives at decision time — predicted totals, lower wins</span>` +
+    `<div class="det-nums">${alts || `${esc(d.backend)} was the only backend that could take this`}</div>` +
+    `<div style="margin-top:10px"><span class="det-label">request</span>` +
+    `<div class="det-nums">${esc(d.rid)}${run}</div></div></div>` +
+    `</div></td></tr>`;
+}
+
+function renderDecisions(st, force) {
+  const list = (st.decisions || []).slice().reverse();
+  const json = JSON.stringify(list);
+  const running = list.some(d => d.actual_s == null);
+  if (!force && json === lastDecJson && !running) return;
+  lastDecJson = json;
+  const now = Date.now() / 1000;
+  const rows = [];
+  for (const d of list) {
+    const key = decKey(d);
+    const open = expandedDec.has(key);
+    const actual = d.actual_s != null ? fmtDur(d.actual_s)
+      : `<span class="muted" data-tip="Still running — elapsed since the decision.">~${fmtDur(Math.max(0, now - d.ts))}</span>`;
+    rows.push(
+      `<tr class="dec" tabindex="0" role="button" aria-expanded="${open}" data-key="${esc(key)}">` +
+      `<td class="muted"><span class="chev">▶</span>${ago(d.ts)}</td>` +
+      `<td>${esc(d.model)}</td><td><b>${esc(d.backend)}</b></td>` +
+      `<td class="num">${fmtDur(d.eta_s)}</td>` +
+      `<td class="num">${actual}</td>` +
+      `<td class="wrap muted">${esc(d.reason)}</td>` +
+      `<td class="num muted">${open ? "−" : "+"}</td></tr>`);
+    if (open) rows.push(detRow(d));
+  }
+  $("decisions").querySelector("tbody").innerHTML =
+    rows.join("") || `<tr><td colspan="7" class="muted">no requests routed yet</td></tr>`;
+}
+
+function toggleDec(tr) {
+  const key = tr.dataset.key;
+  if (!key) return;
+  if (expandedDec.has(key)) expandedDec.delete(key); else expandedDec.add(key);
+  renderDecisions(lastStatus, true);   // rebuild now, change-guard not wanted
+}
+
+async function pollStatus() {
+  try {
+    const r = await fetch("/_status", { credentials: "same-origin" });
+    const st = await r.json();
+    lastStatus = st;
+    $("banner").hidden = true;
+    $("live").textContent = "live · " + new Date().toLocaleTimeString();
+    $("live").className = "";
+    $("version").textContent = "v" + st.version;
+    $("queuesum").textContent = st.queued ? st.queued + " queued" : "queue empty";
+    renderFleet(st);
+    renderDecisions(st);
+    renderAdminLive(st);
+    pruneTip();   // tables/cards rebuild every tick; drop stale tooltips
+    // keep the tables below current without a manual refresh - admins read
+    // /admin/api/*, visitors read the public /_view. Fields the admin is
+    // editing are never overwritten (renderOverview)
+    if (Date.now() - lastAdminPull > 5000) {
+      lastAdminPull = Date.now();
+      refreshData().catch(() => {});   // silent: retried on next tick
+    }
+  } catch (e) {
+    $("live").textContent = "unreachable";
+    $("live").className = "bad";
+    const bn = $("banner");
+    bn.textContent = "Cannot reach Waypoint (" + e.message +
+      ") — figures below are stale. Routing itself is unaffected.";
+    bn.hidden = false;
+  }
+}
+
+// ---------- admin ----------
+
+function setLoggedIn(on) {
+  adminUnlocked = on;
+  document.body.classList.toggle("locked", !on);
+  $("adminhint").textContent = on
+    ? "signed in — changes apply immediately"
+    : "sign in to add / edit / delete and change settings";
+}
+
+// one backend order everywhere: config order (as /_status reports it),
+// unknown ids last alphabetically — fleet cards, stats and backends agree
+function orderedEntries(obj) {
+  const order = lastStatus && lastStatus.backends ? Object.keys(lastStatus.backends) : [];
+  return Object.entries(obj || {}).sort(([a], [b]) => {
+    const ia = order.indexOf(a), ib = order.indexOf(b);
+    return ((ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib)) || a.localeCompare(b);
+  });
+}
+
+function lockAdmin() {
+  setLoggedIn(false); csrf = "";
+  try { localStorage.removeItem(CSRF_KEY); } catch (e) {}
+  refreshData().catch(() => {});   // repaint read-only from the public feed
+}
+
+function renderAdminLive(st) {
+  // merge live failure/active info into the backends table if present
+  const tbody = $("backends").querySelector("tbody");
+  for (const tr of tbody.rows) {
+    const bid = tr.dataset.bid;
+    const b = st.backends[bid];
+    if (b) {
+      tr.children[3].innerHTML = `<span class="badge ${STATE_CLASS[b.state] || "b-gray"}">${esc(b.state)}</span>`;
+      tr.children[4].textContent = b.active;
+    }
+  }
+}
+
+function renderOverview(ov) {
+  // learned speeds — same backend order and number formatting as everywhere else
+  $("stats").querySelector("tbody").innerHTML = orderedEntries(ov.stats)
+    .map(([bid, s]) =>
+      `<tr><td><b>${esc(bid)}</b></td><td class="num">${s.decode_tps ? fmtNum(s.decode_tps) : "—"}</td>` +
+      `<td class="num">${s.prefill_tps ? fmtNum(s.prefill_tps) : "—"}</td>` +
+      `<td class="num">${s.cold_load_s ? fmtDur(s.cold_load_s) : "—"}</td>` +
+      `<td class="num">${s.out_tokens_mean ? fmtNum(s.out_tokens_mean) : "—"}</td>` +
+      `<td class="num">${s.n_samples ?? "—"}</td>` +
+      `<td class="num">${fmtNum(s.total_requests)}</td>` +
+      `<td class="admin-only"><button class="danger" data-reset-stats="${esc(bid)}" data-tip="Delete learned stats for ${esc(bid)} — the row disappears and config seeds take over until fresh traffic re-learns.">Delete</button></td></tr>`).join("") ||
+    `<tr><td colspan="8" class="muted">no traffic learned yet</td></tr>`;
+
+  // settings widgets: never clobber what the admin is editing
+  const s = ov.settings || {};
+  // read-only summary for visitors (the editable widgets stay hidden)
+  $("settings_view").innerHTML =
+    "default model <b>" + esc(s.default_model || "(unset)") + "</b> · " +
+    "best order <b>" + esc((s.best_order || []).join(" → ") || "(unset)") + "</b> · " +
+    "shadow strategies <b>" + esc((s.shadow_strategies || []).join(", ") || "none") + "</b>";
+  const sel = $("s_default_model");
+  if (document.activeElement !== sel) setSelectValue(sel, s.default_model || "");
+  if (!bestDirty) { bestOrder = (s.best_order || []).slice(); renderBestOrder(); }
+  if (!shadowDirty) {
+    const vals = s.shadow_strategies || [];
+    for (const k of KNOWN_SHADOWS) $("ss_" + k).checked = vals.includes(k);
+    const extra = vals.filter(v => !KNOWN_SHADOWS.includes(v));
+    if (document.activeElement !== $("s_shadow_custom"))
+      $("s_shadow_custom").value = extra.join(", ");
+  }
+
+  // restart-only facts (settings editable here live in the widgets above —
+  // no duplicates); read-only by design, so they render sunken & dashed
+  const facts = [
+    ["listen port", s.listen_port ?? "?"],
+    ["client keys", (s.api_keys || []).join(", ") || "(none)"],
+    ["admin password", s.admin_password_hash || "(unset)"],
+    ["queue max wait", fmtDur(s.queue_max_wait_s)],
+    ["stickiness ttl", fmtDur(s.stickiness_ttl_s)],
+    ["probe pace", (s.probe_interval_s ?? "?") + " s / " + (s.probe_idle_interval_s ?? "?") + " s idle"],
+    ["request timeout", fmtDur(s.request_timeout_s)],
+  ];
+  const factTips = {
+    "listen port": "Port Waypoint listens on — set by your deployment (compose file / app config); change it there, then restart.",
+    "client keys": "API keys clients present to Waypoint — values are hidden here; set them in the app config (api_keys), then restart.",
+    "admin password": "Hash of the admin password (never the plaintext) — change it in the panel below without restarting.",
+    "queue max wait": "Longest a request may wait for a slot before giving up — app config, restart to change.",
+    "stickiness ttl": "Once a conversation starts on a backend it tends to stay there this long — keeps engine prompt caches warm.",
+    "probe pace": "Health probe cadence: relaxed while everything is well, quick when a backend is busy/suspect/unknown.",
+    "request timeout": "Hard limit on a single upstream request.",
+  };
+  $("facts").innerHTML = facts.map(([k, v]) =>
+    `<div class="fact" data-tip="${esc(factTips[k] || "")}"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
+}
+
+async function loadBackendsTable(list) {
+  const live = lastStatus ? lastStatus.backends : {};
+  // feed the settings widgets: known model names + backend ids
+  backendIds = list.map(b => b.id);
+  const ms = new Set();
+  for (const b of list) {
+    const served = Object.keys(b.serves || {});
+    for (const m of (served.length ? served : (b.models || []))) ms.add(m);
+  }
+  knownModels = [...ms].sort();
+  syncModelOptions();
+  renderBestOrder();
+  $("backends").querySelector("tbody").innerHTML = list.map(b => {
+    const l = live[b.id] || {};
+    return `<tr data-bid="${esc(b.id)}"><td><b>${esc(b.id)}</b></td><td>${esc(b.name)}</td>` +
+      `<td class="muted">${esc(b.base_url)}${l.model ? `<br><small>reports: ${esc(l.model)}</small>` : ""}</td>` +
+      `<td>${l.state ? `<span class="badge ${STATE_CLASS[l.state] || "b-gray"}">${esc(l.state)}</span>` : "—"}</td>` +
+      `<td class="num">${l.active ?? "—"}</td><td class="num">${l.failures ?? "—"}</td>` +
+      `<td>${b.enabled ? "✓" : "✗"}</td>` +
+      `<td class="num">${b.slots}</td>` +
+      `<td class="admin-only"><button data-edit="${esc(b.id)}" data-tip="Open this backend's settings pre-filled. Keys are never shown — saving with a blank key keeps the existing one.">Edit</button> ` +
+      `<button class="danger" data-del="${esc(b.id)}" data-tip="Delete this backend — in-flight work fails over and its learned stats are purged.">Delete</button></td></tr>`;
+  }).join("") || `<tr><td colspan="9" class="muted">no backends configured</td></tr>`;
+}
+
+// one render path, two feeds: admins get the authenticated overview,
+// visitors the public /_view (identical shape, key material stripped)
+async function refreshData() {
+  if (adminUnlocked) {
+    const ov = await api("/admin/api/overview", "GET");
+    renderOverview(ov);
+    await loadBackendsTable(await api("/admin/api/backends", "GET"));
+  } else {
+    const v = await api("/_view", "GET");
+    renderOverview(v);
+    await loadBackendsTable(v.backend_list || []);
+  }
+}
+
+// settings widgets ----------------------------------------------------------
+
+function setSelectValue(sel, v) {
+  if (v && ![...sel.options].some(o => o.value === v)) {
+    const o = document.createElement("option");
+    o.value = v; o.textContent = v + " (not served)";
+    sel.appendChild(o);
+  }
+  sel.value = v;
+}
+
+function syncModelOptions() {
+  const sel = $("s_default_model");
+  const sig = knownModels.join("|");
+  if (sel.dataset.sig === sig) return;
+  sel.dataset.sig = sig;
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">(unset)</option>` +
+    knownModels.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  if (cur) setSelectValue(sel, cur);
+}
+
+function renderBestOrder() {
+  $("s_best_list").innerHTML = bestOrder.map((id, i) =>
+    `<div class="orderrow"><span class="pos">${i + 1}</span><b>${esc(id)}</b>` +
+    `<span class="spacer"></span>` +
+    `<button data-id="${esc(id)}" data-move="up" data-tip="Move earlier in the &quot;best&quot; order" ${i === 0 ? "disabled" : ""}>↑</button>` +
+    `<button data-id="${esc(id)}" data-move="down" data-tip="Move later in the &quot;best&quot; order" ${i === bestOrder.length - 1 ? "disabled" : ""}>↓</button>` +
+    `<button class="danger" data-remove="${esc(id)}" data-tip="Remove from the &quot;best&quot; order — the backend keeps working for auto/fast">✕</button></div>`).join("") ||
+    `<span class="muted small">empty — the "best" alias falls back to quality scores</span>`;
+  const add = $("s_best_add");
+  const remaining = backendIds.filter(id => !bestOrder.includes(id));
+  add.innerHTML = `<option value="">+ add backend…</option>` +
+    remaining.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join("");
+  add.disabled = remaining.length === 0;
+}
+
+// edit form ---------------------------------------------------------------
+
+function openForm(b) {
+  editingId = b ? b.id : "";
+  $("formtitle").textContent = b ? "Edit backend — " + b.id : "Add backend";
+  $("editform").style.display = "block";
+  $("formerr").textContent = "";
+  $("f_id").value = b ? b.id : "";
+  $("f_id").disabled = !!b;            // id cannot be changed after creation
+  $("f_name").value = b ? b.name : "";
+  $("f_base_url").value = b ? b.base_url : "";
+  $("f_health_url").value = b ? (b.health_url || "") : "";
+  $("f_api_key").value = "";           // never pre-filled with a secret
+  $("f_api_key_env").value = b ? (b.api_key_env || "") : "";
+  $("f_models").value = (b ? b.models || [] : []).join(", ");
+  $("f_serves").value = b ? Object.entries(b.serves || {}).map(([k, v]) => k + "=" + v).join("\n") : "";
+  $("f_slots").value = b ? b.slots : 1;
+  $("f_max_context").value = b ? b.max_context : 0;
+  $("f_seed_decode_tps").value = b ? b.seed_decode_tps : "";
+  $("f_seed_prefill_tps").value = b ? b.seed_prefill_tps : "";
+  $("f_seed_cold_load_s").value = b ? b.seed_cold_load_s : "";
+  $("f_idle_unload_s").value = b ? b.idle_unload_s : "";
+  $("f_quality").value = b ? b.quality : 0;
+  $("f_enabled").checked = b ? b.enabled !== false : true;
+  $("f_tools").checked = b ? b.tools !== false : true;
+  $("f_vision").checked = b ? !!b.vision : false;
+  $("editform").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function collectForm() {
+  const n = id => { const v = $(id).value.trim(); return v === "" ? 0 : Number(v); };
+  const body = {
+    id: $("f_id").value.trim(), name: $("f_name").value.trim(),
+    base_url: $("f_base_url").value.trim(),
+    health_url: $("f_health_url").value.trim(),
+    api_key_env: $("f_api_key_env").value.trim(),
+    models: $("f_models").value.split(",").map(s => s.trim()).filter(Boolean),
+    serves: {},
+    slots: Math.max(1, n("f_slots") || 1),
+    max_context: n("f_max_context"),
+    seed_decode_tps: n("f_seed_decode_tps"), seed_prefill_tps: n("f_seed_prefill_tps"),
+    seed_cold_load_s: n("f_seed_cold_load_s"), idle_unload_s: n("f_idle_unload_s"),
+    quality: n("f_quality"),
+    enabled: $("f_enabled").checked, tools: $("f_tools").checked, vision: $("f_vision").checked,
+  };
+  for (const line of $("f_serves").value.split("\n")) {
+    const i = line.indexOf("=");
+    if (i > 0) body.serves[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  if ($("f_api_key").value.trim()) body.api_key = $("f_api_key").value.trim();
+  return body;
+}
+
+async function saveBackend() {
+  try {
+    const body = collectForm();
+    if (!body.id || !body.name || !body.base_url) throw new Error("id, name and base url are required");
+    if (editingId === "") {
+      await api("/admin/api/backends", "POST", body);
+      toast("backend added — probing it now");
+    } else {
+      const patch = { ...body }; delete patch.id;
+      if (!patch.api_key) delete patch.api_key;   // blank = keep existing
+      await api("/admin/api/backends/" + editingId, "PATCH", patch);
+      toast("backend saved");
+    }
+    $("editform").style.display = "none";
+    await refreshData();
+  } catch (e) { $("formerr").textContent = e.message; }
+}
+
+async function deleteBackend(id) {
+  if (!confirm("Delete backend '" + id + "'? In-flight work will fail over. Learned stats are purged with it.")) return;
+  try { await api("/admin/api/backends/" + id, "DELETE"); toast("backend deleted"); await refreshData(); }
+  catch (e) { toast(e.message, true); }
+}
+
+async function resetStats(id) {
+  if (!confirm("Delete learned speeds for '" + id + "'? The row is removed; config seeds take over until re-learned.")) return;
+  try { await api("/admin/api/stats/" + encodeURIComponent(id), "DELETE"); toast("learned stats deleted"); await refreshData(); }
+  catch (e) { toast(e.message, true); }
+}
+
+// settings ------------------------------------------------------------------
+
+async function saveSettings() {
+  try {
+    const custom = $("s_shadow_custom").value.split(",").map(s => s.trim()).filter(Boolean);
+    const shadow = KNOWN_SHADOWS.filter(k => $("ss_" + k).checked)
+      .concat(custom.filter(c => !KNOWN_SHADOWS.includes(c)));
+    await api("/admin/api/settings", "PATCH", {
+      default_model: $("s_default_model").value,
+      best_order: bestOrder,
+      shadow_strategies: shadow,
+    });
+    bestDirty = shadowDirty = false;
+    toast("settings saved");
+    $("settingserr").textContent = "";
+  } catch (e) { $("settingserr").textContent = e.message; }
+}
+
+// change password ------------------------------------------------------------
+
+async function changePassword() {
+  $("pwerr").textContent = "";
+  const cur = $("p_cur").value, nw = $("p_new").value, nw2 = $("p_new2").value;
+  if (nw.length < 8) { $("pwerr").textContent = "new password must be at least 8 characters"; return; }
+  if (nw !== nw2) { $("pwerr").textContent = "new passwords do not match"; return; }
+  try {
+    await api("/admin/api/password", "POST",
+              { current_password: cur, new_password: nw });
+    $("p_cur").value = ""; $("p_new").value = ""; $("p_new2").value = "";
+    toast("admin password changed — other sessions signed out");
+  } catch (e) { $("pwerr").textContent = e.message; }
+}
+
+// login ---------------------------------------------------------------------
+
+async function login() {
+  $("loginerr").textContent = "";
+  try {
+    const r = await fetch("/admin/login", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("pw").value }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "HTTP " + r.status);
+    csrf = data.csrf;
+    try { localStorage.setItem(CSRF_KEY, csrf); } catch (e) {}
+    $("pw").value = "";
+    setLoggedIn(true);
+    lastAdminPull = Date.now();
+    await refreshData();
+    toast("logged in");
+  } catch (e) { $("loginerr").textContent = e.message; }
+}
+
+// wire-up --------------------------------------------------------------------
+
+$("loginbtn").addEventListener("click", login);
+$("pw").addEventListener("keydown", e => { if (e.key === "Enter") login(); });
+
+$("addbtn").addEventListener("click", () => openForm(null));
+$("cancelbtn").addEventListener("click", () => { $("editform").style.display = "none"; });
+$("savebtn").addEventListener("click", saveBackend);
+$("savesettingsbtn").addEventListener("click", saveSettings);
+$("savepwbtn").addEventListener("click", changePassword);
+$("backends").addEventListener("click", async e => {
+  const ed = e.target.dataset.edit, del = e.target.dataset.del;
+  if (ed) {
+    const list = await api("/admin/api/backends", "GET");
+    openForm(list.find(b => b.id === ed) || null);
+  } else if (del) deleteBackend(del);
+});
+
+$("stats").addEventListener("click", async e => {
+  const rs = e.target.dataset.resetStats;
+  if (rs) resetStats(rs);
+});
+
+// decisions: click or keyboard toggles the breakdown row; focus follows
+// the rebuild so keyboard users don't lose their place
+$("decisions").addEventListener("click", e => {
+  const tr = e.target.closest("tr.dec");
+  if (tr) toggleDec(tr);
+});
+$("decisions").addEventListener("keydown", e => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const tr = e.target.closest("tr.dec");
+  if (!tr) return;
+  e.preventDefault();
+  const key = tr.dataset.key;
+  toggleDec(tr);
+  const again = $("decisions").querySelector('tr.dec[data-key="' +
+    key.replace(/(["\\])/g, "\\$1") + '"]');
+  if (again) again.focus();
+});
+
+$("resetallbtn").addEventListener("click", async () => {
+  if (!confirm("Delete learned speeds for ALL backends? The rows are removed; config seeds take over until re-learned.")) return;
+  try { await api("/admin/api/stats/reset", "POST", {}); toast("all learned stats deleted"); await refreshData(); }
+  catch (e) { toast(e.message, true); }
+});
+
+// best-order list: move / remove / add
+$("s_best_list").addEventListener("click", e => {
+  const t = e.target;
+  const id = t.dataset.id || t.dataset.remove;
+  if (!id) return;
+  const i = bestOrder.indexOf(id);
+  if (i < 0) return;
+  if (t.dataset.remove !== undefined) bestOrder.splice(i, 1);
+  else if (t.dataset.move === "up" && i > 0)
+    [bestOrder[i - 1], bestOrder[i]] = [bestOrder[i], bestOrder[i - 1]];
+  else if (t.dataset.move === "down" && i < bestOrder.length - 1)
+    [bestOrder[i + 1], bestOrder[i]] = [bestOrder[i], bestOrder[i + 1]];
+  else return;
+  bestDirty = true;
+  renderBestOrder();
+});
+$("s_best_add").addEventListener("change", e => {
+  const v = e.target.value;
+  if (v && !bestOrder.includes(v)) { bestOrder.push(v); bestDirty = true; }
+  renderBestOrder();
+});
+
+// shadow strategies: any touch marks the group dirty until saved/resynced
+for (const k of KNOWN_SHADOWS)
+  $("ss_" + k).addEventListener("change", () => (shadowDirty = true));
+$("s_shadow_custom").addEventListener("input", () => (shadowDirty = true));
+
+pollStatus();
+setInterval(pollStatus, 2000);
+// Reload / reopen the browser: the cookie still authenticates, but writes
+// also need the CSRF token - restored from localStorage so a page reload (or
+// a fresh browser session) stays signed in without re-typing the password.
+// Server restart or a week of idleness drops back to the public view; the
+// login box is then the only thing that changes.
+async function tryRestoreSession() {
+  let saved = "";
+  try { saved = localStorage.getItem(CSRF_KEY) || ""; } catch (e) { return; }
+  if (!saved) return;
+  csrf = saved;
+  try {
+    await api("/admin/api/overview", "GET");   // 401 => api() locks + clears
+  } catch (e) {
+    return;
+  }
+  setLoggedIn(true);
+  lastAdminPull = Date.now();
+  await refreshData().catch(() => {});
+}
+tryRestoreSession();
+lastAdminPull = Date.now();
+refreshData().catch(() => {});   // paint immediately (public view for
+                                 // visitors; the restore above upgrades it
+                                 // to the admin view if a session survived)
+
+$("signoutbtn").addEventListener("click", async () => {
+  try { await api("/admin/logout", "POST", {}); } catch (e) { /* clear locally regardless */ }
+  lockAdmin();
+  toast("signed out");
+});
+</script>
+</body>
+</html>

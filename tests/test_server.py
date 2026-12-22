@@ -1,0 +1,460 @@
+﻿"""Full-stack server tests (wp/server.py): auth, OpenAI-compatible API,
+streaming with real client disconnect, admin API + CSRF + redaction.
+
+Everything runs for real: Waypoint app in a uvicorn thread, fake engines in
+other uvicorn threads, plain HTTP in between.
+"""
+import asyncio
+import json
+import time
+
+import pytest
+
+from wp.config import Backend, Config, Settings
+from wp.server import App, hash_password, verify_password
+
+MODEL = "fake-model"
+API_KEY = "test-key-123456"
+ADMIN_PW = "open-sesame-42"
+
+
+def make_config(handles, **settings_kw):
+    s = Settings(api_keys=[API_KEY], default_model=MODEL, probe_interval_s=0.3,
+                 probe_timeout_s=0.9, admin_password_hash=hash_password(ADMIN_PW))
+    for k, v in settings_kw.items():
+        setattr(s, k, v)
+    backends = [
+        Backend(id=h.bid, name=h.bid, base_url=h.handle.base_url + "/v1",
+                models=[MODEL], slots=1,
+                seed_decode_tps=h.decode_tps, seed_prefill_tps=2000)
+        for h in handles
+    ]
+    return Config(settings=s, backends=backends)
+
+
+class H:
+    def __init__(self, bid, handle, decode_tps):
+        self.bid, self.handle, self.decode_tps = bid, handle, decode_tps
+
+
+def chat_body(**kw):
+    body = {"model": MODEL,
+            "messages": [{"role": "user", "content": "say hi please"}],
+            "max_tokens": 32}
+    body.update(kw)
+    return body
+
+
+def auth():
+    return {"Authorization": f"Bearer {API_KEY}"}
+
+
+# ---------- units ----------
+
+def test_password_hash_roundtrip():
+    h = hash_password("abc123")
+    assert verify_password("abc123", h)
+    assert not verify_password("wrong", h)
+    assert not verify_password("abc123", "garbage")
+    assert "abc123" not in h          # no plaintext leakage
+
+
+# ---------- /_status and /v1 auth ----------
+
+async def test_status_open_and_secret_free(fake_launcher, waypoint_launcher, tmp_path):
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.get(base + "/_status")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["ok"] is True
+    assert "a" in data["backends"]
+    # dashboard fleet-card fields: capacity, learned speed, idle age
+    bid = data["backends"]["a"]
+    assert bid["slots"] == 1
+    assert "decode_tps" in bid and "last_busy_s" in bid
+    assert bid["last_busy_s"] is None          # nothing served yet
+    assert API_KEY not in r.text
+
+
+async def test_status_and_models_reflect_engine_reported_facts(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """Engine-reported /health facts sync into /_status and /v1/models meta:
+    reported model, vision and idle-unload window override stale config."""
+    a = fake_launcher(images=True, idle_unload=1500.0)
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        # wait for the prober's first health ingest (fast cadence in tests)
+        st = {}
+        for _ in range(50):
+            st = (await c.get("/_status")).json()
+            if st["backends"]["a"].get("model"):
+                break
+            await asyncio.sleep(0.1)
+        assert st["backends"]["a"]["model"] == MODEL
+        assert st["backends"]["a"]["idle_unload_s"] == 1500.0
+        r = await c.get("/v1/models", headers=auth())
+        meta = next(m for m in r.json()["data"] if m["id"] == MODEL)["meta"]
+        assert meta["reported_model"] == MODEL
+        assert meta["vision"] is True        # engine reports images; config default False
+        assert meta["idle_unload_s"] == 1500.0
+
+
+def _client(base):
+    import httpx
+    return httpx.AsyncClient(trust_env=False, timeout=15, base_url=base)
+
+
+async def test_serves_exposes_client_names_and_status_shows_decisions(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """A backend with `serves` advertises client-facing names in /v1/models,
+    routes them by wire id, and /_status exposes recent routing decisions."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg.backends[0].serves = {"unified": MODEL}      # client "unified" -> wire MODEL
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.get("/v1/models", headers=auth())
+        ids = [m["id"] for m in r.json()["data"]]
+        assert "unified" in ids and MODEL not in ids
+        r = await c.post("/v1/chat/completions",
+                         json=chat_body(model="unified"), headers=auth())
+        assert r.status_code == 200
+        st = (await c.get("/_status")).json()
+        assert st["decisions"], "expected routing decisions in /_status"
+        d = st["decisions"][-1]
+        assert d["backend"] == "a"
+        # the finished request stamped its real duration + numeric breakdown
+        assert d["actual_s"] is not None and d["actual_s"] > 0
+        assert d["parts"]["decode_s"] > 0
+        # and the backend now reports an idle age (engine timer restarted)
+        b = st["backends"]["a"]
+        assert b["last_busy_s"] is not None
+        assert API_KEY not in r.text
+
+
+async def test_models_and_chat_require_key(fake_launcher, waypoint_launcher, tmp_path):
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        assert (await c.get("/v1/models")).status_code == 401
+        assert (await c.get("/v1/models", headers={"Authorization": "Bearer wrong"}
+                            )).status_code == 401
+        r = await c.get("/v1/models", headers=auth())
+        assert r.status_code == 200
+        ids = [m["id"] for m in r.json()["data"]]
+        assert MODEL in ids and {"auto", "fast", "best"} <= set(ids)
+        meta = next(m for m in r.json()["data"] if m["id"] == MODEL)["meta"]
+        assert meta["backends"] == ["a"]
+
+        assert (await c.post("/v1/chat/completions", json=chat_body())).status_code == 401
+        r = await c.post("/v1/chat/completions", json=chat_body(), headers=auth())
+        assert r.status_code == 200
+        assert r.headers["x-waypoint-backend"] == "a"
+        assert r.json()["choices"][0]["finish_reason"] == "stop"
+        # invalid JSON body
+        r = await c.post("/v1/chat/completions", content=b"{not json",
+                         headers={**auth(), "Content-Type": "application/json"})
+        assert r.status_code == 400
+
+
+async def test_stream_via_server(fake_launcher, waypoint_launcher, tmp_path):
+    a = fake_launcher(decode_tps=200)
+    cfg = make_config([H("a", a, 200)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        async with c.stream("POST", "/v1/chat/completions",
+                            json=chat_body(stream=True), headers=auth()) as r:
+            assert r.status_code == 200
+            assert r.headers["content-type"].startswith("text/event-stream")
+            assert r.headers["x-waypoint-backend"] == "a"
+            chunks = []
+            async for line in r.aiter_lines():
+                if line.startswith("data:"):
+                    chunks.append(line)
+            assert len(chunks) > 5
+            last = json.loads(chunks[-1][len("data: "):])
+            assert last["choices"][0]["finish_reason"] == "stop"
+
+
+async def test_client_disconnect_midstream_frees_everything(fake_launcher,
+                                                            waypoint_launcher,
+                                                            tmp_path):
+    """Kill the client mid-stream: upstream generation must stop and both the
+    Waypoint slot and engine slot must be freed."""
+    a = fake_launcher(decode_tps=10)          # 32 tokens at 10 tok/s = 3.2 s
+    cfg = make_config([H("a", a, 10)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        async with c.stream("POST", "/v1/chat/completions",
+                            json=chat_body(stream=True, max_tokens=64),
+                            headers=auth()) as r:
+            async for line in r.aiter_lines():
+                if line.startswith("data:"):
+                    break                      # got the first token; leave
+        # context exit closes the connection
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        if (len(a.engine.inflight) == 0
+                and len(appobj.states["a"].active) == 0
+                and len(appobj.router.waiting) == 0):
+            break
+        await asyncio.sleep(0.05)
+    assert len(a.engine.inflight) == 0, "engine kept generating after disconnect"
+    assert len(appobj.states["a"].active) == 0, "Waypoint slot leaked"
+    assert a.engine.requests_served >= 1      # partial request accounted
+
+
+# ---------- dashboard ----------
+
+async def test_dashboard_served_at_root(fake_launcher, waypoint_launcher, tmp_path):
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.get("/")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert "Waypoint" in r.text
+    assert API_KEY not in r.text
+
+
+# ---------- admin API ----------
+
+async def test_admin_login_and_csrf(fake_launcher, waypoint_launcher, tmp_path):
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        assert (await c.post("/admin/login", json={"password": "nope"})).status_code == 401
+        assert (await c.get("/admin/api/overview")).status_code == 401
+
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        assert r.status_code == 200
+        csrf = r.json()["csrf"]
+
+        r = await c.get("/admin/api/overview")
+        assert r.status_code == 200
+        ov = r.json()
+        assert "a" in ov["backends"] and ov["stats"] is not None
+        assert API_KEY not in r.text, "admin overview must redact API keys"
+
+        # write without CSRF header => refused
+        new_b = {"id": "s9", "name": "Server 9", "base_url": "http://192.0.2.99:3070/v1",
+                 "models": [MODEL], "slots": 1}
+        r = await c.post("/admin/api/backends", json=new_b)
+        assert r.status_code == 403
+        r = await c.post("/admin/api/backends", json=new_b,
+                         headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
+        # duplicate id
+        r = await c.post("/admin/api/backends", json=new_b,
+                         headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 409
+        # persisted to disk
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert any(b["id"] == "s9" for b in on_disk["backends"])
+        # settings patch
+        r = await c.patch("/admin/api/settings", json={"best_order": ["a"]},
+                          headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["best_order"] == ["a"]
+        # delete
+        r = await c.delete("/admin/api/backends/s9", headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert not any(b["id"] == "s9" for b in on_disk["backends"])
+        r = await c.delete("/admin/api/backends/s9", headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 404
+
+        # renaming a backend id would desync the states dict / prober /
+        # in-flight jobs - must be refused
+        r = await c.patch("/admin/api/backends/a", json={"id": "renamed"},
+                          headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 400
+        r = await c.get("/admin/api/backends")
+        assert any(b["id"] == "a" for b in r.json()), "backend a must keep its id"
+
+
+async def test_admin_session_persists_slides_and_logout_kills(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """The cookie carries max-age so it survives browser restarts, activity
+    slides the server-side expiry forward, and logout ends the session for
+    real (session dropped, cookie cleared)."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        assert r.status_code == 200
+        assert "604800" in r.headers["set-cookie"], \
+            "cookie must outlive a browser restart (7 days)"
+
+        # activity slides the expiry forward
+        (exp0,) = appobj.sessions.values()
+        await asyncio.sleep(0.01)
+        assert (await c.get("/admin/api/overview")).status_code == 200
+        (exp1,) = appobj.sessions.values()
+        assert exp1 > exp0
+
+        # logout: session dropped, cookie cleared, admin API refuses
+        r = await c.post("/admin/logout")
+        assert r.status_code == 200
+        assert not appobj.sessions
+        assert "max-age=0" in r.headers["set-cookie"].lower()
+        assert (await c.get("/admin/api/overview")).status_code == 401
+
+        # a fresh login still works afterwards
+        assert (await c.post("/admin/login", json={"password": ADMIN_PW})).status_code == 200
+        assert (await c.get("/admin/api/overview")).status_code == 200
+
+
+async def test_public_view_is_readable_and_redacted(fake_launcher, waypoint_launcher, tmp_path):
+    """/_view feeds the logged-out dashboard: no session needed, but every
+    scrap of key material must stay server-side."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg.backends[0].api_key = "sk-upstream-secret"
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, _app = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        r = await c.get("/_view")
+        assert r.status_code == 200
+        v = r.json()
+        assert [b["id"] for b in v["backend_list"]] == ["a"]
+        assert v["settings"]["default_model"] == MODEL
+        # no secrets anywhere in the payload
+        assert API_KEY not in r.text
+        assert "sk-upstream-secret" not in r.text
+        assert ADMIN_PW not in r.text
+        assert v["backend_list"][0]["api_key"] == ""
+        assert "api_key_env" not in v["backend_list"][0]
+        # key values are never exposed publicly, not even a prefix: a short
+        # key's first characters would be the whole key
+        assert v["settings"]["api_keys"] == ["(hidden)"]
+        # and the admin API still demands a session for the same data
+        assert (await c.get("/admin/api/overview")).status_code == 401
+
+
+async def test_admin_reset_learned_stats_and_delete_purges(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """Admin can forget learned speeds per backend or globally; deleting a
+    backend purges its learned stats so nothing orphaned survives."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.post("/v1/chat/completions", json=chat_body(), headers=auth())
+        assert r.status_code == 200
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        hdrs = {"X-CSRF-Token": r.json()["csrf"]}
+
+        ov = (await c.get("/admin/api/overview")).json()
+        assert ov["stats"]["a"]["n_samples"] == 1
+
+        # per-backend forget
+        r = await c.delete("/admin/api/stats/a", headers=hdrs)
+        assert r.status_code == 200 and r.json()["had_stats"] is True
+        ov = (await c.get("/admin/api/overview")).json()
+        assert "a" not in ov["stats"]
+
+        # unknown id: fine, there was simply nothing to forget
+        r = await c.delete("/admin/api/stats/nope", headers=hdrs)
+        assert r.status_code == 200 and r.json()["had_stats"] is False
+
+        # reset everything
+        r = await c.post("/v1/chat/completions", json=chat_body(), headers=auth())
+        assert r.status_code == 200
+        r = await c.post("/admin/api/stats/reset", headers=hdrs, json={})
+        assert r.status_code == 200 and r.json()["reset"] >= 1
+        ov = (await c.get("/admin/api/overview")).json()
+        assert "a" not in ov["stats"]
+
+        # deleting the backend purges its learned stats too
+        r = await c.post("/v1/chat/completions", json=chat_body(), headers=auth())
+        assert r.status_code == 200
+        r = await c.delete("/admin/api/backends/a", headers=hdrs)
+        assert r.status_code == 200
+        ov = (await c.get("/admin/api/overview")).json()
+        assert "a" not in ov["stats"], "deleted backend left orphan learned stats"
+
+
+async def test_admin_change_password(fake_launcher, waypoint_launcher, tmp_path):
+    """Logged-in admin can swap the password: wrong current refused, too-short
+    refused, persisted to config.json, old password stops working, and every
+    OTHER session is signed out while the changer stays logged in."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    NEW_PW = "correct-horse-battery"
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        hdrs = {"X-CSRF-Token": csrf}
+
+        # a second browser logs in too - it must be signed out by the change
+        async with _client(base) as c2:
+            r2 = await c2.post("/admin/login", json={"password": ADMIN_PW})
+            assert r2.status_code == 200
+
+            # write without CSRF => refused
+            r = await c.post("/admin/api/password",
+                             json={"current_password": ADMIN_PW, "new_password": NEW_PW})
+            assert r.status_code == 403
+
+            # wrong current password => refused
+            r = await c.post("/admin/api/password",
+                             json={"current_password": "nope", "new_password": NEW_PW},
+                             headers=hdrs)
+            assert r.status_code == 400
+            # too short => refused
+            r = await c.post("/admin/api/password",
+                             json={"current_password": ADMIN_PW, "new_password": "short"},
+                             headers=hdrs)
+            assert r.status_code == 400
+
+            # proper change
+            r = await c.post("/admin/api/password",
+                             json={"current_password": ADMIN_PW, "new_password": NEW_PW},
+                             headers=hdrs)
+            assert r.status_code == 200
+
+        # old password no longer works, new one does
+        assert (await c.post("/admin/login", json={"password": ADMIN_PW})).status_code == 401
+        r = await c.post("/admin/login", json={"password": NEW_PW})
+        assert r.status_code == 200
+
+        # the changer's original session survived; the OTHER one was revoked
+        assert (await c.get("/admin/api/overview")).status_code == 200
+        async with _client(base) as c2:
+            r2 = await c2.get("/admin/api/overview")
+            assert r2.status_code == 401
+
+        # persisted to disk, and no plaintext anywhere
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        stored = on_disk["settings"]["admin_password_hash"]
+        assert stored.startswith("pbkdf2$")
+        assert verify_password(NEW_PW, stored)
+        assert NEW_PW not in open(cfg_path, encoding="utf-8").read()

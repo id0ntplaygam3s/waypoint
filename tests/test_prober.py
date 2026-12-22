@@ -1,0 +1,366 @@
+"""Prober (wp/backends.py): state detection, strike counting, the <=2 s
+dead-machine rule, adaptive pacing (fast when busy/suspect, slow when quiet),
+passive failure marking, non-waking contract.
+
+Runs against real fake engines over local HTTP (same-process levers).
+"""
+import asyncio
+import time
+
+import pytest
+
+from conftest import mk_state
+from wp.backends import InFlightHandle, Prober, State
+
+
+def _mk(url: str, bid: str = "b", **kw):
+    st = mk_state(bid, base_url=url + "/v1", **kw)
+    st.state = State.UNKNOWN
+    return st
+
+
+async def _wait_until(pred, timeout=5.0, step=0.02):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return True
+        await asyncio.sleep(step)
+    return False
+
+
+@pytest.fixture
+async def probe_client():
+    import httpx
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
+        yield c
+
+
+async def test_detects_loaded_idle_loading(fake_launcher, probe_client):
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await h.lever(probe_client, load=False)
+        assert await _wait_until(lambda: st.state == State.ONLINE_IDLE)
+        h.engine.loading_until = time.time() + 5     # mid-load window
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADING)
+        assert st.last_latency_ms > 0
+    finally:
+        await p.stop()
+
+
+async def test_strikes_then_offline(fake_launcher, probe_client):
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await h.lever(probe_client, offline=True)     # health -> 503
+        assert await _wait_until(lambda: st.state == State.OFFLINE)
+        assert st.failures >= 2
+        assert st.last_error
+    finally:
+        await p.stop()
+
+
+async def test_dead_machine_detected_within_2s(fake_launcher, probe_client):
+    """Approved rule: a machine that accepts connections but never answers
+    (black hole) must be marked offline in <= 2 s with production-shaped
+    probe settings (interval 0.5, timeout 0.9, 2 strikes)."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=0.5, timeout=0.9, strikes=2)
+    p.start()
+    t0 = time.time()
+    try:
+        await h.lever(probe_client, stall=True)
+        assert await _wait_until(lambda: st.state == State.OFFLINE, timeout=5), \
+            "stalled backend never marked offline"
+        assert time.time() - t0 <= 2.0, \
+            f"black-hole detection took {time.time() - t0:.2f}s (> 2 s rule)"
+    finally:
+        await p.stop()
+
+
+async def test_passive_connect_failure_offlines_immediately(fake_launcher):
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=60, timeout=0.9, strikes=2)  # probes never fire
+    p.start()
+    try:
+        p.note_request_failure("b", "ConnectError: [Errno 111] connection refused")
+        assert st.state == State.OFFLINE
+        assert st.failures >= 2
+    finally:
+        await p.stop()
+
+
+async def test_passive_http_error_needs_extra_strike(fake_launcher):
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=60, timeout=0.9, strikes=2)
+    p.start()
+    try:
+        p.note_request_failure("b", "HTTPError: 500 from upstream")
+        assert st.state != State.OFFLINE          # probe should confirm first
+        p.note_request_failure("b", "HTTPError: 500 from upstream")
+        assert st.state == State.OFFLINE
+    finally:
+        await p.stop()
+
+
+async def test_success_recovers_offline(fake_launcher):
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    st.state = State.OFFLINE
+    st.failures = 5
+    p = Prober({"b": st}, interval=60, timeout=0.9, strikes=2)
+    p.start()
+    try:
+        p.note_success("b")
+        assert st.state == State.ONLINE_LOADED
+        assert st.failures == 0
+    finally:
+        await p.stop()
+
+
+async def test_state_change_callback_async_is_awaited(fake_launcher):
+    """App wires an async callback; transitions must actually be delivered
+    (not fire-and-forget coroutines)."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    seen = []
+
+    async def on_event(bid, old, new):
+        seen.append((bid, old, new))
+
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2, on_event=on_event)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await asyncio.sleep(0.05)
+        assert ("b", State.UNKNOWN, State.ONLINE_LOADED) in seen, \
+            f"async on_event never delivered: {seen}"
+    finally:
+        await p.stop()
+
+
+async def test_disabled_backend_not_probed(fake_launcher):
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    st.backend.enabled = False
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2)
+    p.start()
+    try:
+        await asyncio.sleep(0.4)
+        assert st.state == State.UNKNOWN
+        assert st.failures == 0
+    finally:
+        await p.stop()
+
+
+async def test_probes_never_wake_the_model(fake_launcher, probe_client):
+    """Non-waking contract: repeated /health polls must not load the model."""
+    h = fake_launcher(start_loaded=False, cold_load_s=30)
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_IDLE)
+        await asyncio.sleep(0.4)
+        snap = await h.state(probe_client)
+        assert snap["loaded"] is False
+        assert snap["load_count"] == 0, "probe woke the engine!"
+    finally:
+        await p.stop()
+
+
+# ---------- adaptive pacing ----------
+# idle_interval set => quiet backends (healthy + idle + nothing in flight) are
+# polled at the slow pace; everything else keeps the fast cadence.
+
+
+async def test_idle_healthy_backend_paced_slowly(fake_launcher, probe_client):
+    """A quiet backend must not be hammered at the fast cadence: in a 1.2 s
+    window with idle_interval=1.0 we expect 1-3 probes, not ~12."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2, idle_interval=1.0)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        before = (await h.state(probe_client))["health_hits"]
+        await asyncio.sleep(1.2)
+        after = (await h.state(probe_client))["health_hits"]
+        got = after - before
+        assert 1 <= got <= 3, f"expected slow pacing, got {got} probes in 1.2 s"
+        assert st.state == State.ONLINE_LOADED  # still probed, not abandoned
+    finally:
+        await p.stop()
+
+
+async def test_busy_backend_keeps_fast_pace(fake_launcher, probe_client):
+    """A backend with in-flight requests is never slow-paced, however healthy:
+    0.5 s window at interval=0.1 must show ~5 probes, not the 0 of a 2 s pace."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    st.active.append(InFlightHandle(rid="r1", dispatched_at=time.time(), eta_total_s=5.0))
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2, idle_interval=2.0)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        before = (await h.state(probe_client))["health_hits"]
+        await asyncio.sleep(0.5)
+        after = (await h.state(probe_client))["health_hits"]
+        got = after - before
+        assert got >= 3, f"busy backend was slow-paced: {got} probes in 0.5 s"
+    finally:
+        st.active.clear()
+        await p.stop()
+
+
+async def test_first_probe_failure_jumps_back_to_fast_pace(fake_launcher, probe_client):
+    """Once a slow-paced backend fails one probe, strike 2 must land at the
+    fast cadence (~0.1 s later), not a full idle_interval (3 s) later."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=0.1, timeout=0.3, strikes=2, idle_interval=3.0)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await h.lever(probe_client, offline=True)  # /health -> 503
+        assert await _wait_until(lambda: st.failures >= 1, timeout=6), \
+            "no probe failure observed"
+        t_first = time.time()
+        assert await _wait_until(lambda: st.state == State.OFFLINE, timeout=3), \
+            "backend never marked offline"
+        dt = time.time() - t_first
+        assert dt <= 1.0, f"second strike took {dt:.2f}s - pace never jumped back to fast"
+    finally:
+        await p.stop()
+
+
+# ---------- cold-load timing (prober as teacher) ----------
+
+
+async def test_prober_times_external_wake(fake_launcher, probe_client):
+    """An idle->loaded transition the prober observes but did not cause
+    (external client woke the engine) is timed and reported."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    got = []
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2,
+               on_cold_load=lambda bid, s: got.append((bid, s)))
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await h.lever(probe_client, load=False)
+        assert await _wait_until(lambda: st.state == State.ONLINE_IDLE)
+        # simulate an external wake: 0.6 s of loading, then loaded
+        h.engine.loaded = True
+        h.engine.loading_until = time.time() + 0.6
+        assert await _wait_until(lambda: len(got) == 1, timeout=3), \
+            f"wake never timed: {got}"
+        bid, load_s = got[0]
+        assert bid == "b"
+        # true window 0.6 s; over-estimate bounded by one probe interval
+        assert 0.4 <= load_s <= 1.5, f"measured {load_s}s vs true 0.6s"
+    finally:
+        await p.stop()
+
+
+def test_wake_timing_discriminators():
+    """Flaps, gaps and proxy-dispatched wakes must not be recorded."""
+    st = mk_state("b")
+    got = []
+    p = Prober({"b": st}, on_cold_load=lambda bid, s: got.append((bid, s)))
+
+    # proxy-dispatched wake (in-flight handle present): the proxy attributes
+    # it precisely from request timing, so the prober must not double-count
+    st.active.append(InFlightHandle(rid="r1", dispatched_at=time.time(),
+                                    eta_total_s=5.0))
+    p._note_load_window(st, State.ONLINE_IDLE)
+    p._idle_at["b"] -= 5.0
+    p._note_load_window(st, State.ONLINE_LOADED)
+    assert got == [], "proxy-dispatched wake double-counted"
+    st.active.clear()
+
+    # sub-threshold transition: state flap, not a wake
+    p._note_load_window(st, State.ONLINE_IDLE)
+    p._idle_at["b"] -= 0.05
+    p._note_load_window(st, State.ONLINE_LOADED)
+    assert got == [], "state flap recorded as a wake"
+
+    # a gap (offline) invalidates the window
+    p._note_load_window(st, State.ONLINE_IDLE)
+    p._idle_at["b"] -= 5.0
+    p._note_load_window(st, State.OFFLINE)
+    p._note_load_window(st, State.ONLINE_LOADED)
+    assert got == [], "wake across an offline gap recorded"
+
+    # loaded with no prior idle observation: nothing to time
+    p._note_load_window(st, State.ONLINE_LOADED)
+    assert got == []
+
+    # mid-load (LOADING) keeps the window open until LOADED lands
+    p._note_load_window(st, State.ONLINE_IDLE)
+    p._idle_at["b"] -= 5.0
+    p._note_load_window(st, State.ONLINE_LOADING)
+    p._note_load_window(st, State.ONLINE_LOADED)
+    assert len(got) == 1 and 4.5 <= got[0][1] <= 6.0
+
+
+# ---------- config sync: engine-reported facts ----------
+
+
+async def test_health_facts_ingested_into_observed(fake_launcher, probe_client):
+    """Facts the engine reports on /health land in st.observed and win over
+    stale config: vision, context window, model id, idle-unload window."""
+    h = fake_launcher(images=True, idle_unload=1500.0, load_time_s=30.0)
+    st = _mk(h.base_url, vision=False)      # config still says: no vision
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2)
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        assert await _wait_until(lambda: st.observed.get("vision") is True), \
+            "health facts never ingested"
+        assert st.observed["max_context"] == 131072
+        assert st.observed["model"] == "fake-model"
+        assert st.observed["idle_unload_s"] == 1500.0   # direct field wins
+        assert st.observed["load_time_s"] == 30.0
+        assert st.cap("tools", True) is True            # not reported -> config
+    finally:
+        await p.stop()
+
+
+def test_note_health_discriminators():
+    """Absent or garbage values must not pollute observed; inference works."""
+    st = mk_state("b")
+    p = Prober({"b": st})
+
+    # absent keys leave config fallbacks intact
+    p._note_health(st, {"status": "ok"})
+    assert st.observed == {}
+
+    # bools are not numbers; unload_after_s alone cannot infer a window
+    p._note_health(st, {"max_context": True, "idle_unload": -5,
+                        "unload_after_s": 100})
+    assert "max_context" not in st.observed
+    assert "idle_unload_s" not in st.observed
+
+    # inference: unload_after_s - load_time_s
+    p._note_health(st, {"unload_after_s": 1800, "load_time_s": 300})
+    assert st.observed["idle_unload_s"] == 1500.0
+
+    # a directly-reported window overrides the inference
+    p._note_health(st, {"idle_unload": 900, "unload_after_s": 1800,
+                        "load_time_s": 300})
+    assert st.observed["idle_unload_s"] == 900.0
+
+    # non-string model / non-bool images are ignored
+    p._note_health(st, {"model": 42, "images": "yes"})
+    assert "model" not in st.observed
+    assert "vision" not in st.observed

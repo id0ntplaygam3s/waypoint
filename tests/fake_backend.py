@@ -1,0 +1,394 @@
+"""Fake OpenAI-compatible backend used by the test suite.
+
+Simulates (per-instance, settable via levers):
+  - decode speed (tok/s), prefill speed (tok/s), cold-load time
+  - idle-unload timer (model unloads N s after last completion)
+  - parallel slots (default 1, like the real boxes) with internal queue
+  - streaming SSE + tool calls, cancellation when client disconnects
+  - /health (non-waking: never loads the model, answers instantly)
+  - /metrics with slot/queue telemetry like the real engines
+
+Fault levers (for tests, via REST control API on the same port):
+  POST /_lever {"offline": true}          -> stop answering entirely (black hole)
+  POST /_lever {"stall": 30}              -> accept connections, never respond
+  POST /_lever {"load": true|false}       -> force engine loaded/unloaded state
+  POST /_lever {"unload_after": 12}       -> change idle-unload timer
+  POST /_lever {"decode_tps": 40}         -> change simulated speed
+  POST /_lever {"cold_load_s": 75}        -> change cold-load time
+  POST /_lever {"slots": 2}               -> change parallelism
+  POST /_lever {"fail_next": 2}           -> fail next N requests with 500
+  POST /_lever {"noise": true}            -> stream heartbeats (SSE comment +
+                                             empty-delta chunk) before content
+  GET  /_state                            -> snapshot of simulated state
+
+The point of the harness: router decisions can be tested deterministically
+against known simulated hardware before touching real machines.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+
+@dataclass
+class SimConfig:
+    decode_tps: float = 100.0
+    prefill_tps: float = 2000.0
+    cold_load_s: float = 0.0
+    unload_after_s: float = 0.0        # 0 = never unload when idle
+    slots: int = 1
+    model: str = "fake-model"
+    max_tokens: int = 4096
+    start_loaded: bool = True
+    # optional engine-reported facts (None = not reported on /health, so
+    # tests can exercise waypoint's ingest vs config-fallback paths)
+    images: bool | None = None
+    idle_unload: float | None = None
+    load_time_s: float | None = None
+
+
+@dataclass
+class InFlight:
+    rid: str
+    started: float
+    prefill_s: float
+    decode_s: float
+    tokens: int
+    first_token_at: float | None = None
+    tokens_emitted: int = 0
+
+
+class FakeEngine:
+    """One simulated engine instance."""
+
+    def __init__(self, cfg: SimConfig):
+        self.cfg = cfg
+        self.loaded = cfg.start_loaded
+        self.loading_until: float | None = None
+        self.last_activity: float = time.time()
+        self.inflight: dict[str, InFlight] = {}
+        self.queue: list[tuple[float, dict]] = []       # (arrival, request body)
+        self.requests_served = 0
+        self.requests_failed = 0
+        self.load_count = 0
+        self.health_hits = 0            # /health probe counter (pacing tests)
+        # levers
+        self.offline = False
+        self.stall = False
+        self.fail_next = 0
+        self.mid_stream_fail_after: int | None = None   # N chunks then abort
+        self.noise = False                    # emit heartbeats before content
+        self.requests_started = 0
+        self._lock = asyncio.Lock()
+        self._unload_task: asyncio.Task | None = None
+
+    # ---------- health (NON-WAKING: never touches loaded state) ----------
+    def health(self) -> dict:
+        if self.offline:
+            raise ConnectionError("offline")
+        loading = self.loading_until is not None and time.time() < self.loading_until
+        h = {
+            "status": "ok",
+            "model": self.cfg.model,
+            "loaded": self.loaded and not loading,
+            "loading": loading,
+            "service": "fake",
+            "max_context": 131072,
+        }
+        if self.cfg.images is not None:
+            h["images"] = self.cfg.images
+        if self.cfg.idle_unload is not None:
+            h["idle_unload"] = self.cfg.idle_unload
+        if self.cfg.load_time_s is not None:
+            h["load_time_s"] = self.cfg.load_time_s
+        if self.cfg.unload_after_s > 0:
+            h["unload_after_s"] = self.cfg.unload_after_s
+        return h
+
+    async def health_async(self) -> dict:
+        self.health_hits += 1
+        if self.stall:
+            await asyncio.sleep(3600)   # black hole: accept, never answer
+        return self.health()
+
+    # ---------- simulated inference ----------
+    def _estimate(self, body: dict) -> tuple[float, float, int]:
+        """(prefill_s, decode_s, out_tokens) from body + current config."""
+        prompt_tokens = _count_prompt_tokens(body)
+        prefill_s = prompt_tokens / max(self.cfg.prefill_tps, 1.0)
+        out_tokens = _requested_output(body)
+        decode_s = out_tokens / max(self.cfg.decode_tps, 1.0)
+        return prefill_s, decode_s, out_tokens
+
+    async def maybe_wake(self) -> float:
+        """If model is unloaded, simulate cold load. Returns seconds spent loading."""
+        if self.loaded or self.loading_until is not None:
+            return 0.0
+        if self.cfg.cold_load_s <= 0:
+            self.loaded = True
+            return 0.0
+        self.load_count += 1
+        self.loading_until = time.time() + self.cfg.cold_load_s
+        await asyncio.sleep(self.cfg.cold_load_s)
+        self.loading_until = None
+        self.loaded = True
+        return self.cfg.cold_load_s
+
+    async def handle_chat(self, body: dict) -> Response:
+        if self.offline:
+            raise ConnectionError("offline")
+        if self.stall:
+            # truly black-holed: never respond, and do NOT release the lock
+            await asyncio.sleep(3600)
+        if self.fail_next > 0:
+            self.fail_next -= 1
+            self.requests_failed += 1
+            return JSONResponse({"error": {"message": "simulated failure", "type": "server_error"}}, status_code=500)
+        self.requests_started += 1
+
+        wake_s = await self.maybe_wake()
+        prefill_s, decode_s, out_tokens = self._estimate(body)
+
+        rid = f"r_{uuid.uuid4().hex[:8]}"
+        fin = InFlight(rid=rid, started=time.time(), prefill_s=prefill_s,
+                       decode_s=decode_s, tokens=out_tokens)
+        async with self._lock:
+            self.inflight[rid] = fin
+        try:
+            if body.get("stream"):
+                # streaming: inflight bookkeeping is released by the generator
+                # itself (finally), so it stays visible while generating
+                return await self._stream(fin, body, prefill_s, decode_s)
+            await asyncio.sleep(prefill_s + decode_s)
+            self._complete(fin)
+            return JSONResponse(_chat_completion(body, fin.tokens))
+        finally:
+            if not body.get("stream"):
+                async with self._lock:
+                    self.inflight.pop(rid, None)
+
+    async def _stream(self, fin: InFlight, body: dict, prefill_s: float,
+                      decode_s: float) -> StreamingResponse:
+        async def gen():
+            chunk_id = f"chatcmpl-{fin.rid}"
+            if self.noise:
+                # heartbeats real engines send before (and between) tokens:
+                # an SSE comment line + an empty-delta chunk. Not output.
+                yield ": keep-alive\n\n"
+                await asyncio.sleep(0.01)
+                yield _sse(chunk_id, {}, finish=None)
+                await asyncio.sleep(0.01)
+            # cold load was already slept in maybe_wake() before the response
+            # started — counting wake_s again here would double-charge it and
+            # blow the router's TTFT window (load_wait + prefill, counted once)
+            await asyncio.sleep(max(prefill_s, 0.001))
+            fin.first_token_at = time.time()
+            role = "assistant"
+            tool_calls = _tool_call_plan(body, fin.tokens)
+            text = "lorem ipsum " * fin.tokens
+            words = text.split(" ")
+            per_tok = decode_s / max(fin.tokens, 1)
+            try:
+                if tool_calls is not None:
+                    # stream tool-call deltas (mimic OpenAI shape)
+                    for i, (name, args) in enumerate(tool_calls):
+                        delta = {"tool_calls": [{"index": i, "id": f"call_{fin.rid}_{i}",
+                                                 "type": "function", "function": {"name": name, "arguments": ""}}]}
+                        fin.tokens_emitted += 1
+                        yield _sse(chunk_id, delta, role=role)
+                        await asyncio.sleep(per_tok)
+                        fin.tokens_emitted += 1
+                        yield _sse(chunk_id, {"tool_calls": [{"index": i, "function": {"arguments": args}}]})
+                    yield _sse(chunk_id, {}, finish="tool_calls")
+                else:
+                    first = True
+                    for w in words:
+                        if (self.mid_stream_fail_after is not None
+                                and fin.tokens_emitted >= self.mid_stream_fail_after):
+                            # abort mid-stream: close without finish reason
+                            raise _StreamAbort()
+                        delta = {"content": w + (" " if not first else "")}
+                        if first:
+                            delta["role"] = role
+                            first = False
+                        fin.tokens_emitted += 1
+                        yield _sse(chunk_id, delta)
+                        await asyncio.sleep(per_tok)
+                    yield _sse(chunk_id, {}, finish="stop")
+                self._complete(fin)
+            except asyncio.CancelledError:
+                # client disconnected mid-stream: stop generating, record partial
+                self.requests_served += 1
+                raise
+            except _StreamAbort:
+                self.requests_failed += 1
+            finally:
+                async with self._lock:
+                    self.inflight.pop(fin.rid, None)
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"cache-control": "no-cache", "x-accel-buffering": "no"})
+
+    def _complete(self, fin: InFlight) -> None:
+        self.requests_served += 1
+        self.last_activity = time.time()
+        self._schedule_unload()
+
+    def _schedule_unload(self) -> None:
+        if self._unload_task is not None:
+            self._unload_task.cancel()
+        if self.cfg.unload_after_s > 0:
+            self._unload_task = asyncio.create_task(self._unload_later())
+
+    async def _unload_later(self) -> None:
+        try:
+            await asyncio.sleep(self.cfg.unload_after_s)
+            async with self._lock:
+                if not self.inflight and time.time() - self.last_activity >= self.cfg.unload_after_s - 0.5:
+                    self.loaded = False
+        except asyncio.CancelledError:
+            pass
+
+    # ---------- metrics ----------
+    def metrics(self) -> dict:
+        loading = self.loading_until is not None and time.time() < self.loading_until
+        return {
+            "engine": {"model": self.cfg.model, "version": "fake", "max_context": 131072},
+            "live": {
+                "state": "generating" if self.inflight else ("loading" if loading else ("idle" if self.loaded else "unloaded")),
+                "queued": len(self.queue),
+                "slots": {"total": self.cfg.slots, "active": len(self.inflight), "queue_depth": len(self.queue)},
+                "tok_s": self.cfg.decode_tps,
+            },
+            "requests_served": self.requests_served,
+            "requests_failed": self.requests_failed,
+            "load_count": self.load_count,
+        }
+
+
+def _count_prompt_tokens(body: dict) -> int:
+    msgs = body.get("messages", [])
+    chars = sum(len(m.get("content") or "") if isinstance(m.get("content"), str)
+                else sum(len(p.get("text", "")) for p in m.get("content", []) if isinstance(p, dict))
+                for m in msgs)
+    return max(chars // 4, 1)
+
+
+def _requested_output(body: dict) -> int:
+    mt = body.get("max_tokens") or body.get("max_completion_tokens")
+    if mt:
+        return min(int(mt), 512)   # fake streams are small; cap for test speed
+    return 32
+
+
+def _tool_call_plan(body: dict, n_tokens: int):
+    """If the request forces a tool call (marker in last message), emit one."""
+    msgs = body.get("messages", [])
+    if msgs and isinstance(msgs[-1].get("content"), str) and "%%TOOL%%" in msgs[-1]["content"]:
+        return [("get_weather", '{"city": "London"}')]
+    return None
+
+
+def _sse(chunk_id: str, delta: dict, role: str | None = None, finish: str | None = None) -> str:
+    payload = {"id": chunk_id, "object": "chat.completion.chunk",
+               "created": int(time.time()), "model": "fake-model",
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+class _StreamAbort(Exception):
+    """Internal: simulate upstream dying mid-stream."""
+
+
+def _chat_completion(body: dict, tokens: int) -> dict:
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:8]}", "object": "chat.completion",
+        "created": int(time.time()), "model": body.get("model", "fake-model"),
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "lorem ipsum " * tokens},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": _count_prompt_tokens(body), "completion_tokens": tokens,
+                  "total_tokens": _count_prompt_tokens(body) + tokens},
+    }
+
+
+def build_app(cfg: SimConfig, engine: FakeEngine | None = None) -> Starlette:
+    eng = engine or FakeEngine(cfg)
+
+    async def health(_req):
+        try:
+            return JSONResponse(await eng.health_async())
+        except ConnectionError:
+            return Response(status_code=503)
+
+    async def models(_req):
+        return JSONResponse({"object": "list", "data": [
+            {"id": cfg.model, "object": "model", "owned_by": "fake",
+             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+             "context_length": 131072}]})
+
+    async def chat(req):
+        body = await req.json()
+        return await eng.handle_chat(body)
+
+    async def metrics(_req):
+        return JSONResponse(eng.metrics())
+
+    async def lever(req):
+        patch = await req.json()
+        for k, v in patch.items():
+            if hasattr(eng, k):
+                setattr(eng, k, v)
+            elif k == "slots":
+                eng.cfg.slots = int(v)
+            elif k == "decode_tps":
+                eng.cfg.decode_tps = float(v)
+            elif k == "cold_load_s":
+                eng.cfg.cold_load_s = float(v)
+            elif k == "unload_after":
+                eng.cfg.unload_after_s = float(v)
+                eng._schedule_unload()
+            elif k == "load":
+                if eng._unload_task is not None:
+                    eng._unload_task.cancel()
+                eng.loaded = bool(v)
+            else:
+                return JSONResponse({"error": f"unknown lever {k}"}, status_code=400)
+        return JSONResponse({"ok": True})
+
+    async def state(_req):
+        return JSONResponse({
+            "loaded": eng.loaded, "loading": eng.loading_until is not None,
+            "offline": eng.offline, "inflight": len(eng.inflight),
+            "served": eng.requests_served, "failed": eng.requests_failed,
+            "load_count": eng.load_count, "health_hits": eng.health_hits,
+            "cfg": {"decode_tps": eng.cfg.decode_tps, "cold_load_s": eng.cfg.cold_load_s,
+                    "unload_after_s": eng.cfg.unload_after_s, "slots": eng.cfg.slots},
+        })
+
+    routes = [
+        Route("/health", health), Route("/v1/models", models),
+        Route("/v1/chat/completions", chat, methods=["POST"]),
+        Route("/metrics", metrics), Route("/_lever", lever, methods=["POST"]),
+        Route("/_state", state),
+    ]
+    return Starlette(routes=routes)
+
+
+def make_engine(decode_tps: float = 100.0, cold_load_s: float = 0.0,
+                unload_after_s: float = 0.0, slots: int = 1,
+                model: str = "fake-model", start_loaded: bool = True,
+                prefill_tps: float = 2000.0,
+                images: bool | None = None, idle_unload: float | None = None,
+                load_time_s: float | None = None) -> tuple[FakeEngine, SimConfig]:
+    cfg = SimConfig(decode_tps=decode_tps, cold_load_s=cold_load_s,
+                    unload_after_s=unload_after_s, slots=slots, model=model,
+                    start_loaded=start_loaded, prefill_tps=prefill_tps,
+                    images=images, idle_unload=idle_unload,
+                    load_time_s=load_time_s)
+    return FakeEngine(cfg), cfg

@@ -1,0 +1,8 @@
+# secrets & local state - never commit
+.env
+config.json
+*.db
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log

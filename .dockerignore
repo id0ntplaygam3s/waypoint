@@ -1,0 +1,15 @@
+# Never bake secrets or local state into the image.
+.env
+config.json
+*.db
+*.log
+**/__pycache__
+**/*.pyc
+.pytest_cache/
+tests/
+scripts/
+docs/
+compose.yaml
+.gitignore
+.git/
+.github/

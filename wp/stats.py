@@ -1,0 +1,150 @@
+"""Online learner: EWMA of decode speed, prefill speed, cold-load time and
+output lengths, learned from real traffic. Persisted to SQLite so learning
+survives restarts.
+
+All updates are O(1). EWMA alpha is configurable; default 0.2 means ~5 samples
+to mostly forget an old regime (a machine that was swapped/rebooted).
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass, field
+
+
+@dataclass
+class BackendStats:
+    decode_tps: float = 0.0        # EWMA tokens/sec generation
+    prefill_tps: float = 0.0       # EWMA tokens/sec prompt processing
+    cold_load_s: float = 0.0       # EWMA seconds to load when cold
+    out_tokens_mean: float = 0.0   # EWMA predicted output length
+    out_tokens_var: float = 0.0    # EWMA variance (for risk-aware routing later)
+    n_samples: int = 0
+    last_seen: float = 0.0
+    total_requests: int = 0
+    total_tokens_out: int = 0
+    n_cold_obs: int = 0            # cold-load observations (subset of samples)
+
+
+# A prompt-processing rate beyond this is not a measurement: it means the
+# engine answered from its prompt cache (no prefill work happened at all).
+# Live-trial bug: a 1.2k-token sticky-session prompt "processed" in the 1 ms
+# timing floor recorded ~1.2M tok/s and the router believed prompts were free
+# forever. Such samples teach nothing and are dropped, not averaged in.
+MAX_PLAUSIBLE_PREFILL_TPS = 50_000.0
+
+
+class Learner:
+    def __init__(self, db_path: str, alpha: float = 0.2):
+        self.alpha = alpha
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS stats ("
+                        "backend_id TEXT PRIMARY KEY, "
+                        "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                        "out_mean REAL, out_var REAL, n INTEGER, "
+                        "total_requests INTEGER, total_tokens_out INTEGER, "
+                        "last_seen REAL, n_cold_obs INTEGER)")
+        self.db.commit()
+        self._cache: dict[str, BackendStats] = {}
+        # column order MUST match BackendStats field order (dataclass is positional)
+        for row in self.db.execute("SELECT backend_id, decode_tps, prefill_tps, cold_load_s, "
+                                   "out_mean, out_var, n, last_seen, total_requests, "
+                                   "total_tokens_out, n_cold_obs FROM stats"):
+            self._cache[row[0]] = BackendStats(*row[1:])
+
+    def get(self, backend_id: str) -> BackendStats:
+        return self._cache.setdefault(backend_id, BackendStats())
+
+    def _ewma(self, old: float, new: float, n_prior: int, seed: float = 0.0) -> float:
+        """n_prior = number of samples seen BEFORE this one. The first sample
+        must set the estimate outright (no dilution from the 0 default) - but a
+        seed, when supplied, counts as a prior pseudo-sample: the observation
+        moves the estimate by alpha away from the seed, so a single outlier
+        cannot throw away human knowledge (live-trial bug: one 16.6 s request
+        replaced s1's 85 tok/s seed with 3.9 tok/s and routing avoided s1
+        forever, which then prevented any recovery sample)."""
+        if n_prior == 0:
+            if seed > 0:
+                return (1 - self.alpha) * seed + self.alpha * new
+            return new
+        return (1 - self.alpha) * old + self.alpha * new
+
+    def record_request(self, backend_id: str, prompt_tokens: int, output_tokens: int,
+                       prefill_s: float, decode_s: float, cold_load_s: float | None = None,
+                       seed_decode_tps: float = 0.0, seed_prefill_tps: float = 0.0,
+                       seed_cold_load_s: float = 0.0) -> None:
+        """Record a completed request. cold_load_s=None means the model was already loaded.
+        seed_* are the config priors for this backend (0 = no prior)."""
+        st = self.get(backend_id)
+        st.n_samples += 1
+        st.total_requests += 1
+        st.total_tokens_out += output_tokens
+        st.last_seen = time.time()
+        n_prior = st.n_samples - 1
+        if prefill_s > 0 and prompt_tokens > 0:
+            rate = prompt_tokens / prefill_s
+            if rate <= MAX_PLAUSIBLE_PREFILL_TPS:
+                st.prefill_tps = self._ewma(st.prefill_tps, rate,
+                                            n_prior, seed_prefill_tps)
+        if decode_s > 0 and output_tokens > 0:
+            st.decode_tps = self._ewma(st.decode_tps, output_tokens / decode_s,
+                                       n_prior, seed_decode_tps)
+        if cold_load_s is not None and cold_load_s > 0:
+            # per-metric counter: early warm requests must not dilute the
+            # first cold-load observation
+            st.cold_load_s = self._ewma(st.cold_load_s, cold_load_s,
+                                        st.n_cold_obs, seed_cold_load_s)
+            st.n_cold_obs += 1
+        if output_tokens > 0:
+            delta = output_tokens - st.out_tokens_mean
+            st.out_tokens_mean = self._ewma(st.out_tokens_mean, output_tokens, n_prior)
+            st.out_tokens_var = self._ewma(st.out_tokens_var, delta * delta, n_prior)
+        self._persist(backend_id)
+
+    def record_load(self, backend_id: str, load_s: float,
+                    seed_cold_load_s: float = 0.0) -> None:
+        st = self.get(backend_id)
+        st.cold_load_s = self._ewma(st.cold_load_s, load_s,
+                                    st.n_cold_obs, seed_cold_load_s)
+        st.n_cold_obs += 1
+        self._persist(backend_id)
+
+    def reset(self, backend_id: str) -> bool:
+        """Forget everything learned about one backend (cache + DB row).
+        Config seeds take over again: the next observation sets estimates
+        outright (blending with the seed as prior), so re-learning starts
+        clean. Returns True if there was anything to forget."""
+        had = self._cache.pop(backend_id, None) is not None
+        cur = self.db.execute("DELETE FROM stats WHERE backend_id = ?",
+                              (backend_id,))
+        self.db.commit()
+        return had or cur.rowcount > 0
+
+    def reset_all(self) -> int:
+        """Forget everything learned about every backend; rows removed."""
+        self._cache.clear()
+        cur = self.db.execute("DELETE FROM stats")
+        self.db.commit()
+        return cur.rowcount
+
+    def _persist(self, backend_id: str) -> None:
+        st = self.get(backend_id)
+        self.db.execute(
+            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
+             st.out_tokens_mean, st.out_tokens_var, st.n_samples,
+             st.total_requests, st.total_tokens_out, st.last_seen,
+             st.n_cold_obs))
+        self.db.commit()
+
+    def snapshot(self) -> dict[str, dict]:
+        return {bid: {"decode_tps": round(s.decode_tps, 1),
+                      "prefill_tps": round(s.prefill_tps, 1),
+                      "cold_load_s": round(s.cold_load_s, 1),
+                      "out_tokens_mean": round(s.out_tokens_mean, 1),
+                      "n_samples": s.n_samples,
+                      "total_requests": s.total_requests}
+                for bid, s in self._cache.items()}
+
+    def close(self) -> None:
+        self.db.close()

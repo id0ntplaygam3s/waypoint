@@ -1,0 +1,337 @@
+"""Backend registry + non-waking prober.
+
+States:
+  ONLINE_LOADED  - reachable, engine loaded, can serve immediately
+  ONLINE_IDLE    - reachable, engine unloaded; first request pays cold load
+  ONLINE_LOADING - engine mid-load (someone else's request is waking it)
+  OFFLINE        - probe_fail_strikes consecutive probe failures or passive failure
+
+Probing discipline (mission rules):
+  - only GET on the engine's /health endpoint (verified non-waking on the real
+    boxes: answers instantly, never loads the model, does not reset the
+    idle-unload timer - see verify/ reports)
+  - adaptive pace: a backend that is busy (in-flight requests), suspect
+    (failures > 0), unknown or mid-transition is probed at the fast cadence,
+    so the <=2 s dead-detection rule binds exactly where it matters; a quiet
+    backend (online + healthy + nothing in flight) is polled at the slow
+    idle_interval instead - that is where the 24/7 chatter reduction comes
+    from. Passive failures (a real request dying at connect level) still mark
+    a backend offline immediately, so a dead idle box costs at most one
+    transparently-failed-over request.
+  - probes have a short timeout so a dead/black-holed machine is detected in
+    <= probe_interval + probe_timeout seconds at the fast pace (target: <= 2 s)
+  - any real request that fails at connect level marks the backend offline
+    immediately (faster than waiting for the next probe)
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+
+import httpx
+
+from .config import Backend
+
+# ignore idle->loaded observations faster than this: state flaps, not wakes
+MIN_WAKE_OBS_S = 0.25
+
+
+class State(str, Enum):
+    UNKNOWN = "unknown"
+    ONLINE_LOADED = "online_loaded"
+    ONLINE_IDLE = "online_idle"
+    ONLINE_LOADING = "online_loading"
+    OFFLINE = "offline"
+
+
+@dataclass
+class BackendState:
+    backend: Backend
+    state: State = State.UNKNOWN
+    failures: int = 0                 # consecutive probe failures
+    last_probe: float = 0.0
+    last_latency_ms: float = 0.0
+    last_error: str = ""
+    active: list = field(default_factory=list)   # list of InFlightHandle (proxy.py)
+    last_change: float = field(default_factory=time.time)
+    # wall time of the last request dispatched to / finished on this backend:
+    # the engine's idle-unload timer restarts with each request, so the
+    # dashboard derives "unloads in ~X" from this. Runtime-only.
+    last_busy: float | None = None
+    # Engine-reported facts from /health (model, context window, vision,
+    # idle-unload window, ...). Runtime-only, never persisted: while the
+    # engine is reachable it is the source of truth; config is the fallback.
+    observed: dict = field(default_factory=dict)
+
+    @property
+    def id(self) -> str:
+        return self.backend.id
+
+    def cap(self, key: str, default):
+        """Engine-reported value for `key` if observed, else `default`."""
+        return self.observed.get(key, default)
+
+    @property
+    def usable(self) -> bool:
+        return self.state in (State.ONLINE_LOADED, State.ONLINE_IDLE, State.ONLINE_LOADING)
+
+
+class InFlightHandle:
+    """Bookkeeping for one dispatched request, used for queue-residue ETA."""
+
+    def __init__(self, rid: str, dispatched_at: float, eta_total_s: float,
+                 first_token_expected_at: float | None = None):
+        self.rid = rid
+        self.dispatched_at = dispatched_at
+        self.eta_total_s = eta_total_s
+        self.first_token_expected_at = first_token_expected_at
+        self.first_token_at: float | None = None
+        self.tokens_out: int = 0
+        self.done: bool = False
+
+
+class Prober:
+    def __init__(self, states: dict[str, BackendState], *,
+                 interval: float = 0.75, timeout: float = 0.9, strikes: int = 2,
+                 idle_interval: float = 0.0, on_event=None, on_cold_load=None):
+        self.states = states
+        self.interval = interval
+        self.timeout = timeout
+        self.strikes = strikes
+        # adaptive pace: quiet (idle + healthy) backends are polled at
+        # idle_interval instead of interval; 0 (or <= interval) disables it
+        self.idle_interval = idle_interval
+        self.on_event = on_event          # callback(backend_id, old_state, new_state); sync or async
+        self.on_cold_load = on_cold_load  # callback(backend_id, load_s): timed wake observation
+        self._task: asyncio.Task | None = None
+        self._client: httpx.AsyncClient | None = None
+        self._stop = asyncio.Event()
+        self._wake = asyncio.Event()      # nudge: re-scan deadlines now (hot add/remove)
+        self._next: dict[str, float] = {}  # backend id -> next probe deadline (monotonic)
+        self._bg: set = set()             # keep refs to fire-and-forget tasks
+        self._idle_at: dict[str, float] = {}  # backend id -> monotonic time of last IDLE observation
+
+    def start(self) -> None:
+        # trust_env=False: probes must go LAN-direct, never via ambient proxies
+        self._client = httpx.AsyncClient(timeout=self.timeout, trust_env=False)
+        self._task = asyncio.create_task(self._loop())
+
+    def wake(self) -> None:
+        """Interrupt the current sleep so states changes (hot add/remove) take
+        effect immediately instead of waiting out a slow deadline."""
+        self._wake.set()
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        if self._client:
+            await self._client.aclose()
+
+    async def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.clear()
+            now = time.monotonic()
+            # prune removed backends; newly added ones are due immediately
+            for bid in list(self._next):
+                if bid not in self.states:
+                    del self._next[bid]
+            for bid in self.states:
+                self._next.setdefault(bid, 0.0)
+            due = [bid for bid, dl in self._next.items() if dl <= now]
+            if due:
+                cycle_start = now
+                await asyncio.gather(*(self._probe(bid) for bid in due),
+                                      return_exceptions=True)
+                for bid in due:
+                    # deadline measured from probe START: a slow/timeout probe
+                    # must not stretch the cadence (detection bound at fast
+                    # pace: (strikes-1)*interval + timeout, <= 2 s rule)
+                    self._next[bid] = cycle_start + self._pace_for(self.states[bid])
+            horizon = min(self._next.values(), default=now + self.interval)
+            delay = max(0.0, horizon - time.monotonic())
+            if delay <= 0:
+                continue
+            stop_t = asyncio.ensure_future(self._stop.wait())
+            wake_t = asyncio.ensure_future(self._wake.wait())
+            try:
+                await asyncio.wait({stop_t, wake_t}, timeout=delay)
+            finally:
+                for t in (stop_t, wake_t):
+                    if not t.done():
+                        t.cancel()
+
+    def _pace_for(self, st: BackendState) -> float:
+        """Fast cadence when a backend needs attention; slow when quiet.
+
+        Quiet = online + healthy + nothing in flight + no strikes accumulating.
+        Everything else (busy, suspect, unconfirmed, transitioning, offline
+        recovery) keeps the fast cadence, so the <=2 s dead-detection rule
+        binds exactly where it matters.
+        """
+        if self.idle_interval <= self.interval:
+            return self.interval
+        if st.active:
+            return self.interval
+        if st.failures > 0:
+            return self.interval
+        if st.state in (State.UNKNOWN, State.ONLINE_LOADING, State.OFFLINE):
+            return self.interval
+        return self.idle_interval
+
+    async def _probe(self, backend_id: str) -> None:
+        st = self.states[backend_id]
+        if not st.backend.enabled:
+            return
+        url = st.backend.effective_health_url()
+        t0 = time.time()
+        try:
+            assert self._client is not None
+            r = await self._client.get(url)
+            st.last_latency_ms = round((time.time() - t0) * 1000, 1)
+            if r.status_code != 200:
+                raise ValueError(f"health HTTP {r.status_code}")
+            body = r.json()
+            st.failures = 0
+            st.last_error = ""
+            self._note_health(st, body)
+            new = self._state_from_health(body)
+            self._note_load_window(st, new)
+            self._set_state(st, new)
+        except Exception as e:  # noqa: BLE001 - any probe failure counts
+            st.last_latency_ms = round((time.time() - t0) * 1000, 1)
+            st.failures += 1
+            st.last_error = f"{type(e).__name__}: {e}"[:200]
+            if st.failures >= self.strikes:
+                self._set_state(st, State.OFFLINE)
+
+    @staticmethod
+    def _state_from_health(body: dict) -> State:
+        if body.get("loading"):
+            return State.ONLINE_LOADING
+        if body.get("loaded"):
+            return State.ONLINE_LOADED
+        return State.ONLINE_IDLE
+
+    def _set_state(self, st: BackendState, new: State) -> None:
+        if st.state != new:
+            old = st.state
+            st.state = new
+            st.last_change = time.time()
+            if self.on_event:
+                result = self.on_event(st.id, old, new)
+                if inspect.isawaitable(result):
+                    # deliver async callbacks as tasks (keep a ref so they are
+                    # not garbage-collected mid-flight)
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        result.close()
+                        return
+                    task = loop.create_task(_log_task(result))
+                    self._bg.add(task)
+                    task.add_done_callback(self._bg.discard)
+
+    def _note_load_window(self, st: BackendState, new: State) -> None:
+        """Cold-load teacher: time idle->loaded transitions seen by probes.
+
+        The wake began somewhere between the last IDLE observation and the
+        probe that saw LOADING/LOADED, so the measurement over-estimates the
+        true load time by at most one probe interval - it never under-states
+        it. This feeds cold-load learning for wakes waypoint did not dispatch
+        itself (external client, scheduler, someone using the box directly),
+        which the proxy-side attribution cannot see.
+        """
+        now = time.monotonic()
+        if new == State.ONLINE_IDLE:
+            self._idle_at[st.id] = now
+        elif new == State.ONLINE_LOADED and self.on_cold_load:
+            t_idle = self._idle_at.pop(st.id, None)
+            # in-flight handles mean waypoint dispatched this wake itself;
+            # the proxy attributes it precisely from request timing, so skip
+            # it here rather than double-count the same event
+            if t_idle is not None and not st.active:
+                load_s = now - t_idle
+                if load_s >= MIN_WAKE_OBS_S:
+                    self.on_cold_load(st.id, round(load_s, 2))
+        elif new in (State.OFFLINE, State.UNKNOWN):
+            # a gap invalidates the wake window (restart, cable pull, ...)
+            self._idle_at.pop(st.id, None)
+
+    # ---------- config sync (engine-reported facts) ----------
+    @staticmethod
+    def _num(v):
+        """float for real numbers; None otherwise (bools are not numbers)."""
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    def _note_health(self, st: BackendState, body: dict) -> None:
+        """Ingest engine-reported facts into st.observed; config stays fallback.
+
+        Only keys the engine actually reports are recorded, so an engine that
+        exposes less simply keeps its configured values. This is how config
+        drift self-heals: swap the model or shrink the context window on a box
+        and routing follows within one probe - no config edit needed.
+        """
+        obs = st.observed
+        for key in ("model", "family", "service"):
+            v = body.get(key)
+            if isinstance(v, str) and v:
+                obs[key] = v
+        mc = self._num(body.get("max_context"))
+        if mc is not None and mc > 0:
+            obs["max_context"] = int(mc)
+        if isinstance(body.get("images"), bool):
+            obs["vision"] = body["images"]
+        if isinstance(body.get("image_generation"), bool):
+            obs["image_gen"] = body["image_generation"]
+        # idle-unload window: a directly-reported field wins; otherwise infer
+        # from the engine's own unload_after_s minus its model-load time
+        iu = self._num(body.get("idle_unload", body.get("idle_unload_s")))
+        if iu is not None and iu > 0:
+            obs["idle_unload_s"] = iu
+        else:
+            ua = self._num(body.get("unload_after_s"))
+            lt = self._num(body.get("load_time_s"))
+            if ua is not None and lt is not None and ua - lt > 0:
+                obs["idle_unload_s"] = ua - lt
+        lt = self._num(body.get("load_time_s"))
+        if lt is not None and lt > 0:
+            obs["load_time_s"] = lt
+
+    # ---------- passive signals ----------
+    def note_request_failure(self, backend_id: str, error: str) -> None:
+        """Called by the proxy when a real request fails at connect/HTTP level.
+        Connection-level failure => immediately offline (beats the probe clock)."""
+        st = self.states[backend_id]
+        st.last_error = error[:200]
+        if isinstance(error, str) and ("connect" in error.lower() or "refused" in error.lower()
+                                       or "timeout" in error.lower() or "unreachable" in error.lower()):
+            st.failures = max(st.failures, self.strikes)
+            self._set_state(st, State.OFFLINE)
+        else:
+            # server-side error (500 etc): counts as a strike; the probe
+            # (which resets failures on success) will confirm or clear it
+            st.failures += 1
+            if st.failures >= self.strikes:
+                self._set_state(st, State.OFFLINE)
+
+    def note_success(self, backend_id: str) -> None:
+        st = self.states[backend_id]
+        if st.state == State.OFFLINE:
+            st.failures = 0
+            self._set_state(st, State.ONLINE_LOADED)
+
+
+async def _log_task(coro):
+    try:
+        await coro
+    except Exception as e:  # noqa: BLE001
+        import logging
+        logging.getLogger("waypoint.backends").warning("on_event callback failed: %s", e)

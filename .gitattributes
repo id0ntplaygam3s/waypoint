@@ -1,0 +1,5 @@
+# Normalize line endings: store LF in the repo, check out LF everywhere.
+* text=auto eol=lf
+
+# Keep binaries as-is
+*.png binary

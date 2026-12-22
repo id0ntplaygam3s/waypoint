@@ -1,0 +1,409 @@
+"""Predictive router: ETA scoring + router-side dispatch queue.
+
+Core rule (mission): send each request to the machine expected to finish it
+soonest, counting queue residue, cold load, prompt processing and generation.
+
+Queue discipline (approval change 1): requests wait IN THE ROUTER, and every
+waiting request is re-evaluated whenever
+  - a slot frees (request completes or is cancelled),
+  - a machine goes on/offline or loaded/idle/loading changes,
+  - a job overruns its estimate (proxy reports it; job is re-queued, possibly
+    onto a different machine, as long as no output has started).
+Waiting is bounded by aging: a job's dispatch priority is its ETA shrunk by
+how long it has waited, so a long request cannot starve behind a stream of
+short ones (test: starvation test in tests/test_router.py).
+
+Anti-stall (found by the benchmark's queue-cap storm): a machine running a
+job that overruns its estimate (contention episodes) used to keep winning
+the sort with a stale "ready now" residue while other machines idled. Two
+guards: stale in-flight ETAs are priced by the overrun so far, and a job
+that has waited divert_wait_s behind a full best machine escapes to the
+best backend with a free slot right now.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass, field
+
+from .backends import BackendState, InFlightHandle, State
+from .config import Config
+from .stats import Learner
+
+INF = float("inf")
+
+
+@dataclass
+class Job:
+    """One client request awaiting routing + dispatch."""
+    rid: str
+    input_tokens: int
+    output_pred: float                 # predicted output tokens (router estimate)
+    needs_tools: bool = False
+    needs_vision: bool = False
+    model: str = ""                    # client-facing model name (mapped per backend at dispatch)
+    session_key: str = ""              # stickiness
+    created_at: float = field(default_factory=time.time)
+    # filled by router
+    backend_id: str | None = None
+    handle: InFlightHandle | None = None
+    avoid: set = field(default_factory=set)     # backends that already failed this job
+    sticky_preferred: str = ""
+    breakdown: dict = field(default_factory=dict)   # why this backend won
+    _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+    @property
+    def age_s(self) -> float:
+        return time.time() - self.created_at
+
+
+@dataclass
+class EtaBreakdown:
+    backend_id: str
+    total: float
+    load_wait: float = 0.0
+    queue_wait: float = 0.0
+    prefill: float = 0.0
+    decode: float = 0.0
+    cache_discount: float = 0.0
+    reason: str = ""
+
+
+class Router:
+    def __init__(self, config: Config, states: dict[str, BackendState], learner: Learner,
+                 *, aging_tau_s: float = 30.0, cache_hit_factor: float = 0.15,
+                 max_queue_wait_s: float = 120.0, divert_wait_s: float = 20.0):
+        self.config = config
+        self.states = states
+        self.learner = learner
+        self.aging_tau = aging_tau_s
+        self.cache_hit_factor = cache_hit_factor
+        self.max_queue_wait = max_queue_wait_s
+        # anti-stall escape: after waiting this long behind a full best
+        # machine, take the best machine that actually has a free slot now
+        self.divert_wait_s = divert_wait_s
+        self.waiting: list[Job] = []
+        self._lock = asyncio.Lock()
+        self.decisions: list[dict] = []        # recent routing reasons for dashboard
+        self._dec_lock = asyncio.Lock()
+
+    # ---------- estimation ----------
+    def _backend_eta(self, st: BackendState, job: Job, now: float | None = None) -> EtaBreakdown:
+        now = now or time.time()
+        b = st.backend
+        br = EtaBreakdown(backend_id=b.id, total=INF)
+
+        # capability filter
+        if not b.enabled:
+            br.reason = "disabled"
+            return br
+        if job.needs_tools and not b.tools:
+            br.reason = "no tool support"
+            return br
+        if job.needs_vision and not st.cap("vision", b.vision):
+            br.reason = "no vision"
+            return br
+        if job.model and b.client_models() and job.model not in b.client_models():
+            br.reason = f"does not serve {job.model}"
+            return br
+        ctx = st.cap("max_context", b.max_context)
+        if ctx and job.input_tokens > ctx:
+            br.reason = "context too large"
+            return br
+        if b.id in job.avoid:
+            br.reason = "avoided (already failed this request)"
+            return br
+
+        # machine state -> load wait
+        stats = self.learner.get(b.id)
+        cold = stats.cold_load_s or b.seed_cold_load_s
+        if st.state == State.OFFLINE:
+            br.reason = "offline"
+            return br
+        if st.state in (State.UNKNOWN, State.ONLINE_IDLE, State.ONLINE_LOADING):
+            # UNKNOWN = freshly added, never probed: charge the cold prior
+            # like an idle box so early jobs are not dumped onto an
+            # unverified machine before the first probe lands.
+            br.load_wait = cold
+
+        # queue residue: single/multi-slot engines process serially per slot.
+        # Each active request has a predicted finish (dispatched_at + eta).
+        slots = max(b.slots, 1)
+        if len(st.active) >= slots:
+            live = [a for a in st.active if not a.done]
+            if live:
+                # A handle whose predicted finish has ALREADY passed but whose
+                # job still runs is stale (the real fleet's contention episodes
+                # do exactly this: a job predicted at 85 tok/s crawls at 5).
+                # Pricing the stale residue as 0 would make a stuck machine
+                # look "ready now" and pile the whole queue up behind it while
+                # other machines idle; price the overrun so far instead.
+                eff = []
+                for a in live:
+                    pred_finish = a.dispatched_at + a.eta_total_s
+                    eff.append(pred_finish if pred_finish >= now
+                               else now + (now - pred_finish))
+                br.queue_wait = max(0.0, min(eff) - now)
+        elif st.state == State.ONLINE_IDLE:
+            # the waking request (if any) will occupy the slot; our load_wait covers it
+            pass
+
+        # prefill + cache discount (stickiness)
+        prefill_tps = stats.prefill_tps or b.seed_prefill_tps or 1500.0
+        br.prefill = job.input_tokens / prefill_tps
+        if job.session_key and job.sticky_preferred == b.id:
+            br.cache_discount = br.prefill * (1 - self.cache_hit_factor)
+            br.prefill *= self.cache_hit_factor
+
+        # decode
+        decode_tps = stats.decode_tps or b.seed_decode_tps or 50.0
+        out_pred = max(job.output_pred, 1)
+        br.decode = out_pred / decode_tps
+
+        br.total = br.load_wait + br.queue_wait + br.prefill + br.decode - br.cache_discount
+        parts = []
+        if br.load_wait:
+            parts.append(f"cold load {br.load_wait:.0f}s")
+        if br.queue_wait:
+            parts.append(f"queue {br.queue_wait:.1f}s")
+        if br.cache_discount >= 0.05:
+            # below ~0.05 s the saving rounds to 0.0 in the UI; claiming
+            # "cached prompt saves 0.0s" only confused readers (live-trial bug)
+            parts.append(f"cached prompt saves {br.cache_discount:.1f}s")
+        br.reason = ", ".join(parts) if parts else "ready now"
+        return br
+
+    def score_all(self, job: Job) -> list[EtaBreakdown]:
+        return [self._backend_eta(self.states[bid], job) for bid in self.states]
+
+    def best_backend(self, job: Job) -> EtaBreakdown | None:
+        cands = [br for br in self.score_all(job) if br.total < INF]
+        if not cands:
+            return None
+        return min(cands, key=lambda br: br.total)
+
+    def _best_free_slot(self, job: Job) -> EtaBreakdown | None:
+        """Best-ETA backend that has a free slot right now (divert escape)."""
+        cands = []
+        for br in self.score_all(job):
+            if br.total == INF:
+                continue
+            st = self.states[br.backend_id]
+            if len(st.active) < max(st.backend.slots, 1):
+                cands.append(br)
+        return min(cands, key=lambda br: br.total) if cands else None
+
+    # ---------- dispatch queue ----------
+    async def submit(self, job: Job) -> tuple[str, BackendState, InFlightHandle, EtaBreakdown]:
+        """Block until the job is dispatched to a backend. Returns (backend_id, state, handle, breakdown).
+
+        Raises TimeoutError if the job waits longer than max_queue_wait.
+        On cancellation (client disconnect) the job is removed from the queue
+        and any slot grabbed in a dispatch race is released.
+        """
+        async with self._lock:
+            self.waiting.append(job)
+        timer: asyncio.TimerHandle | None = None
+        try:
+            await self._pump()
+            if not job._event.is_set():
+                # Nothing dispatched us (best machine full): arm a one-shot
+                # re-evaluation so the divert escape can fire even if no
+                # other event (completion, probe, arrival) ever comes.
+                loop = asyncio.get_running_loop()
+                timer = loop.call_later(
+                    self.divert_wait_s,
+                    lambda: loop.create_task(self.on_event("divert_check")))
+            while True:
+                try:
+                    await asyncio.wait_for(job._event.wait(), timeout=self.max_queue_wait)
+                    if job.backend_id:
+                        st = self.states[job.backend_id]
+                        return job.backend_id, st, job.handle, job.breakdown
+                    raise RuntimeError("dispatch cancelled")
+                except asyncio.TimeoutError:
+                    async with self._lock:
+                        if job in self.waiting:
+                            self.waiting.remove(job)
+                    if job.backend_id and job.handle and not job.handle.done:
+                        # dispatch raced with the timeout: release the slot
+                        await self.finish(job)
+                    raise TimeoutError(f"job {job.rid} waited > {self.max_queue_wait}s in router queue")
+        except asyncio.CancelledError:
+            async with self._lock:
+                if job in self.waiting:
+                    self.waiting.remove(job)
+                elif job.backend_id and job.handle and not job.handle.done:
+                    self._detach_handle(job)
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+    def cancel(self, job: Job) -> None:
+        """Remove a job from the waiting list (proxy calls this on client disconnect)."""
+        async def _rm():
+            async with self._lock:
+                if job in self.waiting:
+                    self.waiting.remove(job)
+        try:
+            loop = asyncio.get_running_loop()
+            if loop.is_running():
+                loop.create_task(_rm())
+        except RuntimeError:
+            pass
+        job._event.set()   # unblock any waiter so it can observe cancellation
+
+    def _priority(self, job: Job) -> float:
+        """Dispatch priority: lower = sooner. ETA shrunk by age (anti-starvation):
+        a job that has waited aging_tau seconds is treated as if it were aging_tau
+        seconds faster to finish, which guarantees eventual dispatch under load."""
+        br = self.best_backend(job)
+        eta = br.total if br else INF
+        if eta == INF:
+            return INF
+        return eta / (1.0 + job.age_s / self.aging_tau)
+
+    async def _pump(self) -> None:
+        """Re-evaluate all waiting jobs and dispatch whatever fits now.
+        Called on every triggering event: completion, state change, overrun.
+
+        Walks the aging-sorted queue and dispatches the FIRST job whose best
+        backend has a free slot - it must not stop at the head: with several
+        jobs preferring the same (currently full) machine, a head-only check
+        would block jobs that could run elsewhere right now (head-of-line
+        blocking; the benchmark's queue-cap storm traced to exactly this).
+        Skipping a job whose best backend is full keeps its queue-residue ETA
+        for the next pass, so ordering stays honest; the aging term still
+        bounds how long any job can be passed over."""
+        while True:
+            dispatched = False
+            async with self._lock:
+                if not self.waiting:
+                    return
+                # sort by priority (aging-adjusted ETA)
+                self.waiting.sort(key=self._priority)
+                for idx, job in enumerate(self.waiting):
+                    br = self.best_backend(job)
+                    if br is None or br.total == INF:
+                        continue        # nobody can take this job
+                    st = self.states[br.backend_id]
+                    b = st.backend
+                    slots = max(b.slots, 1)
+                    if len(st.active) >= slots:
+                        # Best-ETA backend is full. A young job keeps its
+                        # place (the queue residue is honestly priced into
+                        # its ETA). An old one escapes to the best backend
+                        # that actually has a free slot NOW: without this,
+                        # a machine stuck on an overrun job keeps winning
+                        # the sort with a near-zero residue while other
+                        # machines idle and the queue runs to its cap.
+                        if job.age_s < self.divert_wait_s:
+                            continue
+                        alt = self._best_free_slot(job)
+                        if alt is None:
+                            continue    # nothing free anywhere; keep waiting
+                        br = alt
+                        st = self.states[br.backend_id]
+                        b = st.backend
+                        slots = max(b.slots, 1)
+                    # dispatch
+                    self.waiting.pop(idx)
+                    # decision-time picture: scores of every capable backend
+                    # as they stood when this backend was chosen
+                    alts = {x.backend_id: round(x.total, 2)
+                            for x in self.score_all(job) if x.total < INF}
+                    handle = InFlightHandle(
+                        rid=job.rid, dispatched_at=time.time(),
+                        eta_total_s=br.prefill + br.decode - br.cache_discount + br.load_wait,
+                        first_token_expected_at=time.time() + br.load_wait + br.prefill,
+                    )
+                    st.active.append(handle)
+                    st.last_busy = time.time()
+                    job.backend_id = br.backend_id
+                    job.handle = handle
+                    # scoring happens at dispatch time (the slot has just
+                    # freed), so a job that waited must lead with the wait -
+                    # the old "ready now (queued 20.0s for a slot)" read as
+                    # a contradiction next to the waited column
+                    reason = self._dispatch_reason(job, br)
+                    job.breakdown = {"eta_s": round(br.total, 2), "reason": reason,
+                                     "waited_s": round(job.age_s, 2),
+                                     "parts": self._parts(br), "scores": alts}
+                    job._event.set()
+                    dispatched = True
+                    await self._record_decision(job, br, reason=reason, alts=alts)
+                    break
+            if not dispatched:
+                return
+
+    async def on_event(self, kind: str, detail: str = "") -> None:
+        """External trigger for re-evaluation: 'slot_freed', 'state_change', 'overrun'."""
+        await self._pump()
+
+    async def finish(self, job: Job) -> None:
+        """Request finished (or cancelled after dispatch): free the slot, re-pump."""
+        if job.backend_id and job.handle:
+            st = self.states.get(job.backend_id)
+            if st is not None:
+                st.last_busy = time.time()   # engine idle timer restarts on output
+            self._detach_handle(job)
+            await self._stamp_actual(job)
+        await self.on_event("slot_freed")
+
+    async def _stamp_actual(self, job: Job) -> None:
+        """Attach the real duration to this job's decision record so the
+        dashboard can show 'actual' beside the predicted ETA. Newest
+        decision for the rid wins (an overrun re-queue appended a second)."""
+        async with self._dec_lock:
+            for d in reversed(self.decisions):
+                if d["rid"] == job.rid and "actual_s" not in d:
+                    d["actual_s"] = round(time.time() - d["ts"], 2)
+                    if job.handle.first_token_at:
+                        d["ttft_s"] = round(job.handle.first_token_at - d["ts"], 2)
+                    break
+
+    def _detach_handle(self, job: Job) -> None:
+        """Release a dispatched-but-unfinished job's slot. Tolerates the
+        backend having been hot-removed (admin DELETE) from states mid-flight:
+        a dead bookkeeping reference must never stall the dispatch queue."""
+        job.handle.done = True
+        st = self.states.get(job.backend_id)
+        if st is not None:
+            try:
+                st.active.remove(job.handle)
+            except ValueError:
+                pass
+
+    @staticmethod
+    def _dispatch_reason(job: Job, br: EtaBreakdown) -> str:
+        """Reason string as recorded at dispatch: lead with the wait (if any),
+        then what the request still faces on the box it landed on."""
+        if job.age_s < 0.05:
+            return br.reason
+        head = f"queued {job.age_s:.1f}s for a slot"
+        return f"{head}, starts now" if br.reason == "ready now" else f"{head}, then {br.reason}"
+
+    @staticmethod
+    def _parts(br: EtaBreakdown) -> dict:
+        """Numeric ETA breakdown for the dashboard (hover detail): every
+        component that sums (minus the cache saving) to eta_s."""
+        return {"load_wait_s": round(br.load_wait, 2),
+                "queue_wait_s": round(br.queue_wait, 2),
+                "prefill_s": round(br.prefill, 2),
+                "decode_s": round(br.decode, 2),
+                "cache_saves_s": round(br.cache_discount, 2)}
+
+    async def _record_decision(self, job: Job, br: EtaBreakdown, reason: str,
+                               alts: dict | None = None) -> None:
+        async with self._dec_lock:
+            self.decisions.append({
+                "ts": time.time(), "rid": job.rid, "model": job.model,
+                "backend": br.backend_id, "eta_s": round(br.total, 2),
+                "reason": reason, "waited_s": round(job.age_s, 2),
+                "parts": self._parts(br),
+                "alternatives": alts or {},
+            })
+            if len(self.decisions) > 200:
+                self.decisions = self.decisions[-200:]

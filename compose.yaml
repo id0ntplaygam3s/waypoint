@@ -1,0 +1,27 @@
+# Waypoint - predictive LLM load balancer.
+#
+# Quick start:
+#   1. cp config.example.json config.json    (edit backends + client API keys)
+#   2. put upstream engine keys in .env      (cp .env.example .env, then edit)
+#   3. docker compose up -d
+#
+# Dashboard: http://localhost:4010/    (live view is public; Admin needs the
+# password you set in config.json - see README "Admin password")
+services:
+  waypoint:
+    image: id0ntplaygam3s/waypoint:latest
+    # build from a local checkout instead:  docker compose build
+    ports:
+      - "${WP_PORT:-4010}:4010"
+    volumes:
+      - ./config.json:/data/config.json:ro
+      - wp-data:/data
+    environment:
+      # upstream engine API keys, referenced by name from config.json
+      WP_KEY_BOX1: ${WP_KEY_BOX1:-}
+      WP_KEY_BOX2: ${WP_KEY_BOX2:-}
+    command: ["python", "-m", "wp", "/data/config.json", "--db", "/data/waypoint.db"]
+    restart: unless-stopped
+
+volumes:
+  wp-data:
