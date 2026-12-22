@@ -156,8 +156,12 @@ class Router:
         prefill_tps = stats.prefill_tps or b.seed_prefill_tps or 1500.0
         br.prefill = job.input_tokens / prefill_tps
         if job.session_key and job.sticky_preferred == b.id:
+            # This box already prefilled this conversation's prefix, so most
+            # of the prefill work is skipped: cache_discount is the seconds
+            # saved (display only) and total subtracts it ONCE - see the
+            # README formula. hit_factor is the fraction of the prefill that
+            # still has to be paid (0.15 = ~85% prefix reuse assumed).
             br.cache_discount = br.prefill * (1 - self.cache_hit_factor)
-            br.prefill *= self.cache_hit_factor
 
         # decode
         decode_tps = stats.decode_tps or b.seed_decode_tps or 50.0
@@ -321,7 +325,10 @@ class Router:
                     handle = InFlightHandle(
                         rid=job.rid, dispatched_at=time.time(),
                         eta_total_s=br.prefill + br.decode - br.cache_discount + br.load_wait,
-                        first_token_expected_at=time.time() + br.load_wait + br.prefill,
+                        # TTFT faces the post-cache prefill: a sticky hit skips
+                        # most of the prefill work before the first token
+                        first_token_expected_at=time.time() + br.load_wait
+                        + br.prefill - br.cache_discount,
                     )
                     st.active.append(handle)
                     st.last_busy = time.time()

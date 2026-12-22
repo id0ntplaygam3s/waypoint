@@ -127,11 +127,34 @@ def test_sticky_cache_discount(tmp_path):
     job.session_key = "s1"
     br_plain = r._backend_eta(st, job)
     assert br_plain.prefill == pytest.approx(4.0)
+    assert br_plain.cache_discount == 0.0
     job.sticky_preferred = "a"                    # prompt cache hit
     br_hit = r._backend_eta(st, job)
-    assert br_hit.cache_discount > 0
-    assert br_hit.total < br_plain.total
-    assert br_hit.prefill == pytest.approx(4.0 * r.cache_hit_factor)
+    # breakdown stays honest: full prefill time + the seconds it saves
+    assert br_hit.prefill == pytest.approx(4.0)
+    assert br_hit.cache_discount == pytest.approx(4.0 * (1 - r.cache_hit_factor))
+    # Regression (0.3.4): the saving is subtracted exactly ONCE. The old
+    # code scaled prefill by hit_factor AND subtracted the discount,
+    # crediting 1.7x the prefill and driving totals negative on big prompts.
+    assert br_plain.total - br_hit.total == pytest.approx(br_hit.cache_discount)
+    assert br_hit.total > 0
+
+
+async def test_sticky_ttft_charges_post_cache_prefill(tmp_path):
+    """A sticky hit skips most of the prefill work, so the predicted first
+    token must arrive after the post-cache prefill (4 s - 3.4 s = 0.6 s),
+    not after the full one."""
+    a = _loaded(mk_state("a", slots=1, seed_prefill_tps=1000,
+                         seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    job = mk_job("j", out=10)
+    job.input_tokens = 4000
+    job.session_key = "s"
+    job.sticky_preferred = "a"
+    bid, _, h, _ = await r.submit(job)
+    assert bid == "a"
+    assert h.first_token_expected_at - h.dispatched_at == pytest.approx(0.6,
+                                                                        abs=0.1)
 
 
 def test_learned_speeds_override_seeds(tmp_path):
