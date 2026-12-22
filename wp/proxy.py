@@ -561,6 +561,17 @@ class Proxy:
             raise _PreOutputError(f"connect failed: {type(e).__name__}: {e}") from e
         except httpx.TimeoutException as e:
             raise _PreOutputError(f"timeout waiting upstream: {type(e).__name__}") from e
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
+            # HTTPError base class - everything the client can raise before
+            # output (UnsupportedProtocol on a gopher:// base_url,
+            # RemoteProtocolError from a responder that violates HTTP, pool
+            # errors) - plus InvalidURL, which in current httpx inherits from
+            # NEITHER (a bad port or scheme in base_url raises it before any
+            # connection). All are pre-output: fail over instead of escaping
+            # _call()/chat() as a bare 500 with the in-flight slot leaked
+            # until the reaper (~660 s).
+            raise _PreOutputError(
+                f"upstream request failed: {type(e).__name__}: {e}") from e
 
         try:
             if resp.status_code >= 500:
@@ -666,7 +677,12 @@ class Proxy:
             raise _PreOutputError(
                 f"overrun: no first token within predicted TTFT "
                 f"({deadline - t_start:.1f}s window)") from e
-        except StopAsyncIteration:
+        except StopAsyncIteration as e:
+            # bind e: this used to reference an unbound name (the other
+            # handlers' `as e` are gone by now), so every upstream that
+            # closed its SSE stream before the first generated token raised
+            # UnboundLocalError instead of _PreOutputError - no failover, a
+            # bare 500, and the in-flight handle leaked until the reaper.
             await resp.aclose()
             raise _PreOutputError("upstream closed before first token") from e
         except (httpx.HTTPError, OSError) as e:

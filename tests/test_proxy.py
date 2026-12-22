@@ -1364,3 +1364,88 @@ async def test_junk_200_body_is_relayed_but_not_learned(tmp_path):
         "a real completion after the junk one did not learn"
     await proxy.aclose()
     await old.aclose()
+
+
+async def test_upstream_closes_stream_before_first_token_fails_over(
+        fake_launcher, tmp_path):
+    """Regression (final review A/F1): `except StopAsyncIteration` referenced
+    an unbound `e` (Python deletes the exception name when a handler exits,
+    and this one had no `as e`), so EVERY upstream that closed its SSE stream
+    before the first generated token - an empty 200 body, the engine-crash /
+    model-unload race - raised UnboundLocalError instead of _PreOutputError:
+    no failover, a bare 500 to the client, and the in-flight handle leaked
+    in st.active until the reaper (~660 s) phantom-fulling the backend."""
+    a = fake_launcher(decode_tps=35)
+    st_a = mk_state("a", base_url=a.base_url + "/v1", models=[MODEL],
+                    seed_decode_tps=35)
+    st_a.state = State.ONLINE_LOADED
+    st_empty = mk_state("empty", models=[MODEL], seed_decode_tps=1000)
+    st_empty.state = State.ONLINE_LOADED     # wins the first attempt
+    states = {"empty": st_empty, "a": st_a}
+    proxy = mk_proxy(states, tmp_path, stickiness_ttl_s=900)
+    old = proxy.client
+    prefix = st_empty.backend.base_url      # intercepted before any DNS
+
+    class _Routed(httpx.AsyncBaseTransport):
+        """The 'empty' backend answers 200 SSE that ends before any line;
+        everything else goes to the real fake engines."""
+
+        def __init__(self):
+            self._fallback = httpx.AsyncHTTPTransport()
+
+        async def handle_async_request(self, request):
+            if str(request.url).startswith(prefix):
+                return httpx.Response(
+                    200, headers={"content-type": "text/event-stream"},
+                    content=b"")
+            return await self._fallback.handle_async_request(request)
+
+    proxy.client = httpx.AsyncClient(transport=_Routed(), trust_env=False,
+                                     timeout=httpx.Timeout(600.0, connect=5.0))
+    res = await asyncio.wait_for(proxy.chat(chat_body(stream=True), {}),
+                                 timeout=10.0)
+    body = await collect(res.stream) if res.stream else res.body
+    await proxy.aclose()
+    await old.aclose()
+    assert res.status_code == 200, \
+        f"closed-before-first-token returned {res.status_code} (no failover)"
+    assert res.backend_id == "a", "failover must land on the healthy backend"
+    assert b"lorem" in body
+    assert states["empty"].active == [], \
+        "the closed-stream backend leaked its in-flight handle"
+
+
+async def test_malformed_base_url_fails_over_not_bare_500(fake_launcher,
+                                                          tmp_path):
+    """Regression (final review A/F2): phase 1 caught only some httpx errors.
+    httpx.InvalidURL (bad port in base_url) inherits from NEITHER HTTPError
+    nor ValueError in current httpx - a bare Exception subclass - and
+    httpx.RemoteProtocolError / UnsupportedProtocol were outside the caught
+    set too. Each escaped _call()/chat() as a raw exception: bare 500 plus
+    the in-flight slot leaked until the reaper, degrading capacity for ~11
+    min per request. All must take the pre-output failover path to the
+    healthy backend."""
+    a = fake_launcher(decode_tps=35)
+    st_a = mk_state("a", base_url=a.base_url + "/v1", models=[MODEL],
+                    seed_decode_tps=35)
+    st_a.state = State.ONLINE_LOADED
+    st_port = mk_state("bad-port", base_url="http://127.0.0.1:notaport/v1",
+                       models=[MODEL], seed_decode_tps=1000)
+    st_port.state = State.ONLINE_LOADED
+    st_gopher = mk_state("bad-scheme", base_url="gopher://127.0.0.1/v1",
+                         models=[MODEL], seed_decode_tps=1000)
+    st_gopher.state = State.ONLINE_LOADED
+    # MAX_RETRIES = 2 => three attempts: two malformed backends fail over,
+    # the healthy one serves.
+    states = {"bad-port": st_port, "bad-scheme": st_gopher, "a": st_a}
+    proxy = mk_proxy(states, tmp_path, stickiness_ttl_s=900)
+    res = await asyncio.wait_for(proxy.chat(chat_body(stream=True), {}),
+                                 timeout=15.0)
+    body = await collect(res.stream) if res.stream else res.body
+    await proxy.aclose()
+    assert res.status_code == 200, \
+        f"malformed base_url returned {res.status_code} (no failover)"
+    assert res.backend_id == "a", "failover must land on the healthy backend"
+    assert b"lorem" in body
+    assert st_port.active == [] and st_gopher.active == [], \
+        "a malformed-URL attempt leaked its in-flight handle"

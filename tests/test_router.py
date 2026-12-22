@@ -272,6 +272,48 @@ async def test_cancelled_waiter_removed_from_queue(tmp_path):
     assert r.waiting == [], "cancelled job leaked into the waiting queue"
 
 
+async def test_cancel_after_dispatch_repumps_queue(tmp_path):
+    """Regression (final review B/F4): a task cancelled AFTER its job was
+    dispatched - i.e. inside the window between the pump setting the job's
+    event and the waiter resuming - released the slot but never re-pumped
+    (finish() is not cancellation-safe: its awaits would be cancelled too),
+    so the next waiter sat behind a FREE slot until its own divert timer.
+    A detached pump nudge must dispatch it immediately.
+
+    The window is one event-loop iteration wide, so it is pinned with a
+    gated event: dispatch proceeds normally, but the dispatch target's
+    resume from wait() is held until the test cancels it."""
+    a = _loaded(mk_state("a", slots=1))
+    r = mk_router({"a": a}, tmp_path, divert_wait_s=5.0, max_queue_wait_s=5.0)
+
+    class _HeldEvent(asyncio.Event):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def wait(self):
+            await super().wait()          # dispatch happened
+            await self.gate.wait()        # ...but hold the resume here
+
+    j1 = mk_job("j1")
+    j1._event = _HeldEvent()
+    t1 = asyncio.create_task(r.submit(j1))
+    while not j1._event.is_set():
+        await asyncio.sleep(0.01)                      # j1 dispatched
+    j2 = mk_job("j2")
+    t2 = asyncio.create_task(r.submit(j2))
+    while not r.waiting:
+        await asyncio.sleep(0.01)                      # j2 queued: slot full
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+    # the freed slot must wake j2 without any external event
+    await asyncio.wait_for(j2._event.wait(), timeout=2)
+    bid, _st, h, _bd = await asyncio.wait_for(t2, timeout=2)
+    assert bid == "a" and h is not None and not h.done
+    assert r.waiting == []
+
+
 async def test_two_slots_dispatch_in_parallel(tmp_path):
     a = _loaded(mk_state("a", slots=2, seed_decode_tps=1000))
     r = mk_router({"a": a}, tmp_path)

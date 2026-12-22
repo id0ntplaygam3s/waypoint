@@ -216,6 +216,28 @@ confirmed bugs, each reproduced before fixing):
   object, got str"); `null` for `settings`/`backends` means "unset" and
   loads the defaults, consistent with the backend auto-field policy.
   Regression: `test_hostile_top_level_config_gets_named_value_error`.
+- **An upstream that closes its SSE stream before the first token fails
+  over instead of 500ing.** The `except StopAsyncIteration` handler in
+  `_call` re-raised with `from e`, but the handler had no `as e` - Python
+  deletes the bound name on handler exit - so every early close (empty 200
+  body, engine-crash/model-unload race) raised `UnboundLocalError`: no
+  failover, a bare 500, and the in-flight handle leaked in `st.active`
+  until the reaper phantom-fulling the backend (~660 s). Regression:
+  `test_upstream_closes_stream_before_first_token_fails_over`.
+- **Malformed `base_url`s fail over instead of escaping as bare 500s.**
+  `_call` phase 1 caught only some httpx errors: `httpx.InvalidURL` (bad
+  port - in current httpx it inherits from neither `HTTPError` nor
+  `ValueError`) and `httpx.UnsupportedProtocol` (non-http scheme) escaped
+  as raw exceptions, leaking the in-flight slot until the reaper and
+  degrading capacity ~11 min per request. The clause now covers
+  `httpx.HTTPError` and `httpx.InvalidURL` as pre-output failover.
+  Regression: `test_malformed_base_url_fails_over_not_bare_500`.
+- **A cancel landing after dispatch re-pumps the queue.** Cancelling a
+  submit task inside the window between dispatch and the waiter's resume
+  released the slot but never re-pumped (finish() is not cancellation-safe
+  there), so the next waiter stalled behind a free slot until its own
+  divert timer. The handler now schedules a detached pump nudge.
+  Regression: `test_cancel_after_dispatch_repumps_queue`.
 
 ### Added (compatibility work)
 
