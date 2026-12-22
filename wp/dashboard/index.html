@@ -268,6 +268,9 @@
       <tbody><tr><td colspan="7" class="loading">loading…</td></tr></tbody>
     </table>
   </div>
+  <div id="decmore" hidden style="margin-top:8px">
+    <button id="decexpandbtn" data-tip="The table shows the newest 25 decisions; expand to see the rest of the recent log (up to 50).">Show all</button>
+  </div>
 
   <section id="admin">
   <h2>Admin <span class="hint" id="adminhint">sign in to add / edit / delete and change settings</span></h2>
@@ -598,6 +601,8 @@ function renderFleet(st) {
 // in peace is the normal case
 const expandedDec = new Set();
 let lastDecJson = "";
+const DEC_LIMIT = 25;          // newest N decisions shown until "show all"
+let decShowAll = false;
 
 function decKey(d) { return d.rid + "@" + d.ts; }
 
@@ -653,11 +658,12 @@ function detRow(d) {
 }
 
 function renderDecisions(st, force) {
-  const list = (st.decisions || []).slice().reverse();
-  const json = JSON.stringify(list);
-  const running = list.some(d => d.actual_s == null);
+  const all = (st.decisions || []).slice().reverse();   // newest first
+  const json = JSON.stringify(all);
+  const running = all.some(d => d.actual_s == null);
   if (!force && json === lastDecJson && !running) return;
   lastDecJson = json;
+  const list = decShowAll ? all : all.slice(0, DEC_LIMIT);
   const now = Date.now() / 1000;
   const rows = [];
   for (const d of list) {
@@ -677,6 +683,11 @@ function renderDecisions(st, force) {
   }
   $("decisions").querySelector("tbody").innerHTML =
     rows.join("") || `<tr><td colspan="7" class="muted">no requests routed yet</td></tr>`;
+  const more = all.length > DEC_LIMIT;
+  $("decmore").hidden = !more;
+  if (more) $("decexpandbtn").textContent = decShowAll
+    ? `Show only the newest ${DEC_LIMIT}`
+    : `Show all ${all.length} decisions`;
 }
 
 function toggleDec(tr) {
@@ -1064,6 +1075,12 @@ $("decisions").addEventListener("keydown", e => {
   const again = $("decisions").querySelector('tr.dec[data-key="' +
     key.replace(/(["\\])/g, "\\$1") + '"]');
   if (again) again.focus();
+});
+
+// decisions: cap toggle (newest DEC_LIMIT until expanded)
+$("decexpandbtn").addEventListener("click", () => {
+  decShowAll = !decShowAll;
+  renderDecisions(lastStatus, true);
 });
 
 $("resetallbtn").addEventListener("click", async () => {
