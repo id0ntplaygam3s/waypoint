@@ -130,6 +130,22 @@ class Router:
             # like an idle box so early jobs are not dumped onto an
             # unverified machine before the first probe lands.
             br.load_wait = cold
+        elif st.state == State.ONLINE_LOADED:
+            # Phantom-cold hedge (0.4.1 fix 5): the engine unloads its model
+            # after idle_unload_s without traffic, but Waypoint's state
+            # machine only learns that at the next probe - in the gap the box
+            # still reads online_loaded while really being cold. A dispatch
+            # into that gap gets a warm-TTFT promise the engine cannot keep
+            # (the load folds into the prefill window and the watchdog kills
+            # it). Charge the cold wait whenever the idle timer SHOULD have
+            # fired already: last_busy is when the engine's own timer last
+            # restarted; last_change (state transitions) covers a box never
+            # dispatched through Waypoint.
+            iu = st.eff("idle_unload_s")
+            if iu > 0:
+                last = st.last_busy if st.last_busy is not None else st.last_change
+                if now - last >= iu:
+                    br.load_wait = cold
 
         # queue residue: single/multi-slot engines process serially per slot.
         # Each active request has a predicted finish (dispatched_at + eta).

@@ -36,6 +36,10 @@ class BackendStats:
                                    # n_cold_obs above)
     n_prefill_obs: int = 0         # samples that taught prefill_tps (subset
                                    # of samples - same per-metric pattern)
+    n_len_obs: int = 0             # samples that taught the length means
+                                   # (out_tokens_mean/var, gen_tokens_mean -
+                                   # same per-metric pattern; gated on
+                                   # MIN_LENGTH_SAMPLE_TOKENS)
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -52,6 +56,23 @@ MAX_PLAUSIBLE_PREFILL_TPS = 50_000.0
 # Below this size the sample still counts (lengths, totals, cold load) but
 # teaches nothing about decode speed, so the rate EWMA skips it.
 MIN_DECODE_SAMPLE_TOKENS = 16
+
+# Same disease on the LENGTH means: Waypoint's own health probes and tiny
+# client pings complete in 1-10 tokens. Averaged into out_tokens_mean /
+# gen_tokens_mean they drag the predicted response length toward ~2, which
+# shortens every ETA the router prices (predict_output_len reads these
+# means) and makes real requests look far slower than predicted. A real
+# completion is >= this many tokens; below it the sample still counts
+# (n_samples, totals, rates) but teaches nothing about length.
+MIN_LENGTH_SAMPLE_TOKENS = 24
+
+# A prompt whose cached share is at least this fraction did essentially no
+# prefill work: the measured prompt_tokens/prefill_s is a cache-hit speed,
+# not a processing speed. Engines that report usage.prompt_tokens_details
+# .cached_tokens (verified on Strata 0.1.79, 2026-12-22 wire probe) let the
+# learner exclude these samples exactly; the MAX_PLAUSIBLE_PREFILL_TPS cap
+# stays as the fallback for engines that report nothing.
+CACHED_PREFILL_SKIP_RATIO = 0.5
 
 
 class Learner:
@@ -106,6 +127,18 @@ class Learner:
                                 "n_prefill_obs INTEGER DEFAULT 0")
                 self.db.execute("UPDATE stats SET n_prefill_obs = "
                                 "CASE WHEN prefill_tps > 0 THEN n ELSE 0 END")
+            # migration: same per-metric treatment for the length means. Rows
+            # that never learned a length (both means still 0 - e.g. only
+            # sub-floor traffic) start from scratch; rows that did sit at
+            # their sample-count position (the means absorbed every sample,
+            # sub-floor ones included - history cannot be reconstructed, but
+            # the position is closer to truth than 0).
+            if "n_len_obs" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_len_obs INTEGER DEFAULT 0")
+                self.db.execute("UPDATE stats SET n_len_obs = "
+                                "CASE WHEN out_mean > 0 OR gen_mean > 0 "
+                                "THEN n ELSE 0 END")
             self.db.execute("COMMIT")
         except BaseException:
             try:
@@ -119,7 +152,7 @@ class Learner:
         for row in self.db.execute("SELECT backend_id, decode_tps, prefill_tps, cold_load_s, "
                                    "out_mean, out_var, n, last_seen, total_requests, "
                                    "total_tokens_out, n_cold_obs, gen_mean, "
-                                   "n_decode_obs, n_prefill_obs FROM stats"):
+                                   "n_decode_obs, n_prefill_obs, n_len_obs FROM stats"):
             # NULL columns (hand-edited rows, partially migrated files) become
             # the dataclass defaults - not None. A single None left in the
             # stats crashes every later EWMA with TypeError and takes each
@@ -148,7 +181,8 @@ class Learner:
                        prefill_s: float, decode_s: float, cold_load_s: float | None = None,
                        seed_decode_tps: float = 0.0, seed_prefill_tps: float = 0.0,
                        seed_cold_load_s: float = 0.0,
-                       visible_tokens: int | None = None) -> None:
+                       visible_tokens: int | None = None,
+                       cached_tokens: int | None = None) -> None:
         """Record a completed request. cold_load_s=None means the model was already loaded.
         seed_* are the config priors for this backend (0 = no prior).
 
@@ -158,15 +192,23 @@ class Learner:
         The split keeps thinking-model traffic from corrupting the learner:
         decode_tps counts every generated token (reasoning time is generation,
         not prefill), out_tokens_mean stays on the visible scale, and
-        gen_tokens_mean - the ETA scale - tracks the total."""
+        gen_tokens_mean - the ETA scale - tracks the total.
+
+        cached_tokens is the engine-reported prompt-cache hit (usage.
+        prompt_tokens_details.cached_tokens; None when unreported). A
+        cache-dominated sample measured almost no prefill work, so its
+        rate is excluded from prefill_tps - it teaches nothing about
+        processing speed and inflates it when averaged in."""
         st = self.get(backend_id)
         st.n_samples += 1
         st.total_requests += 1
         st.total_tokens_out += output_tokens
         st.last_seen = time.time()
-        n_prior = st.n_samples - 1
         vis = output_tokens if visible_tokens is None else max(visible_tokens, 0)
-        if prefill_s > 0 and prompt_tokens > 0:
+        cache_dominated = (
+            cached_tokens is not None and prompt_tokens > 0
+            and cached_tokens >= CACHED_PREFILL_SKIP_RATIO * prompt_tokens)
+        if prefill_s > 0 and prompt_tokens > 0 and not cache_dominated:
             rate = prompt_tokens / prefill_s
             if rate <= MAX_PLAUSIBLE_PREFILL_TPS:
                 # per-metric counter (like n_decode_obs): plausibility-gated
@@ -195,13 +237,52 @@ class Learner:
             st.cold_load_s = self._ewma(st.cold_load_s, cold_load_s,
                                         st.n_cold_obs, seed_cold_load_s)
             st.n_cold_obs += 1
-        if vis > 0:
+        # Length means are gated like the decode rate: probe-sized completions
+        # (1-10 tokens) would drag the predicted length - and with it every
+        # ETA - toward noise. The per-metric counter keeps the "first
+        # observation" slot free for the first REAL completion, exactly the
+        # n_decode_obs pattern above.
+        length_ok = output_tokens >= MIN_LENGTH_SAMPLE_TOKENS
+        if length_ok and vis > 0:
             delta = vis - st.out_tokens_mean
-            st.out_tokens_mean = self._ewma(st.out_tokens_mean, vis, n_prior)
-            st.out_tokens_var = self._ewma(st.out_tokens_var, delta * delta, n_prior)
-        if output_tokens > 0:
-            st.gen_tokens_mean = self._ewma(st.gen_tokens_mean, output_tokens, n_prior)
+            st.out_tokens_mean = self._ewma(st.out_tokens_mean, vis, st.n_len_obs)
+            st.out_tokens_var = self._ewma(st.out_tokens_var, delta * delta,
+                                           st.n_len_obs)
+        if length_ok and output_tokens > 0:
+            st.gen_tokens_mean = self._ewma(st.gen_tokens_mean, output_tokens,
+                                            st.n_len_obs)
+        if length_ok and (vis > 0 or output_tokens > 0):
+            st.n_len_obs += 1
         self._persist(backend_id)
+
+    def record_overrun(self, backend_id: str, prompt_tokens: int,
+                       window_s: float) -> None:
+        """Teach from a watchdog kill: the TTFT deadline passed with no first
+        token, so this backend is BOUNDED FROM ABOVE on prefill speed.
+
+        The request did not process `prompt_tokens` within `window_s`, so its
+        true uncached rate is at most prompt_tokens / window_s - and that
+        bound is itself conservative (the window includes the grace slack and
+        possibly a load wait, and the engine may have been seconds from done).
+        Two guards keep the correction safe:
+          - pull DOWN only, and only toward the bound: an estimate already
+            below it is left alone (a kill says nothing about a machine the
+            router already believes is slow), and the bound is never allowed
+            to SEED an estimate - a backend with no learned rate keeps its
+            config prior untouched instead of believing a censored number;
+          - the proxy only calls this for warm dispatches (an idle backend's
+            kill conflates cold load with prefill) - see wp/proxy.py.
+        Repeated kills on the same prompt compound: each moves the EWMA a
+        step toward its bound, which is exactly the retry-storm escape the
+        live 0.4.0 fleet needed (s2: learned 1505 tok/s vs a true ~500)."""
+        if prompt_tokens <= 0 or window_s <= 0:
+            return
+        st = self.get(backend_id)
+        bound = prompt_tokens / window_s
+        if st.prefill_tps > 0 and bound < st.prefill_tps:
+            st.prefill_tps = max((1 - self.alpha) * st.prefill_tps
+                                 + self.alpha * bound, 1.0)
+            self._persist(backend_id)
 
     def record_load(self, backend_id: str, load_s: float,
                     seed_cold_load_s: float = 0.0) -> None:
@@ -232,12 +313,12 @@ class Learner:
     def _persist(self, backend_id: str) -> None:
         st = self.get(backend_id)
         self.db.execute(
-            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
              st.out_tokens_mean, st.out_tokens_var, st.n_samples,
              st.total_requests, st.total_tokens_out, st.last_seen,
              st.n_cold_obs, st.gen_tokens_mean, st.n_decode_obs,
-             st.n_prefill_obs))
+             st.n_prefill_obs, st.n_len_obs))
         self.db.commit()
 
     def snapshot(self) -> dict[str, dict]:
