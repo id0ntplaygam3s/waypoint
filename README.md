@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
-![version](https://img.shields.io/badge/version-0.4.1-blue)
+![version](https://img.shields.io/badge/version-0.4.2-blue)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)
@@ -13,6 +13,7 @@
 
 - [The problem](#the-problem)
 - [How it works](#how-it-works)
+- [Slow is not dead](#slow-is-not-dead)
 - [Features](#features)
 - [Use cases](#use-cases)
 - [How this compares](#how-this-compares)
@@ -85,7 +86,7 @@ Every decision is logged with its full breakdown (queue / cold load /
 prefill / generation), the alternatives considered, and the measured actual
 duration — the dashboard shows predicted vs actual side by side.
 
-### Slow is not dead
+## Slow is not dead
 
 A box that is thermal-throttling, overloaded, or simply slower than its
 config claims never turns into errors: it gets **priced slower**, and the
