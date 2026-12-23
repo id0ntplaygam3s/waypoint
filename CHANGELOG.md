@@ -3,6 +3,50 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.4.2 — 2026-12-23
+
+### Fixed
+
+- **Prefill rates measured from uncached work only.** The 0.4.1 cache
+  guard skipped samples at ≥ 50% prompt-cache reuse; under cache-heavy
+  agent traffic that skipped *every* completion, freezing learned rates
+  at zero while the router priced TTFT windows off optimistic config
+  seeds — the live cancel storm (60 watchdog kills in ~42 minutes,
+  client-visible 502s, manual stats reset the only escape). Rates now
+  divide uncached tokens (`prompt − cached`) by prefill time, with a
+  32-token sample floor that neither contaminates the estimate nor
+  consumes the first-observation slot; `cached_tokens = null` keeps the
+  full-prompt behavior. The plausibility cap is unchanged.
+- **Kill-streak escalation (storm-breaker).** A watchdog kill corrects
+  the learned rate harder the more consecutive kills there are: the
+  first is a gentle EWMA step toward the censored bound, the second (no
+  completion between) pulls fully onto it. Any completed request resets
+  the streak, so a healthy machine is never punished twice for one bad
+  window. Idle-dispatch kills still never feed the learner (cold load
+  conflates with prefill) — warm dispatches only, as before.
+- **Censored seeding of unlearned estimates.** The pull-down gate
+  (`prefill_tps > 0`) left kills powerless on a box that had never
+  learned a rate: the router kept pricing it off the config seed, every
+  retry reused the same too-short window, and only a manual reset broke
+  the loop. At the escalation point the bound now seeds the estimate
+  outright (`max(bound, 1.0)`) and spends the first-observation slot, so
+  the next completion blends toward the measurement instead of back
+  toward the falsified seed. A single kill still never seeds — weak
+  evidence. Estimates now heal from traffic alone; the dashboard reset
+  is a nudge, never a requirement.
+- **Tokenizer-ratio window scaling.** Engines report `prompt_tokens`
+  that can diverge from the chars/4 proxy by several times on agent
+  traffic, pricing windows off a fiction. The router now learns an EWMA
+  ratio of reported tokens to proxy estimate (range-gated to
+  [0.25, 8], 32-token floor, neutral fallback) and scales predicted
+  prefill windows and overrun bounds by it.
+
+### Added
+
+- README: a "Slow is not dead" section documenting the self-healing
+  behavior — completions teach, kills correct, no manual reset needed —
+  including the honest cold-start residual.
+
 ## 0.4.1 — 2026-12-22
 
 ### Fixed
