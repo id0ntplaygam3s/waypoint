@@ -22,7 +22,9 @@ import os
 import secrets
 import time
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
+import httpx
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route, Mount
@@ -32,6 +34,7 @@ from . import __version__
 from .backends import BackendState, Prober
 from .config import AUTO_FIELDS, Backend, Config, _coerce_field
 from .discovery import Detected, Discoverer
+from .events import EventLog
 from .proxy import Proxy
 from .router import Router
 from .stats import Learner
@@ -145,6 +148,9 @@ class App:
         self.proxy = Proxy(config, self.states, self.router, self.learner,
                            prober=self.prober)
         self.sessions: dict[str, float] = {}     # token -> expiry
+        # operational event ring for the dashboard (0.6.0): state
+        # transitions + admin config changes. Runtime-only, secret-free.
+        self.events = EventLog()
         self.app = self._build_app()
 
     def _new_state(self, b: Backend) -> BackendState:
@@ -159,6 +165,12 @@ class App:
 
     async def _on_state_change(self, backend_id: str, old, new) -> None:
         log.info("backend %s: %s -> %s", backend_id, old, new)
+        # events table feed (0.6.0): every transition - sleep/wake,
+        # offline/online, enabled/disabled - lands here through the
+        # prober's _set_state hook. State NAMES only: never probe error
+        # text (it can carry URLs or engine details) into the public log.
+        self.events.add("state", f"{old.value} → {new.value}",
+                        backend=backend_id, frm=old.value, to=new.value)
         await self.router.on_event("state_change", f"{backend_id}:{new}")
 
     def _on_cold_load(self, backend_id: str, load_s: float) -> None:
@@ -335,14 +347,55 @@ class App:
         """Public read-only dashboard data: everything the page shows before
         anyone signs in. All key material is stripped; every mutation stays
         behind /admin/api (session + CSRF when login_required, open when
-        not - settings.login_required rides along so the page can adapt)."""
+        not - settings.login_required rides along so the page can adapt).
+
+        0.6.0 split: this endpoint is the LOGGED-OUT feed. It carries the
+        same fields main did (settings, stats, queued, backend list) plus
+        the aggregate window data (kpis, sparks, state-only events, the
+        decision ring with its public stamps). Admin-only detail - backend
+        URLs, config/stats events, the per-request observation ring - moved
+        to GET /admin/api/dashboard, which follows the same policy: gated
+        when login_required, open otherwise."""
         cfg = self.config
         return JSONResponse({
             "settings": self._settings_public(),
             "stats": self.learner.snapshot(),
             "queued": len(self.router.waiting),
-            "backend_list": [_backend_dict(b, public=True, st=self.states.get(b.id))
+            # public backend rows carry no URLs: an admin-only field now
+            "backend_list": [
+                {k: v for k, v in
+                 _backend_dict(b, public=True, st=self.states.get(b.id)).items()
+                 if k not in ("base_url", "health_url")}
+                for b in cfg.backends],
+            # 0.6.0 dashboard window data - all runtime-only, all secret-free:
+            # KPI tiles over the last 5 min, per-backend decode sparklines
+            # for the last hour, the STATE slice of the event ring (sleep /
+            # wake / offline / online / enabled / disabled - operational
+            # facts, public on main via /_status) and the decision ring with
+            # its stamps (the routing tab filters/sorts client-side;
+            # /_status keeps its minimal 50-row slice for liveness probes).
+            "kpis": self.router.kpi_window(300.0),
+            "sparks": self.router.decode_sparks(3600.0, 60),
+            "events": [e for e in self.events.recent(100)
+                       if e["kind"] == "state"],
+            "decisions": self.router.decisions[-200:],
+        })
+
+    async def admin_dashboard(self, request):
+        """Companion to /_view: the admin-only slice the dashboard merges in
+        when it may show private detail (a session exists, or open mode).
+        Read-only; the policy gate lives in admin_api() - 401 for logged-out
+        callers when login_required, 403 on forged mutations without CSRF."""
+        cfg = self.config
+        return JSONResponse({
+            "backend_list": [_backend_dict(b, public=False,
+                                           st=self.states.get(b.id))
                              for b in cfg.backends],
+            "events": self.events.recent(100),
+            # terminal outcomes ride next to the decisions: the routing
+            # table joins them by request id (per-request token counts and
+            # decode windows - admin-only detail)
+            "observations": list(self.router.observations)[-200:],
         })
 
     def _settings_public(self) -> dict:
@@ -429,6 +482,8 @@ class App:
 
     async def _admin_route(self, request, path: str):
         cfg = self.config
+        if path == "dashboard" and request.method == "GET":
+            return await self.admin_dashboard(request)
         if path == "overview":
             return JSONResponse({
                 "settings": self._settings_public(),
@@ -465,6 +520,7 @@ class App:
             self.prober.wake()   # probe the new backend now, not after a slow deadline
             self.discoverer.wake()
             cfg.save(self._config_path)
+            self.events.add("config", f"backend added: {b.id}", backend=b.id)
             return JSONResponse({"ok": True, "id": b.id})
         if path.startswith("backends/") and request.method in ("PATCH", "DELETE"):
             bid = path.split("/", 1)[1]
@@ -484,6 +540,7 @@ class App:
                     return JSONResponse(
                         {"error": "backend id cannot be changed (delete and re-add)"},
                         status_code=400)
+                changed_fields: set = set()
                 # validate EVERY value before applying any: a half-applied
                 # PATCH would leave memory diverged from the saved file
                 try:
@@ -514,8 +571,20 @@ class App:
                             b.set_manual(k, v)
                     elif v is not None:
                         b.set_manual(k, v)   # manual-only field: remember the pin
+                    if k in Backend.__dataclass_fields__ and k != "id":
+                        changed_fields.add(k)
             cfg.save(self._config_path)
             self.discoverer.wake()
+            # events table feed (0.6.0): FIELD NAMES only - a value could
+            # be an api_key or any other secret the form carries.
+            if request.method == "DELETE":
+                self.events.add("config", f"backend deleted: {bid}", backend=bid)
+            else:
+                self.events.add(
+                    "config",
+                    f"backend edited: {bid} "
+                    f"({', '.join(sorted(changed_fields)) or 'no fields changed'})",
+                    backend=bid)
             return JSONResponse({"ok": True})
         if path == "settings" and request.method == "PATCH":
             data = _as_obj(await request.json())
@@ -534,6 +603,9 @@ class App:
             for k, v in staged.items():
                 setattr(cfg.settings, k, v)
             cfg.save(self._config_path)
+            self.events.add(
+                "config",
+                f"settings changed ({', '.join(sorted(staged)) or 'no fields'})")
             return JSONResponse({"ok": True})
         if path == "password" and request.method == "POST":
             data = _as_obj(await request.json())
@@ -560,13 +632,64 @@ class App:
         if path == "stats/reset" and request.method == "POST":
             n = self.learner.reset_all()
             log.info("admin reset learned stats for all backends (%d rows)", n)
+            self.events.add("stats", f"learned stats reset for all backends ({n} rows)")
             return JSONResponse({"ok": True, "reset": n})
         if path.startswith("stats/") and request.method == "DELETE":
             # the backend may no longer be in config (machine removed before
             # purge-on-delete existed): drop learned rows regardless
             bid = path.split("/", 1)[1]
+            self.events.add("stats", f"learned stats reset: {bid}", backend=bid)
             return JSONResponse({"ok": True, "had_stats": self.learner.reset(bid)})
+        if path == "test-connection" and request.method == "POST":
+            return await self._test_connection(request)
         return JSONResponse({"error": "unknown admin route"}, status_code=404)
+
+    async def _test_connection(self, request):
+        """Admin-only "Test connection" for the backend add/edit dialog
+        (0.6.0): one GET of the engine's /health, short timeout, NO state
+        change - the prober keeps owning all routing-relevant state. Auth +
+        CSRF are enforced by the admin_api wrapper. An admin who can reach
+        this endpoint can already point the prober at any URL by adding a
+        backend, so this adds no new reach; the scheme check just keeps a
+        typo from burning the timeout on a non-HTTP URL."""
+        data = _as_obj(await request.json())
+        base_url = data.get("base_url")
+        if not isinstance(base_url, str) or not base_url.strip():
+            return JSONResponse({"error": "base_url is required"}, status_code=400)
+        health_url = data.get("health_url")
+        # same derivation the prober uses (Backend.effective_health_url):
+        # an explicit health_url wins, else strip a trailing /v1 and append
+        # /health at the host root.
+        try:
+            b = Backend(id="_test_connection", name="_test_connection",
+                        base_url=base_url.strip(),
+                        health_url=(health_url.strip()
+                                    if isinstance(health_url, str)
+                                    and health_url.strip() else ""))
+            url = b.effective_health_url()
+        except (TypeError, ValueError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return JSONResponse({"error": "base_url must be an http(s) URL"},
+                                status_code=400)
+        t0 = time.time()
+        try:
+            # trust_env=False: LAN-direct like every other outbound client
+            # here (prober, proxy, thermal) - never via ambient proxies
+            async with httpx.AsyncClient(timeout=3.0, follow_redirects=False,
+                                         trust_env=False) as client:
+                resp = await client.get(url)
+            return JSONResponse({"ok": resp.is_success,
+                                 "status_code": resp.status_code,
+                                 "latency_ms": round((time.time() - t0) * 1000),
+                                 "detail": f"HTTP {resp.status_code}"})
+        except (httpx.HTTPError, OSError, httpx.InvalidURL) as e:
+            # InvalidURL is a ValueError subclass, not HTTPError: a typo'd
+            # port in the form field must answer ok=false, never a 500
+            return JSONResponse({"ok": False, "status_code": None,
+                                 "latency_ms": round((time.time() - t0) * 1000),
+                                 "detail": f"{type(e).__name__}: {e}"})
 
     async def dashboard(self, _request):
         idx = os.path.join(DASHBOARD_DIR, "index.html")

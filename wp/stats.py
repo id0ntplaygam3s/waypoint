@@ -666,6 +666,13 @@ class Learner:
                       "kill_streak": s.kill_streak,
                       "n_samples": s.n_samples,
                       "total_requests": s.total_requests,
+                      # per-metric evidence counts (0.6.0 dashboard): how
+                      # many samples actually taught each rate, so the
+                      # Learned-stats table can tag a value as seed (no
+                      # observations yet) vs learned.
+                      "n_decode_obs": s.n_decode_obs,
+                      "n_prefill_obs": s.n_prefill_obs,
+                      "n_cold_obs": s.n_cold_obs,
                       # cache-evidence diagnostics (0.5.0): hit probability
                       # with its evidence count (confidence), and the learned
                       # uncached fraction the router's sticky credit shrinks

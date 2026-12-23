@@ -3,6 +3,93 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.0 — 2026-12-23
+
+Full UI/UX overhaul of the dashboard. Presentation layer only — routing,
+ETA maths, the learner, probing, the `/v1/*` API, auth/sessions, the config
+schema and the listen port are untouched. Still a single HTML file: no CDN,
+no external fonts, no build step, no new dependencies; charts are inline
+SVG. System fonts, 14px body, dark palette; colour is always paired with a
+text label or icon.
+
+### Added
+
+- **Five-tab dashboard** with hash-based navigation (survives reload):
+  Overview and Routing are public; Backends, Learned stats and Settings sit
+  behind the admin sign-in — visitors see a sign-in prompt inside the tab.
+  Shared top bar on every screen: version + queue state, tabs with an
+  active underline, live indicator, admin user menu (sign in / change
+  password / sign out).
+- **Overview** — eight KPI tiles over a 5-minute window (requests/min,
+  p50 and p95 actual duration, tokens/s, actual÷ETA ratio, cache-hit rate,
+  queue depth, error rate); one card per backend with a state chip, a
+  reason line, a facts grid (slots, decode speed, latency, GPU temp, cold
+  load, last request — util-VRAM renders an empty state, no engine reports
+  it yet) and a last-hour decode sparkline; an event log (state
+  transitions such as sleep/wake and offline/online, backend and settings
+  changes, learned-stats resets).
+- **Routing tab** — filterable decision table (backend, model, outcome,
+  request-id search) with predicted vs actual run side by side (predicted
+  excludes queue wait), an amber badge when the prediction was more than
+  20% off, and per-row expandable panels: the ETA breakdown as a stacked
+  bar, the alternatives considered, and shadow strategies (empty state
+  until the router grows a shadow simulation — the field is config-only
+  today). The table shows the first 8 rows of the current sort with a
+  "Show all N decisions" toggle; shed rows render with their retry-after.
+- **Backends admin table** — full-width list (id + name, base URL with the
+  engine-reported model underneath, state chip including grey Disabled,
+  active jobs, failures, slots), Edit button and a ⋯ menu whose Delete
+  confirmation names the backend. Add/edit dialog: inline validation, a
+  **Test connection** button (3 s probe, no state change), auto-field
+  toggles with the 0.3.5 divergence warning and reset-all-to-auto, and a
+  blank key field meaning "keep existing".
+- **Learned stats tab** — per-backend decode/prefill speeds, cold load,
+  average output tokens (plus the ETA length prediction when it differs
+  from the average), cache-miss rate and sample counts with confidence
+  dots; every value is tagged `seed` until learned from traffic. Danger
+  zone to forget learned stats — per backend or all, behind a typed
+  `DELETE` confirmation; config seeds take over immediately.
+- **Settings tab** — live settings on the left (default model, reorderable
+  best order with an "empty: quality scores decide" hint, shadow
+  strategies, extra strategies) with an unsaved-changes badge, next to a
+  read-only startup-settings panel marked "restart required" (listen
+  port, client keys hidden, admin password set, queue deadline,
+  stickiness TTL, probe pace, request timeout).
+- **New additive, read-only server surfaces** — nothing is persisted; all
+  history lives in in-memory ring buffers and every payload is redacted of
+  key material. `/_view` is the logged-out feed: the KPI window (5 min),
+  per-backend decode sparklines (1 h in 60 buckets), the state slice of the
+  event ring (sleep/wake, offline/online, enabled/disabled) and the last
+  200 decisions with their public stamps. The admin-only detail — backend
+  URLs, the full event ring (config and stats events included) and the
+  per-request observation ring — sits in a new `GET /admin/api/dashboard`,
+  which follows the 0.5.3 `login_required` policy: open mode (default)
+  serves it to anyone who can reach the page, locked mode demands a
+  session. The dashboard chrome adapts the same way — open mode shows the
+  admin tabs without a sign-in wall it would not enforce. New admin route
+  `POST /admin/api/test-connection` (locked mode: 401 logged out, 403
+  without the CSRF header); `POST /admin/api/stats/reset` and
+  `DELETE /admin/api/stats/<id>` already existed on main and keep their
+  existing gate. `/_status` keeps its minimal shape for liveness probes.
+
+### Changed
+
+- Dashboard auto-refresh (2.5 s poll) no longer moves scroll, steals
+  focus, collapses expanded rows or wipes unsaved settings edits; a
+  lost-connection banner marks stale data instead of blanking panels.
+  Loading, empty and error states on every table; keyboard focus is
+  visible; reduced-motion is respected; tables scroll in their own boxes
+  and stack on phones.
+- `README.md`: dashboard claims verified against the new UI, version
+  badge bumped, hero screenshot replaced with a real capture.
+
+### Tests
+
+- `tests/test_dashboard_data.py` (12 tests): the observation ring, KPI
+  window, sparklines and event ring, and `/_view` redaction; the admin
+  test-connection route; the stats-reset routes are asserted in
+  `test_server.py`. Suite: 294 tests.
+
 ## 0.5.3 — 2026-12-23
 
 The admin gate becomes a policy instead of a fixed rule. The dashboard and
