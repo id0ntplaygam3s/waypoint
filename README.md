@@ -609,11 +609,9 @@ Optional benchmarks (both self-contained, simulated fleets):
 - `scripts/bench_overhead.py` — per-request overhead of routing through
   Waypoint vs direct.
 
-Releases are cut from `main` by hand (Actions → **release** → Run
-workflow): the workflow tags, builds the Docker image, pushes it to Docker
-Hub and creates the GitHub Release — see
-[CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release). Merges to `main`
-only build-verify the image; `latest` always points at a cut release.
+Releases are cut by the maintainers via GitHub Actions (tag, Docker image,
+GitHub Release); merges to `main` only build-verify the image, so `:latest`
+always points at a deliberately cut release.
 
 ## Contributing
 
