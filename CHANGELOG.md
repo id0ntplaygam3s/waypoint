@@ -3,6 +3,36 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.5.3 — 2026-12-23
+
+The admin gate becomes a policy instead of a fixed rule. The dashboard and
+its `/admin` API used to demand a signed-in session for every edit — the
+right default for a router exposed past the LAN, but heavy for a home-lab
+gateway where the network itself is the trust boundary, and it blocked the
+common "open the dashboard, tweak a backend, carry on" flow. The gate is
+now a setting: open by default, password on request.
+
+### Added
+
+- **`login_required` setting (default `false`).** `false`: the `/admin`
+  API is open — anyone who can reach the page reads AND edits without a
+  session or CSRF token. `true`: the pre-existing rule (session required,
+  CSRF guards mutations). Signed-in browsers keep the CSRF guarantee in
+  both modes; the password panel keeps its own current-password guard;
+  `/v1/*` client keys are unaffected either way. The dashboard adapts its
+  chrome from the setting (the flag rides along on every feed), so an open
+  deploy never shows a login wall it would not enforce.
+- **`WP_LOGIN_REQUIRED` env override** for the compose surface: env wins
+  over `config.json`, and a typo'd value refuses to start rather than
+  guess the policy. `config.example.json`, `compose.yaml` and
+  `.env.example` document the flag.
+
+### Tests
+
+- Config parsing (env precedence, bad-value refusal) and wire-level admin
+  gating in both modes. Suite: 285 tests, green in CI on the merged
+  commit.
+
 ## 0.5.2 — 2026-12-23
 
 Follow-up hardening after 0.5.1, driven by a retry-path proof run and a
