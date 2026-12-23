@@ -756,6 +756,18 @@ class Proxy:
             await resp.aclose()
             # status line arrived (pre-output) => safe failover
             raise _PreOutputError(f"{type(e).__name__}: {e}") from e
+        except asyncio.CancelledError:
+            # client disconnect while we hold an open upstream response
+            # (non-stream aread(), or the dispatch->first-token window):
+            # close it so the backend sees the TCP close and stops
+            # generating instead of running a full answer for a dead
+            # client. Best-effort - a failed close must not mask the
+            # cancellation. (chat()'s handler then frees the slot.)
+            try:
+                await resp.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     async def _stream(self, resp, st: BackendState, job: Job, handle: InFlightHandle,
                       t_start: float, skey: str, was_idle: bool) -> ProxyResult:
@@ -815,6 +827,17 @@ class Proxy:
         except (httpx.HTTPError, OSError) as e:
             await resp.aclose()
             raise _PreOutputError(f"{type(e).__name__}: {e}") from e
+        except asyncio.CancelledError:
+            # client disconnect during the TTFT wait (phase 1): the upstream
+            # is mid-generation for a client that is already gone. Close the
+            # response so the backend stops instead of finishing a full
+            # answer nobody will read. Best-effort close, then propagate -
+            # chat()'s handler frees the slot and stamps the decision.
+            try:
+                await resp.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
         content_chunks = 0
         reasoning_chunks = 0

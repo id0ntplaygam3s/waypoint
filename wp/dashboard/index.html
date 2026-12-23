@@ -211,6 +211,11 @@
   .fact { border-style: dashed; background: color-mix(in srgb, var(--bg2) 70%, var(--bg)); }
 
   /* ---------- decisions: expandable rows ---------- */
+  /* queue-shed rows (0.5.2): refused with 429, never routed - amber
+     accent marks them as "queue decision" against the routing rows */
+  tr.shed-row td:first-child { border-left: 2px solid var(--amber); }
+  .shed-tag { color: var(--amber); font-size: 11px; text-transform: uppercase;
+         letter-spacing: .6px; }
   tr.dec { cursor: pointer; }
   tr.dec:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   tr.dec td:first-child { white-space: nowrap; }
@@ -712,13 +717,31 @@ function detRow(d) {
 function renderDecisions(st, force) {
   const all = (st.decisions || []).slice().reverse();   // newest first
   const json = JSON.stringify(all);
-  const running = all.some(d => d.actual_s == null);
+  // shed rows never carry actual_s (they were refused, not run) - they must
+  // not count as "still running", or the change-guard below would never fire
+  const running = all.some(d => d.actual_s == null && !d.shed);
   if (!force && json === lastDecJson && !running) return;
   lastDecJson = json;
   const list = decShowAll ? all : all.slice(0, DEC_LIMIT);
   const now = Date.now() / 1000;
   const rows = [];
   for (const d of list) {
+    // Queue shed (0.5.2): a request the queue REFUSED with 429 +
+    // Retry-After before any backend saw it. No ETA breakdown exists, so
+    // the row is not expandable - and it deliberately lacks class "dec"
+    // (the click/keyboard handlers key off that class) and data-key.
+    if (d.shed) {
+      rows.push(
+        `<tr class="shed-row" data-tip="Queue shed: the waiter gave up before a slot freed - the client got 429 + Retry-After, no backend was touched.">` +
+        `<td class="muted">${ago(d.ts)}</td>` +
+        `<td>${esc(d.model)}</td>` +
+        `<td><b class="shed-tag" data-tip="Shed kind: deadline = the adaptive wait deadline passed; stall = the fleet showed no progress.">${esc(d.shed_kind)}</b></td>` +
+        `<td class="num">—</td>` +
+        `<td class="num muted">retry after ${fmtDur(d.retry_after_s)}</td>` +
+        `<td class="wrap muted">${esc(d.reason)}</td>` +
+        `<td></td></tr>`);
+      continue;
+    }
     const key = decKey(d);
     const open = expandedDec.has(key);
     let actual;
