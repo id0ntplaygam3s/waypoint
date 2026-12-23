@@ -273,3 +273,41 @@ def test_hostile_top_level_config_gets_named_value_error():
     cfg = Config.from_dict({"settings": None, "backends": None})
     assert cfg.settings.listen_port == 4010
     assert cfg.backends == []
+
+
+# ---------- login_required (open admin by default) ----------
+
+def test_login_required_defaults_false():
+    """The requested default: no parameter set => edits need no password."""
+    assert Settings().login_required is False
+    cfg = Config.from_dict({"settings": {}})
+    assert cfg.settings.login_required is False
+    # a hand-edited file may carry the string forms like any other bool
+    assert Config.from_dict(
+        {"settings": {"login_required": "true"}}).settings.login_required is True
+    assert Config.from_dict(
+        {"settings": {"login_required": "false"}}).settings.login_required is False
+
+
+def test_login_required_env_override(monkeypatch):
+    """WP_LOGIN_REQUIRED (compose surface) wins over config.json; empty
+    means unset; a typo'd value refuses to start instead of guessing."""
+    monkeypatch.delenv("WP_LOGIN_REQUIRED", raising=False)
+    cfg = Config.from_dict({"settings": {"login_required": True}})
+    assert cfg.apply_env_overrides() is None          # env silent: file stands
+    assert cfg.settings.login_required is True
+
+    monkeypatch.setenv("WP_LOGIN_REQUIRED", "false")
+    note = cfg.apply_env_overrides()
+    assert cfg.settings.login_required is False      # env wins over the file
+    assert "not required" in note
+
+    for val, want in (("1", True), ("TRUE", True), ("yes", True), ("on", True),
+                      ("0", False), ("no", False), ("off", False), ("", False)):
+        monkeypatch.setenv("WP_LOGIN_REQUIRED", val)
+        cfg.apply_env_overrides()
+        assert cfg.settings.login_required is want, val
+
+    monkeypatch.setenv("WP_LOGIN_REQUIRED", "maybe")
+    with pytest.raises(ValueError, match="WP_LOGIN_REQUIRED"):
+        cfg.apply_env_overrides()
