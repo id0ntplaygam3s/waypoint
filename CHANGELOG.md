@@ -3,6 +3,84 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.5.1 — 2026-12-23
+
+The 2026-12-23 heavy-load saturation benchmarks (remote-only pool, 96 long
+jobs at concurrency 24) dropped 25/96 and 38/96 requests — every single one
+a terminal 502 at `total_s ≈ 120.0`. The drop mechanism was NOT ETA
+over-commitment (median ETA calibration ran ~1.0× of actual work on both
+runs; the tails — ~10–20% of s1 jobs predicted up to ~12× fast, cache hits
+predicted far slow — skewed routing but killed nobody): it was the fixed
+120 s queue cap. Under load the queue wait grows WITH the regime, and a
+fixed cap kills exactly the jobs that waited longest — ~120 s of zombie
+waiting followed by a non-retryable 502 (served jobs' waits topped out at
+118.6–119.1 s, pressed right against the cap). 0.5.1 makes queue admission
+adaptive and the refusal retryable, with no fleet-specific constants: the
+deadline is derived from the fleet in front of Waypoint, per the product
+rule that it must work on varieties of setups by reading its own
+environment.
+
+### Fixed
+
+- **Queue waits are no longer terminal.** A waiter that crosses the
+  adaptive deadline is shed RETRYABLY: the proxy answers 429 +
+  `Retry-After` (OpenAI-standard `rate_limit_error`; the hint is
+  drain-based — backlog depth over the observed completion rate, clamped
+  to 5–120 s — and asks for the top of the range when nothing has
+  finished recently). The old path was ~120 s of waiting ending in a 502
+  no client could act on. A shed does not consume a proxy retry attempt:
+  the job never touched a backend, so this is not a failed attempt of it.
+- **The deadline is derived from the fleet, not a constant.** Deadline =
+  p90 of the in-system lifetimes of completed jobs × margin (default
+  1.4), re-evaluated on every wake while the job waits (a slow regime
+  extends the deadline under a waiter's feet; wait-based percentiles lag
+  regime changes, lifetime-based ones do not). Floor =
+  `queue_max_wait_s` (120): fast fleets keep the 0.5.0 behaviour to the
+  second, and cold start (nothing observed) is the floor — no shedding
+  regression before anything is known. `queue_ceiling_s` (default 0 =
+  off) caps growth for operators who want a hard bound. Replay of both
+  drop runs: p90 × 1.4 keeps 25/25 and 38/38 of the waiters the old cap
+  killed, past the floor.
+- **A stalled fleet no longer makes waiters queue behind a corpse.**
+  Stall detection sheds waiters early when the fleet shows no sign of
+  life: progress = latest completion or any live handle's last tick /
+  first token / dispatch promise. Limit = `queue_stall_limit_s` knob or
+  derived (2× p90 lifetime, never below 90 s — a healthy long prefill is
+  silent but EXPECTED to be). Gated on live handles: with nothing in
+  flight there is no wedge to judge, and an availability problem (every
+  backend offline) is owned by the deadline alone.
+
+### Added
+
+- Settings knobs (auto-load from `config.json`, dashboard relabels the
+  floor): `queue_deadline_margin` (1.4), `queue_ceiling_s` (0 = off),
+  `queue_stall_limit_s` (0 = derive). `queue_max_wait_s` keeps its value
+  and meaning as the deadline FLOOR.
+- Lifetime observation gate: the deadline learns only from jobs that ran
+  to completion — `outcome == "done"`, or a stream that spoke its first
+  token and closed with the verdict open (it ran; the verdict is just
+  unknown). Cancelled, upstream-error and pre-output-failover samples are
+  censored and excluded, so a truncated distribution never teaches the
+  deadline. Non-stream completions now record `outcome="done"` (they ran
+  to completion too).
+
+### Migration / rollback
+
+- No config change required: defaults preserve 0.5.0 behaviour for fast
+  fleets (floor = the old cap; the deadline only grows when observed
+  lifetimes say the regime is slower). Rollback is the 0.5.0 image;
+  rollback artifacts from the 0.5.0 deploy remain valid.
+
+### Known limitations
+
+- The deadline learns only from completions: a fleet that never completes
+  anything keeps the floor (correct — there is no evidence to grow on).
+- The lifetime window is rolling (64 samples): a regime change re-sizes
+  the deadline after a few completions, not instantly.
+- The saturation benchmark's client counts 429 as a non-ok response: the
+  adaptive deadline is designed to prevent sheds under benchmark load,
+  with 429 + Retry-After as the honest net for pathological cases only.
+
 ## 0.5.0 — 2026-12-23
 
 ETA over-pricing on completed requests — live median 7.0× ETA/actual on

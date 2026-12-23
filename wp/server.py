@@ -116,7 +116,10 @@ class App:
         self.states: dict[str, BackendState] = {}
         self._sync_backends()
         self.router = Router(config, self.states, self.learner,
-                             max_queue_wait_s=config.settings.queue_max_wait_s)
+                             max_queue_wait_s=config.settings.queue_max_wait_s,
+                             queue_deadline_margin=config.settings.queue_deadline_margin,
+                             queue_ceiling_s=config.settings.queue_ceiling_s,
+                             queue_stall_limit_s=config.settings.queue_stall_limit_s)
         self.prober = Prober(self.states, interval=config.settings.probe_interval_s,
                              timeout=config.settings.probe_timeout_s,
                              strikes=config.settings.probe_fail_strikes,
@@ -242,13 +245,16 @@ class App:
                         await result.stream.aclose()
                     except Exception:  # noqa: BLE001 - teardown best-effort
                         pass
+            headers = {"cache-control": "no-cache",
+                       "x-accel-buffering": "no",
+                       "x-waypoint-backend": result.backend_id}
+            headers.update(result.extra_headers)   # e.g. Retry-After on a shed
             return StreamingResponse(wrap(), media_type="text/event-stream",
-                                     headers={"cache-control": "no-cache",
-                                              "x-accel-buffering": "no",
-                                              "x-waypoint-backend": result.backend_id})
+                                     headers=headers)
+        headers = {"x-waypoint-backend": result.backend_id}
+        headers.update(result.extra_headers)
         return Response(content=result.body, status_code=result.status_code,
-                        media_type="application/json",
-                        headers={"x-waypoint-backend": result.backend_id})
+                        media_type="application/json", headers=headers)
 
     async def status(self, _request):
         learned = self.learner.snapshot()
