@@ -5,8 +5,9 @@
 #   2. put upstream engine keys in .env      (cp .env.example .env, then edit)
 #   3. docker compose up -d
 #
-# Dashboard: http://localhost:4010/    (live view is public; Admin needs the
-# password you set in config.json - see README "Admin password")
+# Dashboard: http://localhost:4010/    (live view is public; Admin edits are
+# open by default - set WP_LOGIN_REQUIRED=true to require the password you
+# set in config.json, see README "Admin login")
 services:
   waypoint:
     image: id0ntplaygam3s/waypoint:latest
@@ -20,6 +21,10 @@ services:
       # upstream engine API keys, referenced by name from config.json
       WP_KEY_BOX1: ${WP_KEY_BOX1:-}
       WP_KEY_BOX2: ${WP_KEY_BOX2:-}
+      # admin login policy: false/empty (default) = dashboard edits need no
+      # password; true = require it. Overrides settings.login_required in
+      # config.json. Set in .env or here, e.g. WP_LOGIN_REQUIRED=true
+      WP_LOGIN_REQUIRED: ${WP_LOGIN_REQUIRED:-}
     command: ["python", "-m", "wp", "/data/config.json", "--db", "/data/waypoint.db"]
     restart: unless-stopped
 

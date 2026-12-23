@@ -287,6 +287,11 @@ class Settings:
     api_keys: list[str] = field(default_factory=list)     # client keys for /v1/*
     default_model: str = ""                               # what auto/fast/best resolve to
     admin_password_hash: str = ""                          # pbkdf2 for dashboard/admin
+    # Dashboard edit policy: false (default) = the admin API is open - anyone
+    # who can reach the page may add/edit/delete; true = edits require the
+    # admin password (session + CSRF, the pre-existing behaviour). Compose
+    # surface: WP_LOGIN_REQUIRED env var overrides this (see run()).
+    login_required: bool = False
     probe_interval_s: float = 0.5                          # fast /health pace (rule: busy/suspect backend detected off <= 2 s)
     probe_idle_interval_s: float = 4.0                     # slow pace for quiet (idle + healthy) backends; 0 = always fast
     probe_timeout_s: float = 0.8
@@ -330,6 +335,37 @@ class Config:
         with open(path, encoding="utf-8-sig") as f:
             raw = json.load(f)
         return Config.from_dict(raw)
+
+    def apply_env_overrides(self) -> str | None:
+        """Deployment-surface overrides, applied right after Config.load.
+        The compose file is where a deployment is tuned, so env wins over
+        config.json for the login policy:
+
+          WP_LOGIN_REQUIRED  true/1/yes/on or false/0/no/off (empty = unset,
+                             keep the config.json value / default)
+
+        Returns a human-readable note for the startup log, or None when the
+        environment said nothing. A typo'd value is a startup ValueError -
+        the same door rule as every config field: a flag that silently
+        flipped the admin login policy the wrong way is exactly the
+        surprise this prevents.
+        """
+        raw = os.environ.get("WP_LOGIN_REQUIRED")
+        if raw is None:
+            return None
+        val = raw.strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            self.settings.login_required = True
+        elif val in ("", "0", "false", "no", "off"):
+            # "" covers compose's ${WP_LOGIN_REQUIRED:-} passing an empty
+            # string when the operator never set it: unset stays unset
+            self.settings.login_required = False
+        else:
+            raise ValueError("WP_LOGIN_REQUIRED: expected true/false "
+                             f"(also 1/0, yes/no, on/off), got {raw!r}")
+        return ("WP_LOGIN_REQUIRED: admin login "
+                + ("required" if self.settings.login_required
+                   else "not required (open admin API)"))
 
     @staticmethod
     def from_dict(raw: dict[str, Any]) -> "Config":
