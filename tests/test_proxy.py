@@ -1337,6 +1337,49 @@ async def test_explicit_session_header_routes_to_same_backend(fake_launcher, tmp
     await proxy.aclose()
 
 
+async def test_sticky_session_slow_prefill_is_not_killed(fake_launcher, tmp_path):
+    """Regression (0.4.3 sticky stall, live-verified): a sticky session is
+    routed to the box that last served it, and the router assumed a prompt
+    cache hit there - but the engine's cache had moved on (eviction, a
+    different prefix, or a killed partial prefill that never got cached).
+    The real prefill then ran long, and the old post-cache window (85% of
+    the prefill credited as "saved") killed it mid-flight. The retry landed
+    on the OTHER box, whose own assumed-hit window failed the same way:
+    the kill storm that 0.4.2 shipped. The window must face the FULL
+    prefill: the request completes on the sticky box, no watchdog kill,
+    exactly one engine request per chat call."""
+    a = fake_launcher(decode_tps=1000, prefill_tps=200)
+    b = fake_launcher(decode_tps=1000, prefill_tps=200)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 1000,
+         "seed_prefill_tps": 200},
+        {"id": "b", "handle": b, "seed_decode_tps": 1000,
+         "seed_prefill_tps": 200},
+    ])
+    hdr = {"x-waypoint-session": "sticky-slow"}
+    r1 = await proxy.chat(chat_body(stream=True), hdr)
+    assert r1.status_code == 200
+    await collect(r1.stream)
+    sticky_box = r1.backend_id
+    # 3200 chars = 800 tokens; at 200 tok/s the REAL prefill takes 4 s.
+    # Old window: 0.15*4 + 3.0 grace = 3.6 s -> healthy kill at 3.6 s,
+    # retry diverting to the other box (~8 s total, 3 engine requests).
+    # New window: 4 + 3.0 = 7 s -> completes on the sticky box at ~4 s.
+    big = chat_body(stream=True,
+                    messages=[{"role": "user", "content": "x" * 3200}])
+    t0 = time.time()
+    r2 = await proxy.chat(big, hdr)
+    elapsed = time.time() - t0
+    await collect(r2.stream)
+    assert r2.status_code == 200
+    assert r2.backend_id == sticky_box, \
+        f"sticky box killed for a false window (landed on {r2.backend_id})"
+    assert elapsed < 7.0, f"took {elapsed:.1f}s (kill+retry would be ~8 s)"
+    assert a.engine.requests_started + b.engine.requests_started == 2, \
+        "a watchdog kill fired on a healthy prefill"
+    await proxy.aclose()
+
+
 async def test_session_store_sweeps_expired_entries(tmp_path):
     """Regression (audit F5): remember_session grew the stickiness dict by
     one entry per conversation forever - expired entries were ignored by
