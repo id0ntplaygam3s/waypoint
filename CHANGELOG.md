@@ -3,6 +3,51 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.4.3 — 2026-12-23
+
+### Fixed
+
+- **The TTFT watchdog window faces the FULL prefill — a sticky cache
+  hit can no longer shrink the deadline.** 0.4.2 priced the first-token
+  window on an ASSUMED prompt-cache hit: a sticky dispatch credited 85%
+  of the prefill as "saved" and set the kill deadline on the remainder.
+  The hit is an optimisation, not a promise - the engine may have
+  evicted the prefix, the next turn may share nothing with the last
+  one, and a killed partial prefill is never cached, so every assumed
+  hit that missed became a false kill. Live on 0.4.2: healthy long
+  prefills cut at 10-16 s windows while the real work needed tens of
+  seconds, retried onto the same conversation, and the retry assumed
+  the same impossible hit - a self-sustaining storm (engine-side
+  correlation: every watchdog kill paired 1:1 with a Strata `cancel`
+  record; the engine stops prefill ~1-2 s after the connection closes,
+  so the phantom tax per kill is ~1 s, not a death spiral). A cache
+  hit can only bring the first token EARLIER, never later, so the
+  honest worst case - the full prefill - is the safe deadline. The
+  routing ETA keeps the discount: it estimates what a hit is expected
+  to save, and is never a kill threshold.
+
+### Known limitations (0.5.x candidates)
+
+- The router cannot see engine cache state: a sticky dispatch prices
+  an assumed hit that may not exist. Now SAFE (the window is honest),
+  but the ETA can stay optimistic on a miss. Cache-state-aware
+  routing - consuming engine metrics at dispatch time - is the
+  redesign that fixes this properly.
+- Prefill samples with a tiny uncached remainder measure pipeline
+  overhead, not processing (live: a cache-heavy box learned ~200
+  tok/s against an engine truth of ~470). The 32-token sample floor
+  does not filter these; ETAs for such boxes inflate and the aging
+  divert carries the traffic. A higher floor or an overhead timeout
+  is 0.5.x work.
+
+### Tests
+
+- Regressions: the sticky window faces the full prefill even when a
+  hit is assumed, while the routing ETA keeps the discount (router);
+  a healthy slow prefill on a sticky session completes on the sticky
+  box with zero watchdog kills and exactly one engine request per
+  chat call (proxy - verified to fail against the 0.4.2 window).
+
 ## 0.4.2 — 2026-12-23
 
 ### Fixed
