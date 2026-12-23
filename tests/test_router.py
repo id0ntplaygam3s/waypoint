@@ -178,6 +178,28 @@ def test_learned_speeds_override_seeds(tmp_path):
     assert br.decode > 0.02 * 100
 
 
+def test_learned_token_ratio_scales_prefill_window(tmp_path):
+    """Storm fix 3: prefill_tps is learned in ENGINE tokens (usage.
+    prompt_tokens) while job.input_tokens is the chars/4 estimate - on
+    structured prompts (JSON tools/args) the estimate undercounts and the
+    TTFT window would be priced on work the engine never sees. The router
+    scales the prefill by the learned ratio."""
+    st = _loaded(mk_state("a", seed_prefill_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    job = mk_job("j", out=10)
+    job.input_tokens = 4000
+    # neutral ratio: the old pricing exactly
+    assert r._backend_eta(st, job).prefill == pytest.approx(4.0)
+    # the engine's tokenizer counts 1.5x the estimate: the same 4000
+    # estimated tokens are 6000 real tokens of work
+    r.learner.get("a").token_ratio = 1.5
+    assert r._backend_eta(st, job).prefill == pytest.approx(6.0)
+    # a zero ratio (NULL column via the defensive loader) must fall back
+    # to neutral: 0 would zero the window and make every box look instant
+    r.learner.get("a").token_ratio = 0.0
+    assert r._backend_eta(st, job).prefill == pytest.approx(4.0)
+
+
 # ---------- dispatch queue ----------
 
 async def test_dispatch_waits_for_free_slot(tmp_path):

@@ -40,6 +40,17 @@ class BackendStats:
                                    # (out_tokens_mean/var, gen_tokens_mean -
                                    # same per-metric pattern; gated on
                                    # MIN_LENGTH_SAMPLE_TOKENS)
+    # NOTE: fields appended after this point must stay last (positional SELECT)
+    token_ratio: float = 1.0       # EWMA engine-reported prompt_tokens /
+                                   # chars/4 estimate (the tokenizer
+                                   # correction the router prices prefill
+                                   # with; 1.0 = estimates are accurate)
+    n_ratio_obs: int = 0           # samples that taught token_ratio
+                                   # (same per-metric pattern)
+    kill_streak: int = 0           # consecutive TTFT watchdog kills with no
+                                   # completion between (storm-breaker: the
+                                   # 2nd consecutive kill pulls fully onto
+                                   # the bound; any completion resets)
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -66,13 +77,24 @@ MIN_DECODE_SAMPLE_TOKENS = 16
 # (n_samples, totals, rates) but teaches nothing about length.
 MIN_LENGTH_SAMPLE_TOKENS = 24
 
-# A prompt whose cached share is at least this fraction did essentially no
-# prefill work: the measured prompt_tokens/prefill_s is a cache-hit speed,
-# not a processing speed. Engines that report usage.prompt_tokens_details
-# .cached_tokens (verified on Strata 0.1.79, 2026-12-22 wire probe) let the
-# learner exclude these samples exactly; the MAX_PLAUSIBLE_PREFILL_TPS cap
-# stays as the fallback for engines that report nothing.
-CACHED_PREFILL_SKIP_RATIO = 0.5
+# Minimum UNCACHED token count a prefill sample must carry to teach a rate.
+# Storm fix 1: the rate comes from the uncached tokens only (the window
+# processed prompt-cached of work), so a sample whose uncached remainder is
+# tiny measures cache-lookup speed, not processing - the 0.4.1 guard that
+# skipped samples at >=50% cache reuse still let 20-49% reuse inflate the
+# rate up to 2x, and the live s2 cancel storm started there. Below the
+# floor the sample teaches nothing (per-metric pattern: the first-
+# observation slot stays free). Engines that report nothing (cached=None)
+# keep the full-prompt behavior with the same floor.
+MIN_PREFILL_SAMPLE_TOKENS = 32
+
+# Sanity range for the token-ratio hint (engine-reported prompt_tokens /
+# chars/4 estimate). Real tokenizers run ~0.8-3x chars/4 on prose and up
+# to ~5x on dense JSON; outside the range the usage report is junk (or a
+# mislabeled request) and the hint is ignored - the per-metric counter
+# keeps the first-observation slot free.
+MIN_TOKEN_RATIO = 0.25
+MAX_TOKEN_RATIO = 8.0
 
 
 class Learner:
@@ -98,7 +120,11 @@ class Learner:
                             "total_requests INTEGER, total_tokens_out INTEGER, "
                             "last_seen REAL, n_cold_obs INTEGER, "
                             "gen_mean REAL, n_decode_obs INTEGER, "
-                            "n_prefill_obs INTEGER)")
+                            "n_prefill_obs INTEGER, "
+                            "n_len_obs INTEGER DEFAULT 0, "
+                            "token_ratio REAL DEFAULT 1.0, "
+                            "n_ratio_obs INTEGER DEFAULT 0, "
+                            "kill_streak INTEGER DEFAULT 0)")
             # migration: databases written before gen_mean existed keep every
             # learned value; the new column is backfilled from the visible-output
             # mean (a lower bound - total generated >= visible - so ETAs stay sane
@@ -139,6 +165,20 @@ class Learner:
                 self.db.execute("UPDATE stats SET n_len_obs = "
                                 "CASE WHEN out_mean > 0 OR gen_mean > 0 "
                                 "THEN n ELSE 0 END")
+            # migration: storm-fix columns. token_ratio defaults to 1.0
+            # (neutral: estimates assumed accurate until real usage reports
+            # teach otherwise - a legacy DB's learned prefill_tps keeps its
+            # meaning), the counters/streak to 0. ALTER ADD COLUMN with a
+            # DEFAULT backfills existing rows, no UPDATE needed.
+            if "token_ratio" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "token_ratio REAL DEFAULT 1.0")
+            if "n_ratio_obs" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_ratio_obs INTEGER DEFAULT 0")
+            if "kill_streak" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "kill_streak INTEGER DEFAULT 0")
             self.db.execute("COMMIT")
         except BaseException:
             try:
@@ -152,7 +192,8 @@ class Learner:
         for row in self.db.execute("SELECT backend_id, decode_tps, prefill_tps, cold_load_s, "
                                    "out_mean, out_var, n, last_seen, total_requests, "
                                    "total_tokens_out, n_cold_obs, gen_mean, "
-                                   "n_decode_obs, n_prefill_obs, n_len_obs FROM stats"):
+                                   "n_decode_obs, n_prefill_obs, n_len_obs, "
+                                   "token_ratio, n_ratio_obs, kill_streak FROM stats"):
             # NULL columns (hand-edited rows, partially migrated files) become
             # the dataclass defaults - not None. A single None left in the
             # stats crashes every later EWMA with TypeError and takes each
@@ -182,7 +223,8 @@ class Learner:
                        seed_decode_tps: float = 0.0, seed_prefill_tps: float = 0.0,
                        seed_cold_load_s: float = 0.0,
                        visible_tokens: int | None = None,
-                       cached_tokens: int | None = None) -> None:
+                       cached_tokens: int | None = None,
+                       prompt_ratio: float | None = None) -> None:
         """Record a completed request. cold_load_s=None means the model was already loaded.
         seed_* are the config priors for this backend (0 = no prior).
 
@@ -195,32 +237,47 @@ class Learner:
         gen_tokens_mean - the ETA scale - tracks the total.
 
         cached_tokens is the engine-reported prompt-cache hit (usage.
-        prompt_tokens_details.cached_tokens; None when unreported). A
-        cache-dominated sample measured almost no prefill work, so its
-        rate is excluded from prefill_tps - it teaches nothing about
-        processing speed and inflates it when averaged in."""
+        prompt_tokens_details.cached_tokens; None when unreported). The
+        prefill rate comes from the UNCACHED tokens only - the window
+        processed prompt-cached of work, so the full-prompt rate overstates
+        the engine by up to the reuse factor (the s2 cancel storm). A tiny
+        uncached remainder measures cache-lookup speed and teaches nothing.
+
+        prompt_ratio is the proxy-computed tokenizer correction (engine-
+        reported prompt_tokens / chars/4 estimate; None when unreported or
+        the estimate was too small to be meaningful). Out-of-range values
+        are ignored."""
         st = self.get(backend_id)
         st.n_samples += 1
         st.total_requests += 1
         st.total_tokens_out += output_tokens
         st.last_seen = time.time()
+        st.kill_streak = 0          # a completion proves the machine healthy:
+                                    # the storm-breaker backs off until then
         vis = output_tokens if visible_tokens is None else max(visible_tokens, 0)
-        cache_dominated = (
-            cached_tokens is not None and prompt_tokens > 0
-            and cached_tokens >= CACHED_PREFILL_SKIP_RATIO * prompt_tokens)
-        if prefill_s > 0 and prompt_tokens > 0 and not cache_dominated:
-            rate = prompt_tokens / prefill_s
-            if rate <= MAX_PLAUSIBLE_PREFILL_TPS:
-                # per-metric counter (like n_decode_obs): plausibility-gated
-                # samples (prompt-cache hits inside the timing floor measure
-                # >50_000 tok/s and teach nothing) must NOT consume the
-                # "first observation" slot - keyed off n_samples they made
-                # the next real sample dilute against the 0 default and skip
-                # the seed prior: a seeded box read 6x slower on prefill and
-                # the router avoided it.
-                st.prefill_tps = self._ewma(st.prefill_tps, rate,
-                                            st.n_prefill_obs, seed_prefill_tps)
-                st.n_prefill_obs += 1
+        if prefill_s > 0 and prompt_tokens > 0:
+            work = (prompt_tokens if cached_tokens is None
+                    else max(prompt_tokens - cached_tokens, 0))
+            if work >= MIN_PREFILL_SAMPLE_TOKENS:
+                rate = work / prefill_s
+                if rate <= MAX_PLAUSIBLE_PREFILL_TPS:
+                    # per-metric counter (like n_decode_obs): gated samples
+                    # (cache hits inside the timing floor measure
+                    # >50_000 tok/s, tiny uncached remainders measure
+                    # cache-lookup speed - both teach nothing) must NOT
+                    # consume the "first observation" slot - keyed off
+                    # n_samples they made the next real sample dilute
+                    # against the 0 default and skip the seed prior: a
+                    # seeded box read 6x slower on prefill and the router
+                    # avoided it.
+                    st.prefill_tps = self._ewma(st.prefill_tps, rate,
+                                                st.n_prefill_obs, seed_prefill_tps)
+                    st.n_prefill_obs += 1
+        if prompt_ratio is not None and MIN_TOKEN_RATIO <= prompt_ratio <= MAX_TOKEN_RATIO:
+            # per-metric counter: out-of-range junk keeps the slot free
+            st.token_ratio = self._ewma(st.token_ratio, prompt_ratio,
+                                        st.n_ratio_obs)
+            st.n_ratio_obs += 1
         if decode_s > 0 and output_tokens >= MIN_DECODE_SAMPLE_TOKENS:
             # per-metric counter (like n_cold_obs): a sub-floor sample must
             # NOT consume the "first observation" slot. Gated samples still
@@ -272,17 +329,30 @@ class Learner:
             config prior untouched instead of believing a censored number;
           - the proxy only calls this for warm dispatches (an idle backend's
             kill conflates cold load with prefill) - see wp/proxy.py.
-        Repeated kills on the same prompt compound: each moves the EWMA a
-        step toward its bound, which is exactly the retry-storm escape the
-        live 0.4.0 fleet needed (s2: learned 1505 tok/s vs a true ~500)."""
+        Storm-breaker escalation: the FIRST kill is a gentle alpha step, but
+        a consecutive kill with no completion between pulls FULLY onto the
+        bound - the live cancel storm re-dispatched the same rid onto an
+        over-fast estimate and every retry died the same way; repeated
+        gentle steps could not outrun it. ANY completed request resets the
+        streak (record_request), so a healthy machine is never punished
+        twice for one bad window.
+
+        prompt_tokens is the chars/4 estimate (the engine never answered, so
+        its real count is unknowable); the learned token_ratio scales the
+        bound into engine-token units like every other correction."""
         if prompt_tokens <= 0 or window_s <= 0:
             return
         st = self.get(backend_id)
-        bound = prompt_tokens / window_s
+        st.kill_streak += 1
+        ratio = st.token_ratio if st.token_ratio > 0 else 1.0
+        bound = prompt_tokens * ratio / window_s
         if st.prefill_tps > 0 and bound < st.prefill_tps:
-            st.prefill_tps = max((1 - self.alpha) * st.prefill_tps
-                                 + self.alpha * bound, 1.0)
-            self._persist(backend_id)
+            if st.kill_streak >= 2:
+                st.prefill_tps = max(bound, 1.0)
+            else:
+                st.prefill_tps = max((1 - self.alpha) * st.prefill_tps
+                                     + self.alpha * bound, 1.0)
+        self._persist(backend_id)
 
     def record_load(self, backend_id: str, load_s: float,
                     seed_cold_load_s: float = 0.0) -> None:
@@ -313,12 +383,13 @@ class Learner:
     def _persist(self, backend_id: str) -> None:
         st = self.get(backend_id)
         self.db.execute(
-            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
              st.out_tokens_mean, st.out_tokens_var, st.n_samples,
              st.total_requests, st.total_tokens_out, st.last_seen,
              st.n_cold_obs, st.gen_tokens_mean, st.n_decode_obs,
-             st.n_prefill_obs, st.n_len_obs))
+             st.n_prefill_obs, st.n_len_obs, st.token_ratio,
+             st.n_ratio_obs, st.kill_streak))
         self.db.commit()
 
     def snapshot(self) -> dict[str, dict]:
@@ -327,6 +398,8 @@ class Learner:
                       "cold_load_s": round(s.cold_load_s, 1),
                       "out_tokens_mean": round(s.out_tokens_mean, 1),
                       "gen_tokens_mean": round(s.gen_tokens_mean, 1),
+                      "token_ratio": round(s.token_ratio, 2),
+                      "kill_streak": s.kill_streak,
                       "n_samples": s.n_samples,
                       "total_requests": s.total_requests}
                 for bid, s in self._cache.items()}
