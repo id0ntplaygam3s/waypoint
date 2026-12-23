@@ -202,9 +202,6 @@ async def test_view_carries_window_data_and_no_secrets(
         assert v["kpis"]["requests"] >= 1
         assert v["kpis"]["p50_s"] is not None
         assert len(v["decisions"]) >= 1
-        # the routing table joins decisions with terminal observations
-        assert len(v["observations"]) >= 1
-        assert v["observations"][-1]["kind"] == "done"
         # learned stats gained the per-metric evidence counts
         st = v["stats"]["a"]
         assert st["n_samples"] >= 1
@@ -221,6 +218,13 @@ async def test_view_carries_window_data_and_no_secrets(
         ev = (await c.get("/_view")).json()["events"][0]
         assert ev["kind"] == "state" and ev["backend"] == "a"
         assert ev["from"] and ev["to"]
+        # the observation ring is admin-only now: the signed-in slice
+        # carries it, the public feed does not
+        assert "observations" not in v
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        sl = (await c.get("/admin/api/dashboard")).json()
+        assert len(sl["observations"]) >= 1
+        assert sl["observations"][-1]["kind"] == "done"
 
 
 async def test_admin_config_events_name_fields_not_values(
@@ -248,7 +252,8 @@ async def test_admin_config_events_name_fields_not_values(
         assert r.status_code == 200
         r = await c.delete("/admin/api/backends/tmp1", headers=hdrs)
         assert r.status_code == 200
-        events = (await c.get("/_view")).json()["events"]
+        events = (await c.get("/admin/api/dashboard",
+                              headers=hdrs)).json()["events"]
         texts = " | ".join(e["text"] for e in events)
         assert "backend added: tmp1" in texts
         assert "backend edited: tmp1" in texts and "slots" in texts
@@ -263,7 +268,11 @@ async def test_admin_config_events_name_fields_not_values(
 async def test_test_connection_endpoint(fake_launcher, waypoint_launcher,
                                         tmp_path):
     a = fake_launcher()
-    cfg = make_config([H("a", a, 100)])
+    # locked mode: the 401/403 assertions below ARE the login_required=true
+    # policy. Open mode (the default) accepts anonymous calls - covered by
+    # test_admin_open_mode_allows_anonymous_edits (test_server.py) and the
+    # anonymous-slice check in test_public_feed_gates_admin_only_fields.
+    cfg = make_config([H("a", a, 100)], login_required=True)
     base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
                                      str(tmp_path / "config.json"))
     async with _client(base) as c:
@@ -300,3 +309,76 @@ async def test_test_connection_endpoint(fake_launcher, waypoint_launcher,
         # the probe changed NO routing state
         v = (await c.get("/_view")).json()
         assert v["backend_list"][0]["id"] == "a"
+
+async def test_admin_slice_and_test_connection_reject_logged_out(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """Locked mode (login_required=true): the 0.6.0 admin surfaces (the
+    dashboard slice, test-connection) sit behind the same gate as every
+    other /admin/api route: no session -> 401. A cross-site request never
+    carries the SameSite=lax session cookie, so it lands in the same 401;
+    a forged same-site mutation without the CSRF header gets the 403."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)], login_required=True)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        # logged out: both admin-only surfaces refuse
+        r = await c.get("/admin/api/dashboard")
+        assert r.status_code == 401
+        r = await c.post("/admin/api/test-connection",
+                         json={"base_url": a.base_url + "/v1"})
+        assert r.status_code == 401
+        # signed in: the slice answers and carries what the public feed
+        # must not; the public feed still refuses URLs
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        assert r.status_code == 200
+        sl = (await c.get("/admin/api/dashboard")).json()
+        assert sl["backend_list"][0]["base_url"].startswith("http://")
+        assert "observations" in sl and "events" in sl
+        pub = (await c.get("/_view")).json()
+        pub_raw = json.dumps(pub["backend_list"])
+        assert "base_url" not in pub_raw and "health_url" not in pub_raw
+        # session but no CSRF header: forged mutation refused
+        r = await c.post("/admin/api/test-connection",
+                         json={"base_url": a.base_url + "/v1"})
+        assert r.status_code == 403
+
+
+async def test_public_feed_gates_admin_only_fields(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """/_view is the logged-out feed: state events only (sleep/wake,
+    offline/online, enabled/disabled), no backend URLs, no per-request
+    observation ring - in BOTH login policies. Config/stats events and URLs
+    live in the slice at /admin/api/dashboard, which follows the same
+    policy as the rest of /admin/api: open mode (the default here) serves
+    it anonymously, locked mode demands a session (the reject test covers
+    that half)."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])          # default: open mode
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        # open mode: the slice is public - URLs ride it even though /_view
+        # refuses them
+        sl0 = (await c.get("/admin/api/dashboard")).json()
+        assert sl0["backend_list"][0]["base_url"].startswith("http://")
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        hdrs = {"X-CSRF-Token": r.json()["csrf"]}
+        r = await c.patch("/admin/api/settings",
+                          json={"default_model": MODEL}, headers=hdrs)
+        assert r.status_code == 200
+        pub = None
+        for _ in range(50):
+            pub = (await c.get("/_view")).json()
+            if any(e["kind"] == "state" for e in pub["events"]):
+                break
+            await asyncio.sleep(0.1)
+        kinds = {e["kind"] for e in pub["events"]}
+        assert kinds and kinds <= {"state"}
+        pub_raw = json.dumps(pub["backend_list"])
+        assert "base_url" not in pub_raw and "health_url" not in pub_raw
+        assert "observations" not in pub
+        # the signed-in slice keeps the config event and the URLs
+        sl = (await c.get("/admin/api/dashboard")).json()
+        assert "config" in {e["kind"] for e in sl["events"]}
+        assert sl["backend_list"][0]["base_url"]

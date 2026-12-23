@@ -57,12 +57,20 @@ text label or icon.
   stickiness TTL, probe pace, request timeout).
 - **New additive, read-only server surfaces** — nothing is persisted; all
   history lives in in-memory ring buffers and every payload is redacted of
-  key material. `/_view` now carries the KPI window (5 min), per-backend
-  decode sparklines (1 h in 60 buckets), an event ring (200 rows), request
-  outcome observations (200 rows) and the last 200 decisions. Admin:
-  `POST /admin/api/test-connection`, `POST /admin/api/stats/reset` (all)
-  and `DELETE /admin/api/stats/<id>` (one backend). `/_status` keeps its
-  minimal shape for liveness probes.
+  key material. `/_view` is the logged-out feed: the KPI window (5 min),
+  per-backend decode sparklines (1 h in 60 buckets), the state slice of the
+  event ring (sleep/wake, offline/online, enabled/disabled) and the last
+  200 decisions with their public stamps. The admin-only detail — backend
+  URLs, the full event ring (config and stats events included) and the
+  per-request observation ring — sits in a new `GET /admin/api/dashboard`,
+  which follows the 0.5.3 `login_required` policy: open mode (default)
+  serves it to anyone who can reach the page, locked mode demands a
+  session. The dashboard chrome adapts the same way — open mode shows the
+  admin tabs without a sign-in wall it would not enforce. New admin route
+  `POST /admin/api/test-connection` (locked mode: 401 logged out, 403
+  without the CSRF header); `POST /admin/api/stats/reset` and
+  `DELETE /admin/api/stats/<id>` already existed on main and keep their
+  existing gate. `/_status` keeps its minimal shape for liveness probes.
 
 ### Changed
 

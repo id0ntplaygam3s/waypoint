@@ -347,27 +347,54 @@ class App:
         """Public read-only dashboard data: everything the page shows before
         anyone signs in. All key material is stripped; every mutation stays
         behind /admin/api (session + CSRF when login_required, open when
-        not - settings.login_required rides along so the page can adapt)."""
+        not - settings.login_required rides along so the page can adapt).
+
+        0.6.0 split: this endpoint is the LOGGED-OUT feed. It carries the
+        same fields main did (settings, stats, queued, backend list) plus
+        the aggregate window data (kpis, sparks, state-only events, the
+        decision ring with its public stamps). Admin-only detail - backend
+        URLs, config/stats events, the per-request observation ring - moved
+        to GET /admin/api/dashboard, which follows the same policy: gated
+        when login_required, open otherwise."""
         cfg = self.config
         return JSONResponse({
             "settings": self._settings_public(),
             "stats": self.learner.snapshot(),
             "queued": len(self.router.waiting),
-            "backend_list": [_backend_dict(b, public=True, st=self.states.get(b.id))
-                             for b in cfg.backends],
+            # public backend rows carry no URLs: an admin-only field now
+            "backend_list": [
+                {k: v for k, v in
+                 _backend_dict(b, public=True, st=self.states.get(b.id)).items()
+                 if k not in ("base_url", "health_url")}
+                for b in cfg.backends],
             # 0.6.0 dashboard window data - all runtime-only, all secret-free:
             # KPI tiles over the last 5 min, per-backend decode sparklines
-            # for the last hour, the operational event ring, and the FULL
-            # decision ring (the routing tab filters/sorts client-side;
+            # for the last hour, the STATE slice of the event ring (sleep /
+            # wake / offline / online / enabled / disabled - operational
+            # facts, public on main via /_status) and the decision ring with
+            # its stamps (the routing tab filters/sorts client-side;
             # /_status keeps its minimal 50-row slice for liveness probes).
             "kpis": self.router.kpi_window(300.0),
             "sparks": self.router.decode_sparks(3600.0, 60),
-            "events": self.events.recent(100),
+            "events": [e for e in self.events.recent(100)
+                       if e["kind"] == "state"],
             "decisions": self.router.decisions[-200:],
+        })
+
+    async def admin_dashboard(self, request):
+        """Companion to /_view: the admin-only slice the dashboard merges in
+        when it may show private detail (a session exists, or open mode).
+        Read-only; the policy gate lives in admin_api() - 401 for logged-out
+        callers when login_required, 403 on forged mutations without CSRF."""
+        cfg = self.config
+        return JSONResponse({
+            "backend_list": [_backend_dict(b, public=False,
+                                           st=self.states.get(b.id))
+                             for b in cfg.backends],
+            "events": self.events.recent(100),
             # terminal outcomes ride next to the decisions: the routing
-            # table joins them by request id (waited/predicted from the
-            # decision row, actual/result from the observation). Same
-            # fields as everything else here - ids and timings only.
+            # table joins them by request id (per-request token counts and
+            # decode windows - admin-only detail)
             "observations": list(self.router.observations)[-200:],
         })
 
@@ -455,6 +482,8 @@ class App:
 
     async def _admin_route(self, request, path: str):
         cfg = self.config
+        if path == "dashboard" and request.method == "GET":
+            return await self.admin_dashboard(request)
         if path == "overview":
             return JSONResponse({
                 "settings": self._settings_public(),

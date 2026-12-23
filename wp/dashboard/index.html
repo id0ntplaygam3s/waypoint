@@ -460,7 +460,8 @@
           <div class="sfield">
             <label>Shadow strategies</label>
             <div class="row" id="shadow-checks" style="background:var(--input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px"></div>
-            <div class="why">Compared only, never used to route</div>
+            <div class="why">Not simulated: stored for a future comparison
+              pass — today nothing routes or compares with them</div>
           </div>
           <div class="sfield">
             <label for="s-shadow-extra">Extra strategies</label>
@@ -503,7 +504,8 @@ const ADMIN_TABS = ["backends", "learned", "settings"];
 const AUTO_FIELDS = ["models", "vision", "max_context", "slots", "idle_unload_s"];
 const KNOWN_SHADOWS = ["round_robin", "fixed_priority"];
 
-let view = null;            // /_view payload
+let view = null;            // /_view payload (logged-out feed)
+let viewAdmin = null;       // /admin/api/dashboard slice (signed in, or open mode)
 let status = null;          // /_status payload
 let signedIn = false;
 let csrf = "";
@@ -593,9 +595,11 @@ function reasonLine(b, st) {
   return base;
 }
 
-// ordered backend list: config order from the feeds, unknown ids last
+// ordered backend list: config order from the feeds, unknown ids last.
+// The signed-in slice carries the URLs; the public feed does not.
 function orderedBackends() {
-  return (view && view.backend_list) || [];
+  return (viewAdmin && viewAdmin.backend_list)
+    || (view && view.backend_list) || [];
 }
 
 /* ============================================================================
@@ -606,6 +610,17 @@ async function fetchJSON(path) {
   const r = await fetch(path, { credentials: "same-origin" });
   if (!r.ok) { const e = new Error("HTTP " + r.status); e.status = r.status; throw e; }
   return r.json();
+}
+
+// the admin-only slice (backend URLs, full event ring, observations):
+// pulled right after sign-in/restore so admin tables never flash without
+// their private fields, and on every tick while a session exists
+async function loadAdminSlice() {
+  // the slice follows the same policy as the chrome: a session exists, or
+  // open mode (login_required=false) serves it to anyone who can reach it
+  viewAdmin = (signedIn || !loginRequired)
+    ? await fetchJSON("/admin/api/dashboard").catch(() => null)
+    : null;
 }
 
 async function tick() {
@@ -627,6 +642,8 @@ async function tick() {
     bn.textContent = "Cannot reach Waypoint — figures below are stale. Routing itself is unaffected.";
     bn.hidden = false;
   }
+  // after the policy is known: the slice rides the same gate as the chrome
+  await loadAdminSlice();
   renderChrome();
   renderActive(true);
 }
@@ -701,8 +718,11 @@ $("menusignout").addEventListener("click", async () => {
 $("menupw").addEventListener("click", () => { closeMenus(); openChangePassword(); });
 
 function lockAdmin() {
-  signedIn = false; csrf = "";
+  signedIn = false; csrf = ""; viewAdmin = null;
   try { localStorage.removeItem(CSRF_KEY); } catch (e) {}
+  // open mode: the slice stays public - repull it so admin tables keep
+  // their URLs instead of flashing without them until the next tick
+  if (!loginRequired) loadAdminSlice().catch(() => {});
   renderChrome();
   renderActive(false);
 }
@@ -786,6 +806,7 @@ async function doLogin(pw) {
   csrf = data.csrf;
   try { localStorage.setItem(CSRF_KEY, csrf); } catch (e) {}
   signedIn = true;
+  await loadAdminSlice();
   closeModal();
   toast("signed in");
   renderChrome();
@@ -821,6 +842,7 @@ async function tryRestoreSession() {
   try { await adminApi("/admin/api/backends", "GET"); }
   catch (e) { return; }        // 401 already locked; network error: retry next load
   signedIn = true;
+  await loadAdminSlice();
   renderChrome();
   renderActive(false);
 }
@@ -1031,7 +1053,7 @@ const EVENT_CHIP = { state: "c-blue", config: "c-gray", stats: "c-gray" };
 function renderEvents(keepScroll) {
   const wrap = $("events-wrap");
   const top = wrap.scrollTop;
-  const evs = view.events || [];
+  const evs = (viewAdmin && viewAdmin.events) || view.events || [];
   if (!evs.length) {
     $("events-body").innerHTML =
       '<tr><td colspan="3" class="empty">No events yet — state changes (sleep / wake / offline) and admin edits land here.</td></tr>';
@@ -1058,7 +1080,7 @@ function decisionRows() {
   // terminal outcomes join by request id
   const decs = (view.decisions || []).slice();
   const obsByRid = new Map();
-  for (const o of (view.observations || []))
+  for (const o of ((viewAdmin && viewAdmin.observations) || []))
     obsByRid.set(o.rid, o);                    // ring is append-only: last wins
   const lastTsByRid = new Map();
   for (const d of decs)
@@ -1070,6 +1092,12 @@ function decisionRows() {
     if (d.shed) result = "shed";
     else if (obs && isLast) { result = obs.kind; actual = obs.actual_s; }
     else if (!isLast) result = "retried";
+    // logged out: the observation ring is admin-only, so fall back to the
+    // stamps the decision row itself carries (actual_s / outcome) - the
+    // same public picture main published before the ring existed
+    else if (d.outcome === "cancelled") { result = "cancelled"; actual = d.actual_s; }
+    else if (d.outcome) { result = "error"; actual = d.actual_s; }
+    else if (d.actual_s != null) { result = "done"; actual = d.actual_s; }
     const dec = { ...d, result, actual,
                   model: d.model, waited: d.waited_s, eta: d.eta_s };
     return dec;
@@ -1079,6 +1107,16 @@ function decisionRows() {
 
 const RESULT_LABEL = { ok: "OK", done: "OK", error: "error", cancelled: "cancelled",
                        shed: "shed", inflight: "in flight", retried: "retried" };
+
+// logged-out fallback for the admin-only observation ring: the stamps the
+// decision row itself carries (actual_s / outcome) - the public picture
+// main published before the ring existed
+function stampObs(d) {
+  if (d.shed || d.actual_s == null) return null;
+  return { actual_s: d.actual_s,
+           kind: d.outcome === "cancelled" ? "cancelled"
+               : d.outcome ? "error" : "done" };
+}
 function resultCell(r) {
   const label = RESULT_LABEL[r.result] || r.result;
   // miss badge: actual more than 20% off the prediction (spec: amber either way)
@@ -1174,7 +1212,8 @@ function renderRoutingDetail() {
   const decs = (view.decisions || []).filter(d => d.rid === routing.selRid);
   const d = decs[decs.length - 1];
   if (!d) { box.innerHTML = ""; routing.selRid = null; return; }
-  const obs = (view.observations || []).filter(o => o.rid === d.rid).pop();
+  const obs = ((viewAdmin && viewAdmin.observations) || [])
+    .filter(o => o.rid === d.rid).pop() || stampObs(d);
 
   if (d.shed) {
     box.innerHTML = `<div class="dcard" style="grid-column:1/-1">
@@ -1219,7 +1258,7 @@ function renderRoutingDetail() {
   // there is honestly nothing to compare (see report)
   const shadow =
     `<h3>Shadow strategies</h3>
-     <div class="dsub">comparison only, never routed</div>
+     <div class="dsub">not simulated — stored only</div>
      <div class="dline">Waypoint doesn't simulate shadow strategies — there is no
      comparison data to show. The strategy list in Settings is stored for a future
      comparison pass.</div>`;
