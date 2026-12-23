@@ -154,9 +154,15 @@ fleet, completions teach real rates long before that.
   (prompt cache reuse), with a TTL and a cache discount in the ETA math.
 - **Model aliases** — one client-facing model name can reach boxes that
   advertise different upstream ids (`serves` map).
-- **Dashboard** — public live view (fleet states, speeds, decisions with ETA
-  breakdowns) plus a sign-in-only admin area (add/edit/remove backends, live
-  settings, password change). No CDN, no build step, single HTML file.
+- **Dashboard** — public live view (fleet KPI tiles, per-box telemetry
+  cards with sparklines, event log, decisions with ETA breakdowns and
+  alternatives) plus an admin area (add/edit/remove backends, learned
+  speeds and reset, live settings, password change) whose access follows
+  `login_required`: open by default, sign-in-only when set. The public
+  feed carries aggregates, state events and decisions only — backend URLs,
+  config/stats events and per-request observations live in the admin slice
+  (`GET /admin/api/dashboard`), gated by the same policy.
+  No CDN, no build step, single HTML file.
 - **Single container**, non-root, ~3 dependencies (starlette, uvicorn, httpx),
   no database server, no message queue.
 
@@ -261,6 +267,7 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 | `queue_ceiling_s` | `0` | hard cap on the adaptive deadline; `0` = off (the floor alone governs) |
 | `queue_stall_limit_s` | `0` | shed waiters when the fleet shows no sign of life this long; `0` = derive (2× p90 lifetime, never below 90 s). A shed is retryable: 429 + `Retry-After`, never a terminal 502 |
 | `stickiness_ttl_s` | `900` | how long a session keeps preferring its box |
+| `shadow_strategies` | `["round_robin", "fixed_priority"]` | names kept for a future comparison pass. **Nothing is simulated today**: the router neither routes nor compares with them, and the dashboard's shadow panel stays empty until that feature exists |
 | `output_len_default` | `400` | cold-start output-length prediction, and the shrinkage target the per-backend length median falls back toward while its window is thin |
 | `request_timeout_s` | `600` | upstream request timeout |
 | `best_order` | `[]` | backend ids, best quality first (used by the `best` alias) |

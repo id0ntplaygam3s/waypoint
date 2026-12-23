@@ -4,1394 +4,1856 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Waypoint</title>
-<!-- favicon: dark tile + accent circle-W, matches the header logo -->
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0e14'/%3E%3Ccircle cx='16' cy='16' r='10.5' fill='none' stroke='%235aa2ff' stroke-width='2'/%3E%3Ctext x='16' y='21.5' font-family='Consolas,monospace' font-size='14' font-weight='bold' text-anchor='middle' fill='%235aa2ff'%3EW%3C/text%3E%3C/svg%3E">
+<!-- favicon: dark tile + accent circle-W -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0e14'/%3E%3Ccircle cx='16' cy='16' r='10.5' fill='none' stroke='%2360a5fa' stroke-width='2'/%3E%3Ctext x='16' y='21.5' font-family='monospace' font-size='14' font-weight='bold' text-anchor='middle' fill='%2360a5fa'%3EW%3C/text%3E%3C/svg%3E">
 <style>
+  /* ---- design system (0.6.0) ---------------------------------------- */
   :root {
-    --bg: #0b0e14; --bg2: #10141c; --panel: #141922; --raised: #1a2029;
-    --border: #262d3a; --border2: #39414f;
-    --text: #e8edf4; --muted: #98a2b3; --faint: #79828f;
-    --accent: #5aa2ff; --accent-deep: #2f6fd0;
-    --green: #4ac26b; --blue: #5aa2ff; --amber: #e3b341; --red: #f47067; --gray: #7d8590;
-    --radius: 10px; --radius-sm: 7px;
-    --shadow: 0 6px 20px rgba(0, 0, 0, .28);
+    --bg: #0b0e14; --panel: #141922; --input: #10141c; --raised: #1a212c;
+    --border: #2a3342; --border2: #3a4556;
+    --text: #e6e9ef; --muted: #9aa4b2; --faint: #6b7482;
+    --accent: #60a5fa; --green: #4ade80; --amber: #fbbf24;
+    --red: #f87171; --gray: #7d8590;
+    --radius: 8px; --radius-sm: 6px;
     --mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
   html { color-scheme: dark; }
   body { margin: 0; background: var(--bg); color: var(--text);
-         font: 14px/1.5 var(--mono); }
+         font: 14px/1.5 var(--sans); }
+  .mono { font-family: var(--mono); }
+  button, input, select, textarea { font-family: var(--sans); }
+  input.mono, select.mono, .mono { font-family: var(--mono); }
 
-  /* ---------- header ---------- */
-  header { position: sticky; top: 0; z-index: 10; display: flex; align-items: center;
-           gap: 12px; flex-wrap: wrap; padding: 12px 22px;
-           background: color-mix(in srgb, var(--bg) 88%, transparent);
+  /* ---- top bar ------------------------------------------------------- */
+  header { position: sticky; top: 0; z-index: 30; display: flex; align-items: center;
+           gap: 14px; flex-wrap: wrap; padding: 0 22px;
+           background: color-mix(in srgb, var(--bg) 92%, transparent);
            backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
-  header h1 { margin: 0; font-size: 16px; letter-spacing: .4px; display: flex;
-              align-items: center; gap: 9px; }
-  header h1 .logo { color: var(--accent); }
-
-  /* ---------- credits footer ---------- */
-  #credits { padding: 26px 22px 34px; text-align: center; color: var(--faint);
-             font-size: 12px; letter-spacing: .02em; }
-  #credits .cred { color: var(--muted); }
-  .chip { font-size: 11.5px; color: var(--muted); background: var(--raised);
-          border: 1px solid var(--border); border-radius: 20px; padding: 2px 10px; }
-  /* the footer credit line and the version chip are links to the project on
-     GitHub; keep their existing colours in every link state - no blue/purple,
-     no underline */
-  #credits a, #credits a:link, #credits a:visited,
-  #credits a:hover, #credits a:active { color: var(--faint); text-decoration: none; }
-  a.chip, a.chip:link, a.chip:visited, a.chip:hover, a.chip:active {
-    color: var(--muted); text-decoration: none; }
-  #live { margin-left: auto; font-size: 12px; color: var(--muted);
-          display: inline-flex; align-items: center; gap: 7px; }
+  .brand { font-size: 17px; font-weight: 700; letter-spacing: .3px; padding: 13px 0; }
+  #versionline { font: 12.5px var(--mono); color: var(--muted); white-space: nowrap; }
+  nav#tabs { display: flex; gap: 4px; overflow-x: auto; }
+  nav#tabs button { background: none; border: none; border-bottom: 2px solid transparent;
+           color: var(--muted); font-size: 14px; padding: 16px 12px 14px; cursor: pointer;
+           white-space: nowrap; }
+  nav#tabs button:hover { color: var(--text); }
+  nav#tabs button[aria-selected="true"] { color: var(--text);
+           border-bottom-color: var(--accent); }
+  .spacer { flex: 1; }
+  #live { font-size: 12.5px; color: var(--green); display: inline-flex;
+          align-items: center; gap: 7px; white-space: nowrap; }
   #live::before { content: ""; width: 8px; height: 8px; border-radius: 50%;
-                  background: var(--green); box-shadow: 0 0 6px var(--green); }
+          background: var(--green); box-shadow: 0 0 6px var(--green); }
   #live.bad { color: var(--red); }
   #live.bad::before { background: var(--red); box-shadow: 0 0 6px var(--red); }
 
-  main { max-width: 1150px; margin: 0 auto; padding: 20px 22px 70px; }
+  /* user menu (far right) */
+  #usermenu { position: relative; }
+  #usermenu > button { background: none; border: 1px solid var(--border);
+           border-radius: var(--radius-sm); color: var(--text); padding: 5px 12px;
+           font-size: 13px; cursor: pointer; }
+  #usermenu > button:hover { border-color: var(--border2); }
+  #usermenu > button.signin { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+  .menu { position: absolute; right: 0; top: calc(100% + 6px); min-width: 190px;
+          background: var(--panel); border: 1px solid var(--border);
+          border-radius: var(--radius); box-shadow: 0 8px 24px rgba(0,0,0,.4);
+          padding: 5px; display: none; z-index: 40; }
+  .menu.open { display: block; }
+  .menu button { display: block; width: 100%; text-align: left; background: none;
+          border: none; color: var(--text); padding: 8px 10px; font-size: 13px;
+          border-radius: var(--radius-sm); cursor: pointer; }
+  .menu button:hover { background: var(--raised); }
+  .menu button.danger { color: var(--red); }
+  .menu-note { padding: 7px 10px 8px; font-size: 12px; line-height: 1.45;
+          color: var(--muted); border-bottom: 1px solid var(--border);
+          margin-bottom: 4px; }
 
-  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1.4px;
-       color: var(--muted); margin: 30px 0 12px; display: flex; align-items: baseline;
-       gap: 10px; }
-  h2 .hint { text-transform: none; letter-spacing: 0; font-size: 11.5px; color: var(--faint); }
-  h3 { margin: 0 0 12px; font-size: 14px; }
+  main { max-width: 1680px; margin: 0 auto; padding: 20px 22px 70px; }
+  section.tab { display: none; }
+  section.tab.active { display: block; }
+  h2 { font-size: 16px; font-weight: 600; margin: 26px 0 12px; }
+  h2:first-child { margin-top: 2px; }
+  .hint { font-size: 12px; color: var(--muted); font-weight: 400; }
 
-  /* ---------- fleet cards ---------- */
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-          padding: 13px 15px; box-shadow: var(--shadow); }
-  .card .top { display: flex; align-items: center; gap: 9px; }
-  .card .name { font-weight: 600; font-size: 14.5px; }
-  .card .sub { color: var(--faint); font-size: 11.5px; margin-top: 1px;
-               white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .kv { display: flex; flex-wrap: wrap; gap: 3px 20px; margin-top: 9px;
-        color: var(--muted); font-size: 12px; }
-  .kv b { color: var(--text); font-weight: 500; }
-  .err { color: var(--red); font-size: 12px; margin-top: 7px;
-         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-  .badge { font-size: 11px; padding: 1px 9px; border-radius: 20px; border: 1px solid;
-           white-space: nowrap; }
-  .b-green { color: var(--green); border-color: color-mix(in srgb, var(--green) 55%, transparent);
-             background: color-mix(in srgb, var(--green) 12%, transparent); }
-  .b-blue  { color: var(--blue);  border-color: color-mix(in srgb, var(--blue) 55%, transparent);
-             background: color-mix(in srgb, var(--blue) 12%, transparent); }
-  .b-amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 55%, transparent);
-             background: color-mix(in srgb, var(--amber) 12%, transparent); }
-  .b-red   { color: var(--red);   border-color: color-mix(in srgb, var(--red) 55%, transparent);
-             background: color-mix(in srgb, var(--red) 12%, transparent); }
-  .b-gray  { color: var(--gray);  border-color: color-mix(in srgb, var(--gray) 55%, transparent);
-             background: color-mix(in srgb, var(--gray) 12%, transparent); }
-
-  /* ---------- tables ---------- */
-  .tablewrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius);
-               background: var(--panel); box-shadow: var(--shadow); }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border);
-           font-size: 12.5px; white-space: nowrap; }
-  th { color: var(--muted); font-weight: 500; background: var(--raised);
-       font-size: 11px; text-transform: uppercase; letter-spacing: .7px; }
-  tbody tr:last-child td { border-bottom: none; }
-  tbody tr:hover { background: color-mix(in srgb, var(--raised) 55%, transparent); }
-  td.wrap { white-space: normal; }
-  td.num, th.num { text-align: right; }
-  .muted { color: var(--muted); }
-  .small { font-size: 11.5px; }
-  .mono-small { font-size: 11.5px; color: var(--faint); }
-
-  /* ---------- controls ---------- */
-  button { background: var(--raised); color: var(--text); border: 1px solid var(--border2);
-           border-radius: var(--radius-sm); padding: 6px 13px; font: inherit; font-size: 12.5px;
-           cursor: pointer; transition: border-color .12s, background .12s; }
-  button:hover { border-color: var(--muted); }
-  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-  button.primary { background: var(--accent-deep); border-color: var(--accent-deep); color: #fff; }
-  button.primary:hover { background: var(--accent); border-color: var(--accent); }
-  button.danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
-  button.danger:hover { background: color-mix(in srgb, var(--red) 14%, transparent); }
-  button:disabled { opacity: .45; cursor: default; }
-  input, select, textarea { background: var(--bg2); color: var(--text);
-           border: 1px solid var(--border2); border-radius: var(--radius-sm);
-           padding: 7px 10px; font: inherit; font-size: 12.5px; width: 100%; }
-  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
-  input:disabled, select:disabled { opacity: .5; }
-  textarea { resize: vertical; min-height: 58px; }
-  select { appearance: none;
-           background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%2398a2b3' fill='none' stroke-width='1.5'/%3E%3C/svg%3E");
-           background-repeat: no-repeat; background-position: right 10px center; padding-right: 28px; }
-
-  /* toggle switch */
-  .switch { display: inline-flex; align-items: center; gap: 9px; cursor: pointer;
-            font-size: 12.5px; user-select: none; }
-  .switch input { appearance: none; width: 34px; height: 19px; border-radius: 19px;
-            background: var(--raised); border: 1px solid var(--border2); position: relative;
-            transition: background .15s, border-color .15s; cursor: pointer; margin: 0;
-            flex: none; padding: 0; }
-  .switch input::after { content: ""; position: absolute; width: 13px; height: 13px;
-            border-radius: 50%; background: var(--muted); top: 2px; left: 2px;
-            transition: left .15s, background .15s; }
-  .switch input:checked { background: var(--accent-deep); border-color: var(--accent-deep); }
-  .switch input:checked::after { left: 17px; background: #fff; }
-  .switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
-  .spacer { flex: 1; }
-
-  /* ---------- panels & forms ---------- */
-  .panel { background: var(--panel); border: 1px solid var(--border);
-           border-radius: var(--radius); padding: 16px 18px; box-shadow: var(--shadow); }
-  fieldset { border: 1px solid var(--border); border-radius: var(--radius-sm);
-             padding: 12px 14px 14px; margin: 0 0 14px; min-width: 0; }
-  legend { padding: 0 7px; font-size: 10.5px; text-transform: uppercase;
-           letter-spacing: 1.1px; color: var(--muted); }
-  .fgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-           gap: 12px 16px; }
-  .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-  .field > span { font-size: 11.5px; color: var(--text); }
-  .field > span .why { display: block; font-size: 11px; color: var(--faint); }
-  .field.wide { grid-column: 1 / -1; }
-  .actions { margin-top: 4px; }
-
-  /* auto/manual toggle inside a form field (0.3.5 auto-discovery) */
-  .autochk { display: inline-flex; align-items: center; gap: 5px; font-size: 11px;
-             color: var(--muted); cursor: pointer; user-select: none; margin-top: 1px; }
-  .autochk input { width: 13px; height: 13px; padding: 0; margin: 0; flex: none;
-                   accent-color: var(--accent); }
-  .warn { color: var(--amber); font-size: 12px; margin-top: 7px; }
-  .warn div { margin: 2px 0; }
-
-  /* best-order list */
-  .orderlist { display: flex; flex-direction: column; gap: 6px; }
-  .orderrow { display: flex; align-items: center; gap: 8px; background: var(--bg2);
-              border: 1px solid var(--border); border-radius: var(--radius-sm);
-              padding: 5px 10px; }
-  .orderrow .pos { width: 20px; height: 20px; border-radius: 50%; background: var(--raised);
-              border: 1px solid var(--border2); color: var(--muted); font-size: 11px;
-              display: inline-flex; align-items: center; justify-content: center; flex: none; }
-  .orderrow b { font-weight: 500; }
-  .orderrow button { padding: 2px 9px; font-size: 12px; }
-
-  /* settings facts grid */
-  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
-  .fact { background: var(--bg2); border: 1px solid var(--border);
-          border-radius: var(--radius-sm); padding: 8px 11px; min-width: 0; }
-  .fact span { display: block; font-size: 10px; text-transform: uppercase;
-          letter-spacing: .9px; color: var(--faint); margin-bottom: 2px; }
-  .fact b { font-weight: 500; font-size: 12.5px; word-break: break-word; }
-
-  /* login */
-  #login { max-width: 460px; }
-  #login .row { margin: 0; }
-
-  #toast { position: fixed; bottom: 20px; right: 20px; background: var(--raised);
-           border: 1px solid var(--border2); border-left: 3px solid var(--accent);
-           border-radius: var(--radius-sm); padding: 11px 16px; font-size: 12.5px;
-           display: none; max-width: 440px; box-shadow: var(--shadow); z-index: 20; }
-  #toast.bad { border-left-color: var(--red); color: var(--red); }
-
-  /* ---------- connection banner (poll failure) ---------- */
+  /* ---- banners / toasts / empty states ------------------------------- */
   .banner { background: color-mix(in srgb, var(--red) 12%, var(--panel));
            border: 1px solid color-mix(in srgb, var(--red) 45%, transparent);
            color: var(--red); border-radius: var(--radius-sm);
-           padding: 9px 14px; font-size: 12.5px; margin-bottom: 14px; }
+           padding: 9px 14px; font-size: 13px; margin-bottom: 14px; }
+  #toast { position: fixed; bottom: 20px; right: 20px; background: var(--panel);
+           border: 1px solid var(--border2); border-left: 3px solid var(--accent);
+           border-radius: var(--radius-sm); padding: 11px 16px; font-size: 13px;
+           display: none; max-width: 460px; box-shadow: 0 8px 24px rgba(0,0,0,.4);
+           z-index: 60; }
+  #toast.bad { border-left-color: var(--red); }
+  .empty { color: var(--muted); font-size: 13px; padding: 18px 14px; }
 
-  /* ---------- loading placeholders ---------- */
-  .loading { color: var(--faint); font-size: 12.5px; padding: 14px 4px; }
-  .cards .loading { grid-column: 1 / -1; }
+  /* ---- KPI tiles ------------------------------------------------------ */
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+          gap: 12px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border);
+         border-radius: var(--radius); padding: 12px 14px; min-width: 0; }
+  .kpi .k-l { font-size: 12px; color: var(--muted); white-space: nowrap;
+         overflow: hidden; text-overflow: ellipsis; }
+  .kpi .k-v { font: 600 21px/1.3 var(--mono); margin-top: 3px; }
+  .kpi .k-s { font-size: 12px; color: var(--muted); margin-top: 2px;
+         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi .k-v.bad { color: var(--red); }
+  .kpi .k-v.warn { color: var(--amber); }
 
-  /* ---------- admin area (visually split from the live view) ---------- */
-  #admin { margin-top: 42px; padding-top: 4px; border-top: 1px dashed var(--border2); }
-  #admin > h2:first-child { margin-top: 18px; }
-  #admin h2 { color: var(--accent); }
+  /* ---- state chips ----------------------------------------------------- */
+  .chip { display: inline-block; font-size: 12px; padding: 1px 10px;
+          border-radius: 999px; border: 1px solid; white-space: nowrap; }
+  .c-green { color: var(--green); border-color: color-mix(in srgb, var(--green) 55%, transparent);
+             background: color-mix(in srgb, var(--green) 10%, transparent); }
+  .c-amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 55%, transparent);
+             background: color-mix(in srgb, var(--amber) 10%, transparent); }
+  .c-red   { color: var(--red);   border-color: color-mix(in srgb, var(--red) 55%, transparent);
+             background: color-mix(in srgb, var(--red) 10%, transparent); }
+  .c-gray  { color: var(--gray);  border-color: color-mix(in srgb, var(--gray) 55%, transparent);
+             background: color-mix(in srgb, var(--gray) 10%, transparent); }
+  .c-blue  { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+             background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .tag { font-size: 12px; color: var(--faint); border: 1px solid var(--border);
+         border-radius: var(--radius-sm); padding: 0 6px; margin-left: 7px; }
 
-  /* read-only facts look read-only: dashed, sunken, no hover affordance */
-  .fact { border-style: dashed; background: color-mix(in srgb, var(--bg2) 70%, var(--bg)); }
+  /* ---- backend cards (overview) ---------------------------------------- */
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+           gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--border);
+          border-radius: var(--radius); padding: 14px 16px; min-width: 0; }
+  .card .top { display: flex; align-items: center; justify-content: space-between;
+          gap: 10px; }
+  .card .name { font-weight: 600; font-size: 15px; overflow: hidden;
+          text-overflow: ellipsis; white-space: nowrap; }
+  .card .reason { color: var(--muted); font-size: 12.5px; margin-top: 3px;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px 12px;
+           margin-top: 12px; }
+  .fact span { display: block; font-size: 12px; color: var(--muted); }
+  .fact b { font: 500 13.5px var(--mono); }
+  .spark { display: block; width: 100%; height: 30px; margin-top: 12px; }
+  .sparkcap { font-size: 12px; color: var(--muted); margin-top: 3px; }
 
-  /* ---------- decisions: expandable rows ---------- */
-  /* queue-shed rows (0.5.2): refused with 429, never routed - amber
-     accent marks them as "queue decision" against the routing rows */
-  tr.shed-row td:first-child { border-left: 2px solid var(--amber); }
-  .shed-tag { color: var(--amber); font-size: 11px; text-transform: uppercase;
-         letter-spacing: .6px; }
-  tr.dec { cursor: pointer; }
-  tr.dec:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-  tr.dec td:first-child { white-space: nowrap; }
-  tr.dec .chev { display: inline-block; color: var(--faint); transition: transform .12s;
-                 font-size: 10px; margin-right: 6px; }
-  tr.dec[aria-expanded="true"] .chev { transform: rotate(90deg); }
-  tr.det > td { background: color-mix(in srgb, var(--bg2) 65%, transparent);
-                white-space: normal; padding: 12px 16px 14px 34px; }
-  /* scope to the inner wrapper: the row itself is also class="det" and must
-     stay a table row (a grid <tr> blockifies its <td> and breaks columns) */
-  td > .det { display: grid; grid-template-columns: minmax(260px, 1.2fr) minmax(200px, 1fr);
-         gap: 10px 26px; font-size: 12px; }
-  .det-label { display: block; font-size: 10px; text-transform: uppercase;
-         letter-spacing: .9px; color: var(--faint); margin-bottom: 5px; }
-  .det-bars { display: flex; height: 9px; border-radius: 5px; overflow: hidden;
-         background: var(--raised); margin-bottom: 6px; max-width: 420px; }
-  .det-bars i { display: block; height: 100%; }
-  .seg-queue { background: var(--amber); }
-  .seg-load { background: color-mix(in srgb, var(--amber) 55%, var(--red)); }
-  .seg-prefill { background: var(--blue); }
-  .seg-decode { background: var(--green); }
-  .seg-cache { background: repeating-linear-gradient(45deg,
-      color-mix(in srgb, var(--green) 60%, transparent) 0 4px, transparent 4px 8px); }
-  .det-nums { color: var(--muted); }
-  .det-nums b { color: var(--text); font-weight: 500; }
-  .det-legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--faint);
-         font-size: 11px; margin-top: 4px; }
-  .det-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px;
-         margin-right: 5px; vertical-align: baseline; }
+  /* ---- tables ----------------------------------------------------------- */
+  .tablewrap { overflow: auto; border: 1px solid var(--border);
+               border-radius: var(--radius); background: var(--panel); }
+  .tablewrap.tall { max-height: 62vh; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--border);
+           font-size: 13px; white-space: nowrap; vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; position: sticky; top: 0;
+       background: var(--panel); z-index: 1; }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: var(--text); }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr.clickable { cursor: pointer; }
+  tbody tr.clickable:hover { background: color-mix(in srgb, var(--raised) 60%, transparent); }
+  tbody tr.sel { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  td.num, th.num { text-align: right; }
+  .muted { color: var(--muted); }
+  .sub { display: block; font-size: 12px; color: var(--muted);
+         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mono { font-family: var(--mono); }
+  .ok { color: var(--green); } .err-t { color: var(--red); }
+  .amber-t { color: var(--amber); }
 
-  /* ---------- hover tooltips (data-tip) ---------- */
-  #tip { position: fixed; z-index: 60; display: none; max-width: 340px;
-         background: var(--raised); color: var(--text);
-         border: 1px solid var(--border2); border-radius: var(--radius-sm);
-         padding: 8px 11px; font-size: 12px; line-height: 1.5;
-         box-shadow: var(--shadow); pointer-events: none; }
-  th[data-tip], .field > span[data-tip], .fact[data-tip], .switch[data-tip] { cursor: help; }
+  /* ---- routing filters + detail ---------------------------------------- */
+  .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+             gap: 12px; margin-bottom: 14px; }
+  .filters > * { background: var(--panel); border: 1px solid var(--border);
+             border-radius: var(--radius); }
+  .filters select, .filters input { border: none; background: transparent; width: 100%;
+             padding: 10px 12px; color: var(--text); font-size: 13.5px; }
+  .filters select:focus, .filters input:focus { outline: 2px solid var(--accent);
+             outline-offset: -2px; border-radius: var(--radius); }
+  #routing-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+             gap: 14px; margin-top: 14px; }
+  .dcard { background: var(--panel); border: 1px solid var(--border);
+           border-radius: var(--radius); padding: 14px 16px; }
+  .dcard h3 { margin: 0 0 4px; font-size: 14px; }
+  .dcard .dsub { font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+  .stackbar { display: flex; height: 12px; border-radius: 4px; overflow: hidden;
+           background: var(--input); margin: 8px 0; }
+  .stackbar div { height: 100%; }
+  .dline { font-size: 12.5px; color: var(--muted); }
+  .altrow { padding: 5px 0; font-size: 13.5px; border-bottom: 1px solid var(--border); }
+  .altrow:last-child { border-bottom: none; }
+  #showallbtn { display: block; width: 100%; margin-top: 14px; padding: 9px;
+           background: none; border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+           color: var(--accent); border-radius: var(--radius); font-size: 13.5px;
+           cursor: pointer; }
+  #showallbtn:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 
-  @media (max-width: 640px) {
-    header { padding: 10px 14px; }
+  /* ---- buttons & inputs -------------------------------------------------- */
+  button { background: var(--raised); color: var(--text); border: 1px solid var(--border2);
+           border-radius: var(--radius-sm); padding: 6px 13px; font-size: 13px;
+           cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.accent { background: none; color: var(--accent);
+           border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+  button.accent:hover { background: color-mix(in srgb, var(--accent) 10%, transparent);
+           border-color: var(--accent); }
+  button.danger { background: none; color: var(--red);
+           border-color: color-mix(in srgb, var(--red) 50%, transparent); }
+  button.danger:hover { background: color-mix(in srgb, var(--red) 10%, transparent); }
+  button.small { padding: 3px 10px; font-size: 12.5px; }
+  input, select, textarea { background: var(--input); color: var(--text);
+           border: 1px solid var(--border2); border-radius: var(--radius-sm);
+           padding: 7px 10px; font-size: 13.5px; width: 100%; }
+  input:disabled, select:disabled { opacity: .5; }
+  input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+  button:focus-visible, input:focus-visible, select:focus-visible,
+  textarea:focus-visible, tr[tabindex]:focus-visible, nav#tabs button:focus-visible {
+           outline: 2px solid var(--accent); outline-offset: 1px; }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); outline: none; }
+
+  /* ---- backends tab ------------------------------------------------------ */
+  .dots-btn { background: none; border: 1px solid transparent; color: var(--muted);
+           padding: 4px 9px; font-size: 15px; line-height: 1; }
+  .dots-btn:hover { border-color: var(--border2); color: var(--text); }
+  .bmenu { position: fixed; background: var(--panel); border: 1px solid var(--border);
+           border-radius: var(--radius); box-shadow: 0 8px 24px rgba(0,0,0,.4);
+           padding: 5px; z-index: 45; min-width: 140px; }
+  .bmenu button { display: block; width: 100%; text-align: left; background: none;
+           border: none; color: var(--red); padding: 7px 10px; font-size: 13px;
+           border-radius: var(--radius-sm); cursor: pointer; }
+  .bmenu button:hover { background: var(--raised); }
+
+  /* ---- modals ------------------------------------------------------------- */
+  #overlay { position: fixed; inset: 0; background: rgba(4, 6, 10, .62);
+           display: none; align-items: flex-start; justify-content: center;
+           z-index: 50; overflow-y: auto; padding: 6vh 16px 40px; }
+  #overlay.open { display: flex; }
+  .modal { background: var(--panel); border: 1px solid var(--border2);
+           border-radius: var(--radius); width: 100%; max-width: 760px;
+           padding: 20px 22px; box-shadow: 0 16px 48px rgba(0,0,0,.5); }
+  .modal.narrow { max-width: 460px; }
+  .modal h3 { margin: 0 0 4px; font-size: 16px; }
+  .modal .dsub { font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
+  fieldset { border: 1px solid var(--border); border-radius: var(--radius-sm);
+           padding: 12px 14px 14px; margin: 0 0 14px; min-width: 0; }
+  legend { padding: 0 7px; font-size: 12px; letter-spacing: .8px;
+           text-transform: uppercase; color: var(--muted); }
+  .fgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+           gap: 12px 16px; }
+  .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .field > span { font-size: 13px; }
+  .field .why { display: block; font-size: 12px; color: var(--faint); }
+  .field.wide { grid-column: 1 / -1; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px;
+           cursor: pointer; user-select: none; }
+  .autochk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
+           color: var(--muted); cursor: pointer; user-select: none; }
+  .formerr { color: var(--red); font-size: 13px; margin-top: 10px; min-height: 0; }
+  .warnbox { color: var(--amber); font-size: 13px; margin-top: 10px; line-height: 1.5; }
+  .modal .actions { margin-top: 16px; display: flex; gap: 10px; align-items: center;
+           flex-wrap: wrap; }
+  #testconn-result { font-size: 13px; }
+
+  /* ---- settings tab -------------------------------------------------------- */
+  .setcols { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(340px, 1fr);
+           gap: 16px; align-items: start; }
+  @media (max-width: 900px) { .setcols { grid-template-columns: 1fr; } }
+  .spanel { background: var(--panel); border: 1px solid var(--border);
+           border-radius: var(--radius); padding: 18px 20px; }
+  .spanel h3 { margin: 0; font-size: 15px; display: inline; }
+  .dirtybadge { display: none; margin-left: 10px; font-size: 12px; color: var(--amber);
+           border: 1px solid color-mix(in srgb, var(--amber) 55%, transparent);
+           background: color-mix(in srgb, var(--amber) 10%, transparent);
+           border-radius: 999px; padding: 1px 10px; }
+  .dirtybadge.show { display: inline-block; }
+  .sfield { margin-top: 16px; }
+  .sfield > label { display: block; font-size: 13.5px; margin-bottom: 6px; }
+  .sfield .why { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  .orderlist { display: flex; flex-direction: column; gap: 6px; }
+  .orderrow { display: flex; align-items: center; gap: 8px; background: var(--input);
+           border: 1px solid var(--border); border-radius: var(--radius-sm);
+           padding: 6px 10px; }
+  .orderrow .pos { color: var(--muted); font: 12.5px var(--mono); width: 20px; }
+  .orderrow b { font-weight: 500; font-family: var(--mono); flex: 1;
+           overflow: hidden; text-overflow: ellipsis; }
+  .orderrow button { padding: 1px 8px; font-size: 12.5px; }
+  .kv-table { width: 100%; border-collapse: collapse; }
+  .kv-table td { padding: 9px 2px; border-bottom: 1px solid var(--border);
+           font-size: 13.5px; white-space: normal; }
+  .kv-table tr:last-child td { border-bottom: none; }
+  .kv-table td:last-child { text-align: right; font-family: var(--mono);
+           font-size: 13px; color: var(--text); }
+
+  /* ---- danger zone ------------------------------------------------------------ */
+  .dangerzone { border: 1px solid color-mix(in srgb, var(--red) 55%, transparent);
+           border-radius: var(--radius); padding: 16px 18px; margin-top: 18px; }
+  .dangerzone h3 { color: var(--red); margin: 0 0 8px; font-size: 14px; }
+  .dangerzone .dz-controls { display: flex; gap: 10px; align-items: center;
+           flex-wrap: wrap; margin-top: 12px; }
+  .dangerzone select { width: auto; }
+  .dangerzone input { width: 190px; }
+
+  /* ---- sign-in gate ---------------------------------------------------------- */
+  .gate { max-width: 440px; margin: 40px auto; text-align: center; }
+  .gate .row { justify-content: center; margin-top: 12px; }
+  .gate input { max-width: 300px; }
+
+  @media (max-width: 760px) {
+    header { padding: 0 14px; }
     main { padding: 14px 12px 60px; }
-    #live { margin-left: 0; width: 100%; }
-    .cards { grid-template-columns: 1fr; }
-    td > .det { grid-template-columns: 1fr; }
+    .kpis { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+    th, td { padding: 7px 10px; }
   }
-  /* the page is public; login only unlocks mutations. body.locked hides
-     every control that changes something, .visitor-only is the inverse. */
-  body.locked .admin-only { display: none !important; }
-  body:not(.locked) .visitor-only { display: none !important; }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
 </style>
 </head>
-<body class="locked">
+<body>
+<noscript><p style="padding:20px">Waypoint's dashboard needs JavaScript; the JSON APIs (/_status, /_view, /v1/*) work without it.</p></noscript>
+
 <header>
-  <h1><span class="logo">ⓦ</span> Waypoint</h1>
-  <a class="chip" id="version" href="https://github.com/id0ntplaygam3s/waypoint" target="_blank" rel="noopener" data-tip="The Waypoint version running. After updating the image/container this should match the new tag. Clicking it opens the project on GitHub."></a>
-  <span class="chip" id="queuesum" data-tip="Requests waiting for a free inference slot right now. Persistent queueing under normal load means you need more slots or more backends."></span>
-  <span id="live" data-tip="The dashboard polls the router every 2 s. Red means this browser cannot reach Waypoint.">connecting…</span>
+  <div class="brand">Waypoint</div>
+  <div id="versionline">v— · …</div>
+  <nav id="tabs" role="tablist" aria-label="Dashboard sections">
+    <button role="tab" data-tab="overview">Overview</button>
+    <button role="tab" data-tab="routing">Routing</button>
+    <button role="tab" data-tab="backends">Backends</button>
+    <button role="tab" data-tab="learned">Learned stats</button>
+    <button role="tab" data-tab="settings">Settings</button>
+  </nav>
+  <div class="spacer"></div>
+  <div id="live" role="status">live</div>
+  <div id="usermenu">
+    <button id="userbtn" class="signin" aria-haspopup="true">Sign in</button>
+    <div class="menu" id="usermenu-panel">
+      <div class="menu-note" id="menunote" hidden></div>
+      <button id="menusignin">Sign in…</button>
+      <button id="menupw">Change password…</button>
+      <button id="menusignout" class="danger">Sign out</button>
+    </div>
+  </div>
 </header>
+
 <main>
-  <div class="banner" id="banner" hidden data-tip="Shown when this browser cannot reach the router. Routing keeps working — only the dashboard feed is affected."></div>
+  <div class="banner" id="banner" hidden></div>
 
-  <h2>Fleet</h2>
-  <div class="cards" id="fleet"><div class="loading">loading fleet…</div></div>
-
-  <h2>Recent routing decisions <span class="hint">click a row for the ETA breakdown</span></h2>
-  <div class="tablewrap">
-    <table id="decisions">
-      <thead><tr><th data-tip="When the router made this decision. Click a row (or focus it and press Enter) for the full breakdown.">when</th><th data-tip="Model the client asked for (after alias resolution).">model</th><th data-tip="Backend this request was routed to.">→ backend</th>
-      <th class="num" data-tip="Predicted time-to-completion when the router chose: queue wait + model load if cold + prefill + generation, minus any prompt-cache saving.">ETA</th><th class="num" data-tip="Measured decision-to-completion time, next to the prediction. &quot;~&quot; means still running; streams the client abandoned early are marked &quot;cancelled&quot; - that is not a prediction miss.">actual</th><th data-tip="Why this backend won. A wait for a free slot is stated first.">reason</th><th aria-label="expand"></th></tr></thead>
-      <tbody><tr><td colspan="7" class="loading">loading…</td></tr></tbody>
-    </table>
-  </div>
-  <div id="decmore" hidden style="margin-top:8px">
-    <button id="decexpandbtn" data-tip="The table shows the newest 25 decisions; expand to see the rest of the recent log (up to 50).">Show all</button>
-  </div>
-
-  <section id="admin">
-  <h2>Admin <span class="hint" id="adminhint">sign in to add / edit / delete and change settings</span></h2>
-
-  <div id="login" class="panel visitor-only">
-    <h3>Log in to make changes</h3>
-    <div class="mono-small" style="margin-bottom:8px">this page is public — signing in enables add / edit / delete
-      and settings</div>
-    <div class="row"><input type="password" id="pw" placeholder="admin password"
-         autocomplete="current-password" style="flex:1">
-    <button class="primary" id="loginbtn">Log in</button></div>
-    <div class="err" id="loginerr"></div>
-  </div>
-
-  <div class="row admin-only">
-    <span class="muted small" id="signinrow">logged in · data refreshes itself every few seconds · you stay signed in across reloads</span>
-    <span class="spacer"></span>
-    <button id="signoutbtn" data-tip="Back to the public read-only view — nothing is deleted.">Sign out</button>
-  </div>
-
-    <h2>Learned speeds <span class="hint">from real traffic · EWMA · config seeds are priors</span></h2>
-    <div class="tablewrap">
-      <table id="stats">
-        <thead><tr><th data-tip="Which backend these numbers are for.">backend</th><th class="num" data-tip="Learned output-generation speed — a moving average (EWMA) of recent requests; config seeds act as priors until traffic re-learns.">decode tok/s</th><th class="num" data-tip="Learned prompt-processing speed, same EWMA rules as decode.">prefill tok/s</th>
-        <th class="num" data-tip="Learned time to load the model from cold. Stays — until a cold request has actually been observed.">cold load s</th><th class="num" data-tip="Average output length learned from traffic — used to predict generation time.">avg out tokens</th><th class="num" data-tip="Robust output-length prediction for ETA: the median of the recent completion window (resists outlier tails), shrunk toward the configured default while the window is thin. This - not the EWMA mean - is what the router prices generation at.">ETA len ~</th><th class="num" data-tip="Prompt-cache evidence from the engine: fraction of recent completed requests that reported a cache hit, and how many were observed. The sticky-session prefill credit shrinks from this evidence; fewer than 5 observations ('weak') means the credit is still mostly the static assumption.">cache hit</th><th class="num" data-tip="Requests contributing to the speed estimates.">samples</th>
-        <th class="num" data-tip="Total requests completed on this backend.">total requests</th><th class="admin-only"></th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </div>
-    <div class="row admin-only">
-      <button id="resetallbtn" class="danger" data-tip="Delete learned stats for every backend and start over from config seeds. Traffic re-learns within a few requests.">Delete all learned stats</button>
-      <span class="mono-small">forgets everything; config seeds take over until re-learned</span>
-    </div>
-
+  <!-- ============ Overview ============ -->
+  <section class="tab" id="tab-overview" aria-label="Overview">
+    <div class="kpis" id="kpis"><div class="empty">Loading…</div></div>
     <h2>Backends</h2>
-    <div class="tablewrap">
-      <table id="backends">
-        <thead><tr><th data-tip="Stable identifier — used in stats, config and the API. Cannot be changed after creation.">id</th><th data-tip="Friendly label shown on dashboard cards.">name</th><th data-tip="The engine's OpenAI-compatible endpoint. The &quot;reports:&quot; line is what the engine says it currently serves.">base url</th><th data-tip="Live health from probes — probes never wake a sleeping engine.">state</th><th class="num" data-tip="In-flight requests on this backend right now.">active</th>
-        <th class="num" data-tip="Consecutive probe failures — Waypoint stops routing to it after a few.">failures</th><th data-tip="✓ routes traffic · ✗ excluded from routing.">enabled</th><th class="num" data-tip="Concurrent requests this machine handles — auto follows the engine's report; a manual value wins. Hover for the source.">slots</th><th class="admin-only"></th></tr></thead>
-        <tbody></tbody>
+    <div class="cards" id="cards"></div>
+    <h2>Recent events</h2>
+    <div class="tablewrap tall" id="events-wrap">
+      <table>
+        <thead><tr><th>When</th><th>Backend</th><th>Event</th></tr></thead>
+        <tbody id="events-body"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
-    <div class="row admin-only"><button class="primary" id="addbtn" data-tip="Add a machine to the fleet — Waypoint starts probing it as soon as you save.">+ Add backend</button></div>
+  </section>
 
-    <div class="panel admin-only" id="editform" style="display:none; margin-top:12px">
-      <h3 id="formtitle">Add backend</h3>
-      <fieldset>
-        <legend>connection</legend>
-        <div class="fgrid">
-          <div class="field"><span data-tip="Short permanent identifier used in stats, config and API calls (e.g. &quot;pc&quot;, &quot;s1&quot;) — cannot be changed after creation.">id *<span class="why">stable identifier; used in stats and config</span></span>
-            <input id="f_id" autocomplete="off"></div>
-          <div class="field"><span data-tip="Cosmetic label shown on dashboard cards — change freely.">name *<span class="why">friendly label for the dashboard</span></span>
-            <input id="f_name" autocomplete="off"></div>
-          <div class="field"><span data-tip="Where this engine speaks OpenAI-compatible HTTP, e.g. http://192.0.2.10:8080/v1. Waypoint appends the endpoint paths itself.">base url *<span class="why">OpenAI-compatible endpoint</span></span>
-            <input id="f_base_url" placeholder="http://host:port/v1" autocomplete="off"></div>
-          <div class="field"><span data-tip="Probe endpoint; blank derives it from base url. Probes run every few seconds but never wake a sleeping engine — if your health endpoint forces a model load, point this somewhere harmless.">health url<span class="why">blank = derived from base url; probes never wake the engine</span></span>
-            <input id="f_health_url" placeholder="http://host:port/health" autocomplete="off"></div>
-          <div class="field"><span data-tip="Key Waypoint sends to this engine. Leave blank unless it requires one — prefer the env var below so the secret stays out of config.">api key (direct)<span class="why">leave blank unless the engine needs one; prefer an env var</span></span>
-            <input id="f_api_key" type="password" autocomplete="new-password"></div>
-          <div class="field"><span data-tip="Name of the env var on the Waypoint container holding the upstream key (e.g. WP_KEY_S1) — cleaner than pasting the key itself.">api key env var<span class="why">name of the environment variable holding the upstream key</span></span>
-            <input id="f_api_key_env" placeholder="e.g. WP_KEY_S1" autocomplete="off"></div>
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>served models</legend>
-        <div class="fgrid">
-          <div class="field"><span data-tip="Model ids this box serves, comma separated. Requests for anything else are never sent here. On auto, Waypoint follows what the engine reports it serves.">models<span class="why">upstream model ids this box serves (comma separated)</span></span>
-            <input id="f_models" placeholder="mistral-7b-instruct, …" autocomplete="off">
-            <label class="autochk"><input type="checkbox" id="a_models" data-f="models"> auto — follow the engine's reports</label></div>
-          <div class="field wide"><span data-tip="Rename models for clients: client-name=upstream-wire-id per line. Use when two boxes serve the same logical model under different ids. Blank = serve the models list as-is.">serves — client name → upstream wire id, one per line<span class="why">blank = serve `models` as-is; lets one logical model reach boxes with different upstream ids</span></span>
-            <textarea id="f_serves" rows="3" placeholder="mistral-7b=mistral-7b-instruct-q4_k_m"></textarea></div>
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>capacity &amp; learning seeds</legend>
-        <div class="fgrid">
-          <div class="field"><span data-tip="Parallel requests this machine truly handles. Too high → requests queue longer than the router thinks; too low → the box sits idle. On auto, Waypoint uses the engine's own report (llama.cpp's /props).">slots<span class="why">parallel inference slots; auto = engine-reported</span></span>
-            <input id="f_slots" type="number" min="1">
-            <label class="autochk"><input type="checkbox" id="a_slots" data-f="slots"> auto</label></div>
-          <div class="field"><span data-tip="Context window in tokens. 0 = unknown. On auto, Waypoint uses the window the engine reports; a manual value always wins over detection.">max context<span class="why">0 = unknown; auto = engine-reported window</span></span>
-            <input id="f_max_context" type="number">
-            <label class="autochk"><input type="checkbox" id="a_max_context" data-f="max_context"> auto</label></div>
-          <div class="field"><span data-tip="Prior guess of generation speed (tok/s), used only until real traffic re-learns. 0 = no prior — the router stays cautious until it has samples.">seed decode tok/s<span class="why">0 = no prior; real traffic takes over</span></span>
-            <input id="f_seed_decode_tps" type="number" step="any"></div>
-          <div class="field"><span data-tip="Prior guess of prompt-processing speed. Same rules as the decode seed.">seed prefill tok/s<span class="why">0 = no prior</span></span>
-            <input id="f_seed_prefill_tps" type="number" step="any"></div>
-          <div class="field"><span data-tip="Prior guess of cold model load time. Key for idle-unload boxes: the router adds this to a sleeping backend's ETA so it doesn't win unfairly.">seed cold load s<span class="why">seconds to load the model when unloaded; 0 = no prior</span></span>
-            <input id="f_seed_cold_load_s" type="number" step="any"></div>
-          <div class="field"><span data-tip="Idle time before this engine unloads the model — an informational mirror of the engine's own setting; predicts cold loads, changes nothing. On auto, Waypoint mirrors what the engine reports.">idle unload s<span class="why">engine unloads after this idle (0 = never); informational</span></span>
-            <input id="f_idle_unload_s" type="number" step="any">
-            <label class="autochk"><input type="checkbox" id="a_idle_unload_s" data-f="idle_unload_s"> auto</label></div>
-          <div class="field"><span data-tip="0–10 quality score. Used only to pick &quot;best&quot; when the best-order list is empty.">quality<span class="why">higher = better; decides &quot;best&quot; when best order is empty</span></span>
-            <input id="f_quality" type="number"></div>
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>capabilities</legend>
-        <div class="row">
-          <label class="switch" data-tip="Off keeps this backend in config but never routes to it — useful during maintenance without deleting."><input type="checkbox" id="f_enabled"> routes traffic</label>
-          <label class="switch" data-tip="Off = requests using tool/function calls are never sent to this backend."><input type="checkbox" id="f_tools"> tool calls</label>
-          <label class="switch" data-tip="Whether this engine accepts images. On auto, Waypoint follows the engine's own report (/health, /props, /v1/models); a manual setting always wins."><input type="checkbox" id="f_vision"> vision</label>
-          <label class="autochk" style="margin-left:-4px"><input type="checkbox" id="a_vision" data-f="vision"> auto</label>
-          <span class="small muted" id="vision_hint"></span>
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>thermal guard <span class="small muted">(optional)</span></legend>
-        <div class="row">
-          <label class="switch" data-tip="On: Waypoint polls this box's GPU temperature and holds it out of routing while hot, releasing when a reading cools it. Off (default): temperature is never read. The hold is temporary — your &quot;routes traffic&quot; switch is never touched."><input type="checkbox" id="f_thermal_guard"> hold this box when its GPU is too hot</label>
-        </div>
-        <div class="fgrid">
-          <div class="field"><span data-tip="Temperature at/above which the guard holds this box out of routing.">hold at °C<span class="why">router stops dispatching here at or above this temperature</span></span>
-            <input id="f_thermal_disable_c" type="number" step="any"></div>
-          <div class="field"><span data-tip="Temperature at/below which a held box is released back into routing. Must stay below the hold threshold — the gap is the hysteresis that stops flip-flopping.">resume at °C<span class="why">routing resumes at or below this; must be below hold-at</span></span>
-            <input id="f_thermal_resume_c" type="number" step="any"></div>
-          <div class="field"><span data-tip="Where the temperature is read from. Empty = the engine's own /metrics (Strata-style JSON). Point this at any JSON endpoint exposing a temperature if your engine differs.">temp url<span class="why">JSON temperature endpoint; empty = engine /metrics</span></span>
-            <input id="f_temp_url" placeholder="default: engine /metrics" autocomplete="off"></div>
-        </div>
-      </fieldset>
-      <div class="warn" id="formwarn" style="display:none"></div>
-      <div class="row actions">
-        <button class="primary" id="savebtn" data-tip="Validate and save — on add, Waypoint begins probing the new backend immediately.">Save</button>
-        <button id="resetauto" style="display:none" data-tip="Put every auto-capable field back on auto — the engine's reports fill them in again from the next detection pass.">Reset all to auto</button>
-        <button id="cancelbtn" data-tip="Close without saving.">Cancel</button>
-        <span class="err" id="formerr"></span>
+  <!-- ============ Routing ============ -->
+  <section class="tab" id="tab-routing" aria-label="Routing">
+    <div class="filters">
+      <select id="rf-backend" aria-label="Filter by backend"><option value="all">Backend: all</option></select>
+      <select id="rf-model" aria-label="Filter by model"><option value="all">Model: all</option></select>
+      <select id="rf-outcome" aria-label="Filter by outcome">
+        <option value="all">Outcome: all</option>
+        <option value="ok">OK</option>
+        <option value="error">error</option>
+        <option value="cancelled">cancelled</option>
+        <option value="shed">shed</option>
+        <option value="inflight">in flight</option>
+        <option value="retried">retried</option>
+      </select>
+      <input id="rf-q" class="mono" placeholder="Search request id" aria-label="Search request id">
+    </div>
+    <div class="tablewrap tall" id="routing-wrap">
+      <table>
+        <thead><tr>
+          <th class="sortable" data-sort="ts">When <span class="sarrow"></span></th>
+          <th class="sortable" data-sort="backend">Backend <span class="sarrow"></span></th>
+          <th class="sortable num" data-sort="waited">Waited in queue <span class="sarrow"></span></th>
+          <th class="sortable num" data-sort="eta">Predicted run <span class="sarrow"></span></th>
+          <th class="sortable num" data-sort="actual">Actual run <span class="sarrow"></span></th>
+          <th>Model</th>
+          <th class="sortable" data-sort="result">Result <span class="sarrow"></span></th>
+        </tr></thead>
+        <tbody id="routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <div id="routing-detail"></div>
+    <button id="showallbtn" hidden></button>
+  </section>
+
+  <!-- ============ Backends (admin) ============ -->
+  <section class="tab" id="tab-backends" aria-label="Backends">
+    <div class="gate-slot"></div>
+    <div class="admin-body">
+      <h2>Backends</h2>
+      <div class="tablewrap" id="backends-wrap">
+        <table>
+          <thead><tr>
+            <th>ID / name</th><th>Base URL / model</th><th>State</th>
+            <th class="num">Active</th><th class="num">Failures</th><th class="num">Slots</th><th></th>
+          </tr></thead>
+          <tbody id="backends-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="row" style="margin-top:14px">
+        <button class="accent" id="addbackend">+ Add backend</button>
       </div>
     </div>
+  </section>
 
-    <h2>Settings</h2>
-    <div class="panel" id="settings">
-      <div class="mono-small visitor-only" id="settings_view" style="margin-bottom:10px"></div>
-      <div class="fgrid admin-only">
-        <div class="field"><span data-tip="What &quot;auto&quot; / &quot;fast&quot; / &quot;best&quot; resolve to when a client names no model. Must be a real model name — unset or circular makes routed requests fail.">default model<span class="why">what auto / fast / best resolve to when a request names no model</span></span>
-          <select id="s_default_model" data-tip="Pick the model that model-less requests should use. &quot;auto&quot; is not an option here — it would be circular."><option value="">(unset)</option></select></div>
-        <div class="field"><span data-tip="Shadow strategies are simulated beside the real ETA router for comparison only — traffic never follows them. Useful for checking how much the smart routing is actually winning.">shadow strategies<span class="why">alternatives tracked beside the ETA router; comparison only</span></span>
-          <div class="row" style="margin:0">
-            <label class="switch" data-tip="Also track what plain round-robin would have done — comparison only."><input type="checkbox" id="ss_round_robin"> round_robin</label>
-            <label class="switch" data-tip="Also track what fixed-priority order would have done — comparison only."><input type="checkbox" id="ss_fixed_priority"> fixed_priority</label>
+  <!-- ============ Learned stats (admin) ============ -->
+  <section class="tab" id="tab-learned" aria-label="Learned stats">
+    <div class="gate-slot"></div>
+    <div class="admin-body">
+      <h2>Learned speeds</h2>
+      <div class="tablewrap" id="learned-wrap">
+        <table>
+          <thead><tr>
+            <th>Backend</th><th class="num">Decode tok/s</th><th class="num">Prefill tok/s</th>
+            <th class="num">Cold load</th><th class="num">Avg output tokens</th>
+            <th class="num">Cache miss</th><th class="num">Samples</th>
+          </tr></thead>
+          <tbody id="learned-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hint" style="margin-top:10px">Each value is tagged <span class="tag" style="margin:0 3px">seed</span> until learned from traffic. Dots show confidence.</p>
+      <div class="dangerzone">
+        <h3>Danger zone</h3>
+        <div>Forget learned stats. Config seeds take over.</div>
+        <div class="dz-controls">
+          <span class="hint">Backend</span>
+          <select id="dz-backend" aria-label="Danger zone: backend"></select>
+          <span class="hint">· type <b class="mono">DELETE</b> to confirm</span>
+          <input id="dz-confirm" class="mono" placeholder="DELETE" aria-label="Type DELETE to confirm">
+          <button class="danger" id="dz-delete-one" disabled>Delete selected</button>
+          <button class="danger" id="dz-delete-all" disabled>Delete all</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ Settings (admin) ============ -->
+  <section class="tab" id="tab-settings" aria-label="Settings">
+    <div class="gate-slot"></div>
+    <div class="admin-body">
+      <div class="setcols" style="margin-top:2px">
+        <div class="spanel">
+          <h3>Live settings</h3><span class="dirtybadge" id="dirtybadge">● Unsaved changes</span>
+          <div class="sfield">
+            <label for="s-default-model">Default model</label>
+            <select id="s-default-model" class="mono"></select>
+            <div class="why">Used by auto / fast / best</div>
           </div>
-          <input id="s_shadow_custom" data-tip="Extra shadow strategies to track, comma separated. Comparison only." placeholder="extra strategies (comma separated)" autocomplete="off"></div>
-        <div class="field wide"><span data-tip="Backend order, best first — &quot;best&quot; requests walk this list and take the first machine that can handle the job. Empty = quality scores decide.">best order<span class="why">backend ids, best first — drives the &quot;best&quot; alias; empty = quality scores decide</span></span>
-          <div class="orderlist" id="s_best_list"></div>
-          <select id="s_best_add" data-tip="Append a backend to the &quot;best&quot; order — reorder with the arrows afterwards." style="max-width:260px"><option value="">+ add backend…</option></select></div>
+          <div class="sfield">
+            <label>Best order</label>
+            <div class="orderlist" id="best-order"></div>
+            <div class="row" style="margin-top:8px">
+              <select id="order-add" class="mono" style="width:auto" aria-label="Add backend to best order"><option value="">+ add…</option></select>
+            </div>
+            <div class="why">Empty: quality scores decide</div>
+          </div>
+          <div class="sfield">
+            <label>Shadow strategies</label>
+            <div class="row" id="shadow-checks" style="background:var(--input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px"></div>
+            <div class="why">Not simulated: stored for a future comparison
+              pass — today nothing routes or compares with them</div>
+          </div>
+          <div class="sfield">
+            <label for="s-shadow-extra">Extra strategies</label>
+            <input id="s-shadow-extra" class="mono" placeholder="comma separated" autocomplete="off">
+            <div class="why">Optional</div>
+          </div>
+          <div class="actions" style="margin-top:18px">
+            <button class="accent" id="s-save" disabled>Save changes</button>
+          </div>
+        </div>
+        <div class="spanel">
+          <h3>Startup settings · restart required</h3>
+          <div class="why" style="margin:4px 0 8px">Read-only. Edit config and restart.</div>
+          <table class="kv-table" id="startup-table"></table>
+        </div>
       </div>
-      <div class="row actions admin-only">
-        <button class="primary" id="savesettingsbtn" data-tip="Apply routing settings — later decisions use them immediately.">Save settings</button>
-        <span class="err" id="settingserr"></span>
-      </div>
-      <div class="facts" id="facts" style="margin-top:14px"></div>
-      <div class="mono-small" style="margin-top:8px" data-tip="These values come from config or the app deployment — the dashboard shows them read-only.">greyed facts live in config / app settings — restart to change</div>
-    </div>
-
-    <h2 class="admin-only">Change admin password</h2>
-    <div class="panel admin-only">
-      <div class="fgrid">
-        <div class="field"><span data-tip="The password you log in with today.">current password</span>
-          <input type="password" id="p_cur" autocomplete="current-password"></div>
-        <div class="field"><span data-tip="At least 8 characters — length matters more than symbols here.">new password<span class="why">min 8 characters</span></span>
-          <input type="password" id="p_new" autocomplete="new-password"></div>
-        <div class="field"><span data-tip="Type it again to catch typos.">repeat new password</span>
-          <input type="password" id="p_new2" autocomplete="new-password"></div>
-      </div>
-      <div class="row actions">
-        <button class="primary" id="savepwbtn" data-tip="Change the admin password — other logged-in browsers are signed out, this one stays.">Change password</button>
-        <span class="err" id="pwerr"></span>
-      </div>
-      <div class="mono-small" style="margin-top:6px">
-        other logged-in browsers are signed out; this one stays logged in</div>
     </div>
   </section>
 </main>
-<footer id="credits"><a href="https://github.com/id0ntplaygam3s/waypoint" target="_blank" rel="noopener">waypoint · built by <span class="cred">id0ntplaygam3s</span></a></footer>
-<div id="toast"></div>
+
+<div id="overlay"><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
+<div id="toast" role="status"></div>
 
 <script>
 "use strict";
+/* ============================================================================
+   Waypoint dashboard (0.6.0). Single file, no build step, no external calls:
+   reads the public /_view + /_status feeds; admin mutations go through
+   /admin/api/* with the CSRF token from the login response (localStorage,
+   so a reload stays signed in). Presentation only - nothing here changes
+   routing, and every figure comes from the live feeds: no hardcoded data.
+   ========================================================================= */
+
 const $ = id => document.getElementById(id);
-const CSRF_KEY = "wp.admin_csrf";   // localStorage: survives reload + browser restart
-let csrf = "";            // current session token; cookie carries the session
-let editingId = null;     // null = closed, "" = new backend
-let lastStatus = null;
-let adminUnlocked = false;
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+const CSRF_KEY = "wp.admin_csrf";
+const ADMIN_TABS = ["backends", "learned", "settings"];
+const AUTO_FIELDS = ["models", "vision", "max_context", "slots", "idle_unload_s"];
+const KNOWN_SHADOWS = ["round_robin", "fixed_priority"];
+
+let view = null;            // /_view payload (logged-out feed)
+let viewAdmin = null;       // /admin/api/dashboard slice (signed in, or open mode)
+let status = null;          // /_status payload
+let signedIn = false;
+let csrf = "";
 // server truth on the edit policy (settings.login_required, rides along on
 // every feed). Assume "required" until the first fetch says otherwise -
-// the safe side while unknown.
+// the safe side while unknown. Open mode (false): the admin tabs work
+// without a session and the server accepts edits without CSRF.
 let loginRequired = true;
-let lastAdminPull = 0;    // throttle for the admin-data auto-refresh
-// settings-widget state (rebuilt from the server until the admin edits them)
-let knownModels = [];     // union of client-facing model names across backends
-let backendIds = [];      // configured backend ids, in config order
-let bestOrder = [];       // best_order list being edited
-let bestDirty = false;    // admin changed it since last server sync
-let shadowDirty = false;
+let activeTab = "overview";
 
-const STATE_CLASS = {
-  online_loaded: "b-green", online_idle: "b-blue", loading: "b-amber",
-  suspect: "b-amber", offline: "b-red", unknown: "b-gray", disabled: "b-gray",
-};
-const STATE_COLOR = {
-  online_loaded: "var(--green)", online_idle: "var(--blue)", loading: "var(--amber)",
-  suspect: "var(--amber)", offline: "var(--red)", unknown: "var(--gray)",
-  disabled: "var(--gray)",
-};
-const KNOWN_SHADOWS = ["round_robin", "fixed_priority"];
-// plain words for the badges; the raw engine state stays in the tooltip
-const STATE_LABEL = {
-  online_loaded: "loaded", online_idle: "asleep", online_loading: "loading",
-  suspect: "suspect", offline: "offline", unknown: "unknown", disabled: "disabled",
-};
-const STATE_TIP = {
-  online_loaded: "Model loaded and ready — new requests start here immediately.",
-  online_idle: "Engine up but the model was unloaded by idle timeout — the first request pays a reload.",
-  loading: "Model is (re)loading — requests to this backend wait until it is ready.",
-  suspect: "Health probes are failing but not conclusive yet — Waypoint avoids routing here.",
-  offline: "Unreachable — no traffic goes here until probes recover.",
-  unknown: "No health data yet (just added, or never probed successfully).",
-  disabled: "Switched off in the backend form — kept in config, never routed to.",
-};
-const esc = s => String(s).replace(/[&<>"']/g,
-  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// routing tab UI state (survives refresh by design)
+const routing = { backend: "all", model: "all", outcome: "all", q: "",
+                  sortKey: "ts", sortDir: -1, showAll: false, selRid: null };
 
-// ---------- hover tooltips: any element carrying data-tip ----------
-const tipEl = document.createElement("div");
-tipEl.id = "tip";
-document.body.appendChild(tipEl);
-let tipTarget = null;
-function showTip(t) {
-  const txt = t.getAttribute("data-tip");
-  if (!txt) return;
-  tipTarget = t;
-  tipEl.textContent = txt;
-  tipEl.style.display = "block";
-  const r = t.getBoundingClientRect(), tr = tipEl.getBoundingClientRect();
-  let x = r.left + r.width / 2 - tr.width / 2;
-  x = Math.max(8, Math.min(x, innerWidth - tr.width - 8));
-  let y = r.top - tr.height - 8;
-  if (y < 8) y = Math.min(r.bottom + 8, innerHeight - tr.height - 8);   // flip below
-  tipEl.style.left = x + "px";
-  tipEl.style.top = y + "px";
-}
-function hideTip() { tipTarget = null; tipEl.style.display = "none"; }
-function pruneTip() { if (tipTarget && !document.contains(tipTarget)) hideTip(); }
-document.addEventListener("mouseover", e => {
-  const t = e.target.closest && e.target.closest("[data-tip]");
-  if (t) { if (t !== tipTarget) showTip(t); }
-  else if (tipTarget) hideTip();
-});
-document.addEventListener("focusin", e => {
-  const t = e.target.closest && e.target.closest("[data-tip]");
-  if (t) showTip(t);
-});
-document.addEventListener("focusout", hideTip);
-addEventListener("scroll", hideTip, true);
-addEventListener("resize", hideTip);
+// ---------- formatting ----------
 
-function toast(msg, bad) {
-  const t = $("toast");
-  t.textContent = msg;
-  t.className = bad ? "bad" : "";
-  t.style.display = "block";
-  clearTimeout(t._h);
-  t._h = setTimeout(() => (t.style.display = "none"), 4000);
-}
-
-function ago(ts) {
-  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
-  if (s < 60) return s + "s ago";
-  if (s < 3600) return Math.round(s / 60) + "m ago";
-  return Math.round(s / 3600) + "h ago";
-}
-
-// ---------- shared formatting: every duration/number reads the same way ----------
-function fmtDur(v) {
-  if (v === null || v === undefined || v === "" || isNaN(+v)) return "—";
-  const s = +v;
-  if (s < 0) return "—";
+function fmtS(v) {                       // seconds -> human, never "0" lies
+  if (v == null || isNaN(v)) return "—";
+  const s = Number(v);
   if (s < 10) return s.toFixed(1) + "s";
   if (s < 60) return Math.round(s) + "s";
   const m = Math.floor(s / 60), r = Math.round(s % 60);
-  if (m < 60) return r ? m + "m " + r + "s" : m + "m";
-  const h = Math.floor(m / 60), rm = m % 60;
-  return rm ? h + "h " + rm + "m" : h + "h";
+  return r ? m + "m " + r + "s" : m + "m";
 }
+function fmt1(v) { return v == null ? "—" : Number(v).toFixed(1); }
 function fmtNum(v) {
-  if (v === null || v === undefined || v === "" || isNaN(+v)) return "—";
-  const n = +v;
-  if (Math.abs(n) >= 10000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
-  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+  return v == null ? "—" : Number(v).toLocaleString("en-US", { maximumFractionDigits: 1 });
+}
+// elapsed-seconds -> "3m ago" (the feeds carry BOTH timestamps and elapsed
+// durations - /_status last_busy_s is seconds-since, decisions ts is a stamp)
+function agoDur(sec) {
+  if (sec == null || isNaN(sec)) return "—";
+  const s = Math.max(0, Number(sec));
+  if (s < 10) return "just now";
+  if (s < 60) return Math.round(s) + "s ago";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  if (s < 86400) { const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+    return m ? h + "h " + m + "m ago" : h + "h ago"; }
+  return Math.round(s / 86400) + "d ago";
+}
+function ago(ts) {
+  if (!ts) return "—";
+  return agoDur(Date.now() / 1000 - ts);
+}
+function absTime(ts) {
+  return ts ? new Date(ts * 1000).toLocaleString() : "";
 }
 
-async function api(path, method, body) {
-  const opts = { method, credentials: "same-origin" };
-  // mutations always carry the CSRF token - including bodyless DELETEs
-  if (method !== "GET" && csrf) opts.headers = { "X-CSRF-Token": csrf };
-  if (body !== undefined) {
-    opts.headers = opts.headers || {};
-    opts.headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(body);
-  }
-  const r = await fetch(path, opts);
-  if (r.status === 401 && path.startsWith("/admin/api")) {
-    // the server demands a session: our open-mode assumption is stale
-    // (operator flipped login_required and restarted) - flip it before
-    // re-chroming, or the open chrome would keep fetching the guarded feed
-    loginRequired = true;
-    lockAdmin();
-    throw new Error("session expired — log in again");
-  }
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
-  return data;
+// ---------- state vocabulary ----------
+
+const STATE_CHIP = {
+  online_loaded: ["c-green", "Ready"],
+  online_idle:   ["c-amber", "Asleep"],
+  online_loading:["c-amber", "Waking"],
+  offline:       ["c-red", "Offline"],
+  unknown:       ["c-gray", "Unknown"],
+};
+function stateChip(b, st) {
+  if (b && b.enabled === false) return '<span class="chip c-gray">Disabled</span>';
+  const s = (st && st.state) || "unknown";
+  const [cls, label] = STATE_CHIP[s] || STATE_CHIP.unknown;
+  return `<span class="chip ${cls}">${label}</span>`;
 }
-
-// ---------- fleet + decisions (public /_status, 2 s poll) ----------
-
-function renderFleet(st) {
-  const fleet = $("fleet");
-  const entries = Object.entries(st.backends || {});
-  if (!entries.length) {
-    fleet.innerHTML = `<div class="loading">no backends configured` +
-      (adminUnlocked ? ` — add one under Admin below.`
-                     : ` — the operator can add one after signing in under Admin below.`) +
-      `</div>`;
-    return;
-  }
-  fleet.innerHTML = "";
-  for (const [bid, b] of entries) {
-    const card = document.createElement("div");
-    card.className = "card";
-    const cls = STATE_CLASS[b.state] || "b-gray";
-    card.style.borderLeft = "3px solid " + (STATE_COLOR[b.state] || "var(--gray)");
-    // what the box is doing right now, in one line
-    let unload = "";
-    if (b.state === "online_idle") unload = `asleep — the first request pays a cold load`;
-    else if (b.state === "online_loading") unload = `loading the model now`;
-    else if (b.state === "online_loaded" && b.idle_unload_s > 0) {
-      // the engine's idle timer restarts with each request; last_busy_s is
-      // the age of the most recent one, so the remainder is the countdown
-      if (b.last_busy_s == null) unload = `unloads after <b>${fmtDur(b.idle_unload_s)}</b> idle`;
-      else {
-        const left = b.idle_unload_s - b.last_busy_s;
-        unload = left > 0.5 ? `unloads in <b>~${fmtDur(left)}</b> idle` : `unloading…`;
-      }
-    } else if (b.state === "online_loaded") unload = `stays loaded`;
-    card.innerHTML =
-      `<div class="top"><span class="badge ${cls}" data-tip="Engine state &quot;${esc(b.state)}&quot;. ${esc(STATE_TIP[b.state] || "")}">${esc(STATE_LABEL[b.state] || b.state)}</span>` +
-      (b.thermal_hold ? `<span class="badge b-red" data-tip="Thermal guard: GPU is at/above the hold threshold — the router keeps new work off this box until a reading cools it below the resume threshold. The engine itself is healthy.">THERMAL HOLD</span>` : "") +
-      `<span class="name" data-tip="Backend id — edit its settings in the Backends table under Admin.">${esc(bid)}</span></div>` +
-      (b.model ? `<div class="sub" data-tip="Model the engine currently reports it serves.">${esc(b.model)}</div>` : "") +
-      `<div class="kv">` +
-      `<span data-tip="In-flight requests right now vs the parallel slots this machine handles.">slots <b>${b.active} / ${b.slots ?? "?"}</b></span>` +
-      `<span data-tip="Learned output speed from real traffic (moving average). &quot;—&quot; until a request completes here — config seeds may be guiding routing meanwhile.">decode <b>${b.decode_tps ? fmtNum(b.decode_tps) + " tok/s" : "—"}</b></span>` +
-      `<span data-tip="Round-trip time of the last health probe. Rising numbers can mean the box is getting busy.">latency <b>${b.latency_ms == null ? "—" : b.latency_ms + " ms"}</b></span>` +
-      (b.temp_c != null ? `<span data-tip="Last GPU temperature the thermal guard read. Routing resumes on its own once a reading cools below the resume threshold.">gpu <b>${Number(b.temp_c).toFixed(1)} °C</b></span>` : "") +
-      `</div>` +
-      (unload ? `<div class="kv"><span data-tip="Idle-unload window as reported by the engine — the countdown restarts with each request. After unload the first request pays a cold load.">${unload}</span></div>` : "") +
-      (b.last_error ? `<div class="err" data-tip="Last error seen from this backend.">${esc(b.last_error)}</div>` : "");
-    fleet.appendChild(card);
-  }
-}
-
-// expanded rows survive the 2 s repaint via this set; a repaint is skipped
-// entirely while nothing changed and nothing is running, so reading a row
-// in peace is the normal case
-const expandedDec = new Set();
-let lastDecJson = "";
-const DEC_LIMIT = 25;          // newest N decisions shown until "show all"
-let decShowAll = false;
-
-function decKey(d) { return d.rid + "@" + d.ts; }
-
-function detRow(d) {
-  const p = d.parts || {};
-  const hasParts = p.queue_wait_s !== undefined;
-  // queue segment: the wait actually served (waited_s — agrees with the
-  // reason column); older records without it fall back to the prediction
-  const queueS = d.waited_s != null ? d.waited_s : (p.queue_wait_s || 0);
-  const total = queueS + (p.load_wait_s || 0) +
-                (p.prefill_s || 0) + (p.decode_s || 0);
-  const seg = (v, cls, name) => (v > 0 && total > 0)
-    ? `<i class="${cls}" style="width:${(100 * v / total).toFixed(1)}%" ` +
-      `data-tip="${name}: ${fmtDur(v)}"></i>` : "";
-  const bars = hasParts
-    ? `<div class="det-bars">${seg(queueS, "seg-queue", "waited for a free slot")}` +
-      seg(p.load_wait_s, "seg-load", "cold model load") +
-      seg(p.prefill_s, "seg-prefill", "prompt processing") +
-      seg(p.decode_s, "seg-decode", "token generation") +
-      (p.cache_saves_s
-        ? `<i class="seg-cache" style="width:12%" data-tip="prompt-cache saving: -${fmtDur(p.cache_saves_s)}"></i>`
-        : "") +
-      `</div>`
-    : "";
-  const nums = hasParts
-    ? [`queue <b>${fmtDur(queueS)}</b>`, `cold load <b>${fmtDur(p.load_wait_s)}</b>`,
-       `prefill <b>${fmtDur(p.prefill_s)}</b>`,
-       `generation <b>${fmtDur(p.decode_s)}</b>` +
-       (p.out_pred ? ` at <b>~${p.out_pred} tokens</b>` : "")]
-        .join(" · ") +
-      (p.cache_saves_s
-        ? ` · cache saves <b>−${fmtDur(p.cache_saves_s)}</b>` +
-          (p.cache_remainder != null
-            ? ` (pays <b>${Math.round(p.cache_remainder * 100)}%</b> of prefill)`
-            : "")
-        : "")
-    : `breakdown unavailable (recorded by an older version)`;
-  const alts = Object.entries(d.alternatives || {})
-    .filter(([bid]) => bid !== d.backend)
-    .sort((a, b) => a[1] - b[1])
-    .map(([bid, s]) => `${esc(bid)} <b>${fmtDur(s)}</b>`)
-    .join(" · ");
-  const run = d.actual_s == null
-    ? ` · <span class="muted">still running</span>`
-    : d.outcome === "cancelled"
-      ? ` · <span class="muted">cancelled after <b>${fmtDur(d.actual_s)}</b></span>` +
-        (d.ttft_s != null ? ` · first token <b>${fmtDur(d.ttft_s)}</b>` : "")
-      : d.outcome === "upstream_error"
-        ? ` · <span class="muted">upstream error after <b>${fmtDur(d.actual_s)}</b></span>`
-        : ` · actual <b>${fmtDur(d.actual_s)}</b>` +
-          (d.ttft_s != null ? ` · first token <b>${fmtDur(d.ttft_s)}</b>` : "");
-  // eta_s is the prediction made at dispatch; the wait already happened
-  const waitNote = queueS >= 0.05 ? `${fmtDur(queueS)} wait + ` : "";
-  return `<tr class="det"><td colspan="7"><div class="det">` +
-    `<div><span class="det-label">ETA breakdown — ${waitNote}predicted ${fmtDur(d.eta_s)}</span>` +
-    bars + `<div class="det-nums">${nums}</div>` +
-    `<div class="det-legend"><span><i class="seg-queue"></i>queue</span>` +
-    `<span><i class="seg-load"></i>cold load</span><span><i class="seg-prefill"></i>prefill</span>` +
-    `<span><i class="seg-decode"></i>generation</span></div></div>` +
-    `<div><span class="det-label">alternatives at decision time — predicted totals, lower wins</span>` +
-    `<div class="det-nums">${alts || `${esc(d.backend)} was the only backend that could take this`}</div>` +
-    `<div style="margin-top:10px"><span class="det-label">request</span>` +
-    `<div class="det-nums">${esc(d.rid)}${run}</div></div></div>` +
-    `</div></td></tr>`;
-}
-
-function renderDecisions(st, force) {
-  const all = (st.decisions || []).slice().reverse();   // newest first
-  const json = JSON.stringify(all);
-  // shed rows never carry actual_s (they were refused, not run) - they must
-  // not count as "still running", or the change-guard below would never fire
-  const running = all.some(d => d.actual_s == null && !d.shed);
-  if (!force && json === lastDecJson && !running) return;
-  lastDecJson = json;
-  const list = decShowAll ? all : all.slice(0, DEC_LIMIT);
-  const now = Date.now() / 1000;
-  const rows = [];
-  for (const d of list) {
-    // Queue shed (0.5.2): a request the queue REFUSED with 429 +
-    // Retry-After before any backend saw it. No ETA breakdown exists, so
-    // the row is not expandable - and it deliberately lacks class "dec"
-    // (the click/keyboard handlers key off that class) and data-key.
-    if (d.shed) {
-      rows.push(
-        `<tr class="shed-row" data-tip="Queue shed: the waiter gave up before a slot freed - the client got 429 + Retry-After, no backend was touched.">` +
-        `<td class="muted">${ago(d.ts)}</td>` +
-        `<td>${esc(d.model)}</td>` +
-        `<td><b class="shed-tag" data-tip="Shed kind: deadline = the adaptive wait deadline passed; stall = the fleet showed no progress.">${esc(d.shed_kind)}</b></td>` +
-        `<td class="num">—</td>` +
-        `<td class="num muted">retry after ${fmtDur(d.retry_after_s)}</td>` +
-        `<td class="wrap muted">${esc(d.reason)}</td>` +
-        `<td></td></tr>`);
-      continue;
+function reasonLine(b, st) {
+  if (!b) return "";
+  if (b.enabled === false) return "disabled — routes traffic is off";
+  const s = st || {};
+  let base;
+  switch (s.state) {
+    case "online_loaded":
+      base = s.last_busy_s != null ? `loaded · last request ${agoDur(s.last_busy_s)}`
+                                   : "loaded";
+      break;
+    case "online_idle": {
+      const iu = s.idle_unload_s;
+      base = s.last_busy_s != null
+        ? `idle ${agoDur(s.last_busy_s)}` +
+          (iu ? ` / unloads ${fmtS(iu)}` : "")
+        : (iu ? `idle / unloads ${fmtS(iu)}` : "idle");
+      break;
     }
-    const key = decKey(d);
-    const open = expandedDec.has(key);
-    let actual;
-    if (d.outcome === "cancelled") {
-      // the CLIENT abandoned the stream: the ETA predicted a full response
-      // that never ran to completion - showing the short elapsed time
-      // beside it reads as a prediction miss, so mark the verdict instead
-      actual = `<span class="muted" data-tip="Client closed the stream early — the ETA predicted a full response that never ran.">cancelled</span>`;
-    } else if (d.outcome === "upstream_error") {
-      actual = `<span data-tip="The engine broke mid-stream — see the waypoint log.">error</span>`;
-    } else if (d.actual_s != null) {
-      actual = fmtDur(d.actual_s);
-    } else {
-      actual = `<span class="muted" data-tip="Still running — elapsed since the decision.">~${fmtDur(Math.max(0, now - d.ts))}</span>`;
-    }
-    rows.push(
-      `<tr class="dec" tabindex="0" role="button" aria-expanded="${open}" data-key="${esc(key)}">` +
-      `<td class="muted"><span class="chev">▶</span>${ago(d.ts)}</td>` +
-      `<td>${esc(d.model)}</td><td><b>${esc(d.backend)}</b></td>` +
-      `<td class="num">${fmtDur(d.eta_s)}</td>` +
-      `<td class="num">${actual}</td>` +
-      `<td class="wrap muted">${esc(d.reason)}</td>` +
-      `<td class="num muted">${open ? "−" : "+"}</td></tr>`);
-    if (open) rows.push(detRow(d));
+    case "online_loading": base = "loading model…"; break;
+    case "offline": base = `no response · ${s.failures || 0} strike${s.failures === 1 ? "" : "s"}`; break;
+    default: base = "not probed yet";
   }
-  $("decisions").querySelector("tbody").innerHTML =
-    rows.join("") || `<tr><td colspan="7" class="muted">no requests routed yet</td></tr>`;
-  const more = all.length > DEC_LIMIT;
-  $("decmore").hidden = !more;
-  if (more) $("decexpandbtn").textContent = decShowAll
-    ? `Show only the newest ${DEC_LIMIT}`
-    : `Show all ${all.length} decisions`;
+  if (s.thermal_hold) base += " · held: GPU too hot";
+  return base;
 }
 
-function toggleDec(tr) {
-  const key = tr.dataset.key;
-  if (!key) return;
-  if (expandedDec.has(key)) expandedDec.delete(key); else expandedDec.add(key);
-  renderDecisions(lastStatus, true);   // rebuild now, change-guard not wanted
+// ordered backend list: config order from the feeds, unknown ids last.
+// The signed-in slice carries the URLs; the public feed does not.
+function orderedBackends() {
+  return (viewAdmin && viewAdmin.backend_list)
+    || (view && view.backend_list) || [];
 }
 
-async function pollStatus() {
-  try {
-    const r = await fetch("/_status", { credentials: "same-origin" });
-    const st = await r.json();
-    lastStatus = st;
+/* ============================================================================
+   polling
+   ========================================================================= */
+
+async function fetchJSON(path) {
+  const r = await fetch(path, { credentials: "same-origin" });
+  if (!r.ok) { const e = new Error("HTTP " + r.status); e.status = r.status; throw e; }
+  return r.json();
+}
+
+// the admin-only slice (backend URLs, full event ring, observations):
+// pulled right after sign-in/restore so admin tables never flash without
+// their private fields, and on every tick while a session exists
+async function loadAdminSlice() {
+  // the slice follows the same policy as the chrome: a session exists, or
+  // open mode (login_required=false) serves it to anyone who can reach it
+  viewAdmin = (signedIn || !loginRequired)
+    ? await fetchJSON("/admin/api/dashboard").catch(() => null)
+    : null;
+}
+
+async function tick() {
+  const [vr, sr] = await Promise.allSettled([fetchJSON("/_view"), fetchJSON("/_status")]);
+  if (vr.status === "fulfilled" && sr.status === "fulfilled") {
+    view = vr.value; status = sr.value;
+    // server truth on the edit policy: adapt when it differs from what this
+    // page assumed (first fetch, or an operator restart with a flipped flag);
+    // renderChrome/renderActive below re-derive the chrome from it
+    if (view.settings && view.settings.login_required !== undefined)
+      loginRequired = !!view.settings.login_required;
     $("banner").hidden = true;
-    $("live").textContent = "live · " + new Date().toLocaleTimeString();
+    $("live").textContent = "live";
     $("live").className = "";
-    $("version").textContent = "v" + st.version;
-    $("queuesum").textContent = st.queued ? st.queued + " queued" : "queue empty";
-    renderFleet(st);
-    renderDecisions(st);
-    renderAdminLive(st);
-    pruneTip();   // tables/cards rebuild every tick; drop stale tooltips
-    // keep the tables below current without a manual refresh - admins read
-    // /admin/api/*, visitors read the public /_view. Fields the admin is
-    // editing are never overwritten (renderOverview)
-    if (Date.now() - lastAdminPull > 5000) {
-      lastAdminPull = Date.now();
-      refreshData().catch(() => {});   // silent: retried on next tick
-    }
-  } catch (e) {
+  } else {
     $("live").textContent = "unreachable";
     $("live").className = "bad";
     const bn = $("banner");
-    bn.textContent = "Cannot reach Waypoint (" + e.message +
-      ") — figures below are stale. Routing itself is unaffected.";
+    bn.textContent = "Cannot reach Waypoint — figures below are stale. Routing itself is unaffected.";
     bn.hidden = false;
   }
+  // after the policy is known: the slice rides the same gate as the chrome
+  await loadAdminSlice();
+  renderChrome();
+  renderActive(true);
 }
 
-// ---------- admin ----------
+/* ============================================================================
+   chrome: tabs, version line, user menu
+   ========================================================================= */
 
-function setAccess(signedIn) {
-  // open mode (login_required=false): the admin chrome shows for everyone,
-  // signed in or not - the server accepts edits without a session either way
-  adminUnlocked = signedIn || !loginRequired;
-  document.body.classList.toggle("locked", !adminUnlocked);
-  $("adminhint").textContent = signedIn
-    ? "signed in — changes apply immediately"
-    : loginRequired
-      ? "sign in to add / edit / delete and change settings"
-      : "login not required — anyone who can open this page can edit";
-  $("signinrow").textContent = signedIn
-    ? "logged in · data refreshes itself every few seconds · you stay signed in across reloads"
-    : loginRequired
-      ? ""
-      : "open mode · no password needed for edits · set WP_LOGIN_REQUIRED=true to require one";
-  $("signoutbtn").hidden = !signedIn;
+const TAB_HASH = { overview: "#overview", routing: "#routing",
+                   backends: "#backends", learned: "#learned", settings: "#settings" };
+
+function setTab(tab, pushHash) {
+  if (!TAB_HASH[tab]) tab = "overview";
+  activeTab = tab;
+  if (pushHash !== false && location.hash !== TAB_HASH[tab])
+    history.replaceState(null, "", TAB_HASH[tab]);
+  renderChrome();
+  renderActive(false);
+  closeMenus();
+}
+window.addEventListener("hashchange", () =>
+  setTab(location.hash.replace("#", ""), false));
+
+function isAdminTab() { return ADMIN_TABS.includes(activeTab); }
+
+function renderChrome() {
+  for (const b of document.querySelectorAll("nav#tabs button"))
+    b.setAttribute("aria-selected", String(b.dataset.tab === activeTab));
+  // version + queue state
+  const v = status ? "v" + status.version : "v—";
+  const q = view ? view.queued : null;
+  $("versionline").textContent =
+    v + " · " + (q == null ? "…" : q ? q + " queued" : "queue empty");
+  // user menu: sign-out only with a session, sign-in only without one;
+  // in open mode the button opens the menu (sign-in stays available)
+  const ub = $("userbtn");
+  ub.textContent = signedIn ? "admin ▾" : loginRequired ? "Sign in" : "open ▾";
+  ub.className = signedIn || !loginRequired ? "" : "signin";
+  $("menusignout").hidden = !signedIn;
+  $("menusignin").hidden = signedIn;
+  const note = $("menunote");
+  note.textContent = !signedIn && !loginRequired
+    ? "open mode — no password needed for edits; set WP_LOGIN_REQUIRED=true to require one"
+    : "";
+  note.hidden = !note.textContent;
 }
 
-// one backend order everywhere: config order (as /_status reports it),
-// unknown ids last alphabetically — fleet cards, stats and backends agree
-function orderedEntries(obj) {
-  const order = lastStatus && lastStatus.backends ? Object.keys(lastStatus.backends) : [];
-  return Object.entries(obj || {}).sort(([a], [b]) => {
-    const ia = order.indexOf(a), ib = order.indexOf(b);
-    return ((ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib)) || a.localeCompare(b);
-  });
+function closeMenus() {
+  $("usermenu-panel").classList.remove("open");
+  const bm = document.querySelector(".bmenu");
+  if (bm) bm.remove();
 }
+document.addEventListener("click", e => {
+  if (!e.target.closest("#usermenu") && !e.target.closest(".bmenu")) closeMenus();
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") { closeMenus(); if ($("overlay").classList.contains("open")) closeModal(); }
+});
+
+$("userbtn").addEventListener("click", e => {
+  e.stopPropagation();
+  if (!signedIn && loginRequired) { openSignIn(); return; }
+  $("usermenu-panel").classList.toggle("open");
+});
+$("menusignin").addEventListener("click", () => { closeMenus(); openSignIn(); });
+$("menusignout").addEventListener("click", async () => {
+  closeMenus();
+  try { await adminApi("/admin/logout", "POST", {}); } catch (e) { /* lock locally anyway */ }
+  lockAdmin();
+  toast("signed out");
+});
+$("menupw").addEventListener("click", () => { closeMenus(); openChangePassword(); });
 
 function lockAdmin() {
-  csrf = "";
+  signedIn = false; csrf = ""; viewAdmin = null;
   try { localStorage.removeItem(CSRF_KEY); } catch (e) {}
-  setAccess(false);
-  refreshData().catch(() => {});   // repaint read-only from the public feed
+  // open mode: the slice stays public - repull it so admin tables keep
+  // their URLs instead of flashing without them until the next tick
+  if (!loginRequired) loadAdminSlice().catch(() => {});
+  renderChrome();
+  renderActive(false);
 }
 
-function renderAdminLive(st) {
-  // merge live failure/active info into the backends table if present
-  const tbody = $("backends").querySelector("tbody");
-  for (const tr of tbody.rows) {
-    const bid = tr.dataset.bid;
-    const b = st.backends[bid];
-    if (b) {
-      tr.children[3].innerHTML = `<span class="badge ${STATE_CLASS[b.state] || "b-gray"}">${esc(b.state)}</span>`;
-      tr.children[4].textContent = b.active;
+/* ============================================================================
+   tabs: gate + active render
+   ========================================================================= */
+
+function renderActive(keepScroll) {
+  for (const s of document.querySelectorAll("section.tab"))
+    s.classList.toggle("active", s.id === "tab-" + activeTab);
+  // open mode (login_required=false): the admin tabs work for everyone -
+  // the server accepts the edits without a session either way
+  if (isAdminTab() && !signedIn && loginRequired) { renderGate(); return; }
+  if (isAdminTab()) clearGate();
+  switch (activeTab) {
+    case "overview": renderOverview(keepScroll); break;
+    case "routing": renderRouting(keepScroll); break;
+    case "backends": renderBackends(keepScroll); break;
+    case "learned": renderLearned(keepScroll); break;
+    case "settings": renderSettings(keepScroll); break;
+  }
+}
+
+// sign-in prompt shown inside admin tabs for visitors
+function renderGate() {
+  for (const s of document.querySelectorAll("section.tab")) {
+    const admin = ADMIN_TABS.includes(s.id.slice(4));
+    const body = s.querySelector(".admin-body");
+    const slot = s.querySelector(".gate-slot");
+    if (!body || !slot) continue;      // public tabs carry no gate scaffolding
+    body.style.display = admin ? "none" : "";
+    if (admin && !slot.dataset.built) {
+      slot.dataset.built = "1";
+      slot.innerHTML =
+        `<div class="gate panel-empty">
+           <h2>${s.id.slice(4) === "backends" ? "Backends" : s.id.slice(4) === "learned" ? "Learned stats" : "Settings"}</h2>
+           <p class="muted">Sign in to manage this section — add and edit backends,
+           reset learned stats and change live settings.</p>
+           <div class="row"><input type="password" class="mono gate-pw" placeholder="admin password"
+              aria-label="admin password" autocomplete="current-password">
+             <button class="accent gate-btn">Sign in</button></div>
+           <div class="formerr gate-err"></div>
+         </div>`;
+      const doSign = async () => {
+        const inp = slot.querySelector(".gate-pw");
+        const err = slot.querySelector(".gate-err");
+        err.textContent = "";
+        try { await doLogin(inp.value); inp.value = ""; }
+        catch (e) { err.textContent = e.message; }
+      };
+      slot.querySelector(".gate-btn").addEventListener("click", doSign);
+      slot.querySelector(".gate-pw").addEventListener("keydown",
+        e => { if (e.key === "Enter") doSign(); });
     }
   }
 }
-
-// 0.5.0 observability cells: cache evidence classification + robust length
-// prediction. Both read the learner snapshot; neither exposes secrets.
-function cacheCell(s) {
-  if (!s.n_cache_obs)
-    return `<td class="num muted" data-tip="Engine has not reported prompt-cache state yet. Sticky-session prefill credit uses the static assumption until evidence arrives.">—</td>`;
-  const n = s.n_cache_obs, rate = s.cache_hit_rate, rem = s.cache_remainder;
-  let label;
-  if (n < 5) label = "weak";
-  else if (rate != null && rate >= 0.5) label = `hit ${Math.round(rate * 100)}%`;
-  else label = `miss${rate != null ? " " + Math.round(rate * 100) + "%" : ""}`;
-  const tip = `Cache evidence: ${n} completed request${n === 1 ? "" : "s"} observed with engine cache reports.` +
-    (rem != null ? ` Router pays ~${Math.round(rem * 100)}% of sticky prefill here (learned, shrunk toward the static 15%).` : "") +
-    (n < 5 ? " Fewer than 5 observations: classification is weak; the credit is still mostly the static assumption." : "");
-  return `<td class="num" data-tip="${esc(tip)}">${label} <span class="muted">· n=${n}</span></td>`;
-}
-function lenCell(s) {
-  if (s.gen_len_median == null)
-    return `<td class="num muted" data-tip="No completions in the length window yet — the router prices generation at the configured default (cold start) until they refill it.">default</td>`;
-  const tip = `Robust output-length prediction: median of the last ${s.n_len_window} completion(s) (window cap 32). Resists outlier tails; shrinks toward the configured default while thin. This is what the router prices generation at.`;
-  return `<td class="num" data-tip="${esc(tip)}">~${fmtNum(s.gen_len_median)} <span class="muted">· n=${s.n_len_window}</span></td>`;
-}
-
-function renderOverview(ov) {
-  // learned speeds — same backend order and number formatting as everywhere else
-  $("stats").querySelector("tbody").innerHTML = orderedEntries(ov.stats)
-    .map(([bid, s]) =>
-      `<tr><td><b>${esc(bid)}</b></td><td class="num">${s.decode_tps ? fmtNum(s.decode_tps) : "—"}</td>` +
-      `<td class="num">${s.prefill_tps ? fmtNum(s.prefill_tps) : "—"}</td>` +
-      `<td class="num">${s.cold_load_s ? fmtDur(s.cold_load_s) : "—"}</td>` +
-      `<td class="num">${s.out_tokens_mean ? fmtNum(s.out_tokens_mean) : "—"}</td>` +
-      lenCell(s) + cacheCell(s) +
-      `<td class="num">${s.n_samples ?? "—"}</td>` +
-      `<td class="num">${fmtNum(s.total_requests)}</td>` +
-      `<td class="admin-only"><button class="danger" data-reset-stats="${esc(bid)}" data-tip="Delete learned stats for ${esc(bid)} — the row disappears and config seeds take over until fresh traffic re-learns.">Delete</button></td></tr>`).join("") ||
-    `<tr><td colspan="10" class="muted">no traffic learned yet</td></tr>`;
-
-  // settings widgets: never clobber what the admin is editing
-  const s = ov.settings || {};
-  // server truth on the edit policy: adapt the chrome when it differs from
-  // what this page assumed (first fetch, or an operator restart with a
-  // flipped flag). setAccess re-derives locked/unlocked + hints.
-  if (s.login_required !== undefined && !!s.login_required !== loginRequired) {
-    loginRequired = !!s.login_required;
-    setAccess(!!csrf);
-  }
-  // read-only summary for visitors (the editable widgets stay hidden)
-  $("settings_view").innerHTML =
-    "default model <b>" + esc(s.default_model || "(unset)") + "</b> · " +
-    "best order <b>" + esc((s.best_order || []).join(" → ") || "(unset)") + "</b> · " +
-    "shadow strategies <b>" + esc((s.shadow_strategies || []).join(", ") || "none") + "</b>";
-  const sel = $("s_default_model");
-  if (document.activeElement !== sel) setSelectValue(sel, s.default_model || "");
-  if (!bestDirty) { bestOrder = (s.best_order || []).slice(); renderBestOrder(); }
-  if (!shadowDirty) {
-    const vals = s.shadow_strategies || [];
-    for (const k of KNOWN_SHADOWS) $("ss_" + k).checked = vals.includes(k);
-    const extra = vals.filter(v => !KNOWN_SHADOWS.includes(v));
-    if (document.activeElement !== $("s_shadow_custom"))
-      $("s_shadow_custom").value = extra.join(", ");
-  }
-
-  // restart-only facts (settings editable here live in the widgets above —
-  // no duplicates); read-only by design, so they render sunken & dashed
-  const facts = [
-    ["listen port", s.listen_port ?? "?"],
-    ["client keys", (s.api_keys || []).join(", ") || "(none)"],
-    ["admin password", s.admin_password_hash || "(unset)"],
-    ["admin login", s.login_required === false ? "not required (open)" : "required"],
-    ["queue deadline floor", fmtDur(s.queue_max_wait_s)],
-    ["stickiness ttl", fmtDur(s.stickiness_ttl_s)],
-    ["probe pace", (s.probe_interval_s ?? "?") + " s / " + (s.probe_idle_interval_s ?? "?") + " s idle"],
-    ["request timeout", fmtDur(s.request_timeout_s)],
-  ];
-  const factTips = {
-    "listen port": "Port Waypoint listens on — set by your deployment (compose file / app config); change it there, then restart.",
-    "client keys": "API keys clients present to Waypoint — values are hidden here; set them in the app config (api_keys), then restart.",
-    "admin password": "Hash of the admin password (never the plaintext) — change it in the panel below without restarting.",
-    "admin login": "Whether dashboard edits need that password — settings.login_required in config, or WP_LOGIN_REQUIRED in the environment (env wins). Not required (the default) = anyone who can open this page can edit.",
-    "queue deadline floor": "Shortest a request may wait before the adaptive deadline sheds it (retryable 429 + Retry-After, 0.5.1) — the deadline may grow with the fleet's observed job times; app config, restart to change.",
-    "stickiness ttl": "Once a conversation starts on a backend it tends to stay there this long — keeps engine prompt caches warm.",
-    "probe pace": "Health probe cadence: relaxed while everything is well, quick when a backend is busy/suspect/unknown.",
-    "request timeout": "Hard limit on a single upstream request.",
-  };
-  $("facts").innerHTML = facts.map(([k, v]) =>
-    `<div class="fact" data-tip="${esc(factTips[k] || "")}"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
-}
-
-async function loadBackendsTable(list) {
-  const live = lastStatus ? lastStatus.backends : {};
-  // feed the settings widgets: known model names + backend ids
-  backendIds = list.map(b => b.id);
-  const ms = new Set();
-  for (const b of list) {
-    const served = Object.keys(b.serves || {});
-    for (const m of (served.length ? served : (b.models || []))) ms.add(m);
-  }
-  knownModels = [...ms].sort();
-  syncModelOptions();
-  renderBestOrder();
-  $("backends").querySelector("tbody").innerHTML = list.map(b => {
-    const l = live[b.id] || {};
-    // auto/manual bookkeeping (absent on stale servers → treat as manual)
-    const ex = Array.isArray(b.explicit) ? b.explicit : null;
-    const det = b.detected || {}, eff = b.effective || {};
-    const src = f => ex ? (ex.includes(f) ? "manual"
-                       : det[f] !== undefined ? "detected" : "default") : "configured";
-    const div = AUTO_FIELDS.filter(f => ex && ex.includes(f) && det[f] !== undefined
-                                          && !sameVal(f, b[f], det[f]));
-    const slots = eff.slots !== undefined ? eff.slots : b.slots;
-    return `<tr data-bid="${esc(b.id)}"><td><b>${esc(b.id)}</b></td><td>${esc(b.name)}` +
-      (div.length ? ` <span class="warn" data-tip="Manual value differs from what the engine reports (${esc(div.join(", "))}) — routing uses the manual value. Open Edit to review or reset to auto.">⚠</span>` : "") +
-      `</td>` +
-      `<td class="muted">${esc(b.base_url)}${l.model ? `<br><small>reports: ${esc(l.model)}</small>` : ""}</td>` +
-      `<td>${l.state ? `<span class="badge ${STATE_CLASS[l.state] || "b-gray"}">${esc(l.state)}</span>` : "—"}</td>` +
-      `<td class="num">${l.active ?? "—"}</td><td class="num">${l.failures ?? "—"}</td>` +
-      `<td>${b.enabled ? "✓" : "✗"}</td>` +
-      `<td class="num" data-tip="slots — ${src("slots")}${det.slots !== undefined ? "; engine reports " + det.slots : ""}${ex && ex.includes("slots") && det.slots !== undefined ? "; routing uses the manual value" : ""}. Edit to change or reset to auto.">${slots}</td>` +
-      `<td class="admin-only"><button data-edit="${esc(b.id)}" data-tip="Open this backend's settings pre-filled. Keys are never shown — saving with a blank key keeps the existing one.">Edit</button> ` +
-      `<button class="danger" data-del="${esc(b.id)}" data-tip="Delete this backend — in-flight work fails over and its learned stats are purged.">Delete</button></td></tr>`;
-  }).join("") || `<tr><td colspan="9" class="muted">no backends configured</td></tr>`;
-}
-
-// one render path, two feeds: admins get the authenticated overview,
-// visitors the public /_view (identical shape, key material stripped)
-async function refreshData() {
-  if (adminUnlocked) {
-    const ov = await api("/admin/api/overview", "GET");
-    renderOverview(ov);
-    await loadBackendsTable(await api("/admin/api/backends", "GET"));
-  } else {
-    const v = await api("/_view", "GET");
-    renderOverview(v);
-    await loadBackendsTable(v.backend_list || []);
+function clearGate() {
+  for (const s of document.querySelectorAll("section.tab")) {
+    const body = s.querySelector(".admin-body");
+    const slot = s.querySelector(".gate-slot");
+    if (!body || !slot) continue;      // public tabs carry no gate scaffolding
+    body.style.display = "";
+    slot.innerHTML = "";
+    slot.dataset.built = "";
   }
 }
 
-// settings widgets ----------------------------------------------------------
+/* ============================================================================
+   login / passwords
+   ========================================================================= */
 
-function setSelectValue(sel, v) {
-  if (v && ![...sel.options].some(o => o.value === v)) {
-    const o = document.createElement("option");
-    o.value = v; o.textContent = v + " (not served)";
-    sel.appendChild(o);
+async function doLogin(pw) {
+  const r = await fetch("/admin/login", {
+    method: "POST", credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: pw }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || "HTTP " + r.status);
+  csrf = data.csrf;
+  try { localStorage.setItem(CSRF_KEY, csrf); } catch (e) {}
+  signedIn = true;
+  await loadAdminSlice();
+  closeModal();
+  toast("signed in");
+  renderChrome();
+  renderActive(false);
+}
+
+async function adminApi(path, method, body) {
+  const opts = { method, credentials: "same-origin" };
+  if (body !== undefined) {
+    opts.headers = { "Content-Type": "application/json" };
+    opts.body = JSON.stringify(body);
   }
-  sel.value = v;
-}
-
-function syncModelOptions() {
-  const sel = $("s_default_model");
-  const sig = knownModels.join("|");
-  if (sel.dataset.sig === sig) return;
-  sel.dataset.sig = sig;
-  const cur = sel.value;
-  sel.innerHTML = `<option value="">(unset)</option>` +
-    knownModels.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
-  if (cur) setSelectValue(sel, cur);
-}
-
-function renderBestOrder() {
-  $("s_best_list").innerHTML = bestOrder.map((id, i) =>
-    `<div class="orderrow"><span class="pos">${i + 1}</span><b>${esc(id)}</b>` +
-    `<span class="spacer"></span>` +
-    `<button data-id="${esc(id)}" data-move="up" data-tip="Move earlier in the &quot;best&quot; order" ${i === 0 ? "disabled" : ""}>↑</button>` +
-    `<button data-id="${esc(id)}" data-move="down" data-tip="Move later in the &quot;best&quot; order" ${i === bestOrder.length - 1 ? "disabled" : ""}>↓</button>` +
-    `<button class="danger" data-remove="${esc(id)}" data-tip="Remove from the &quot;best&quot; order — the backend keeps working for auto/fast">✕</button></div>`).join("") ||
-    `<span class="muted small">empty — the "best" alias falls back to quality scores</span>`;
-  const add = $("s_best_add");
-  const remaining = backendIds.filter(id => !bestOrder.includes(id));
-  add.innerHTML = `<option value="">+ add backend…</option>` +
-    remaining.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join("");
-  add.disabled = remaining.length === 0;
-}
-
-// edit form ---------------------------------------------------------------
-
-// 0.3.5 auto-discovery: fields Waypoint can take from the engine's own
-// reports. auto-checked → the field is saved as null (server resets it to
-// auto: detection fills it, the built-in default is the last resort);
-// unchecked → the typed value is pinned MANUAL and always wins.
-const AUTO_FIELDS = ["models", "vision", "max_context", "slots", "idle_unload_s"];
-let formDetected = {};   // detected facts of the backend being edited ({} when adding)
-
-const isAuto = f => $("a_" + f).checked;
-function sameVal(f, a, b) {
-  if (f === "models") return (a || []).join(",") === (b || []).join(",");
-  if (f === "vision") return !!a === !!b;
-  return Number(a || 0) === Number(b || 0);
-}
-const fmtVal = (f, v) => f === "models" ? ((v || []).join(", ") || "(none)")
-                       : f === "vision" ? (v ? "yes" : "no") : String(v);
-function formValue(f) {
-  if (f === "models") return $("f_models").value.split(",").map(s => s.trim()).filter(Boolean);
-  if (f === "vision") return $("f_vision").checked;
-  const v = $("f_" + f).value.trim();
-  return v === "" ? 0 : Number(v);
-}
-
-function syncAutoField(f) {
-  const on = isAuto(f);
-  if (f === "vision") {
-    $("f_vision").disabled = on;
-    $("vision_hint").textContent = on
-      ? "engine reports: " + (formDetected.vision === undefined ? "unknown"
-                                                     : formDetected.vision ? "yes" : "no")
-      : "";
-    return;
+  if (method !== "GET" && csrf) opts.headers["X-CSRF-Token"] = csrf;
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) {
+    // the server demands a session: our open-mode assumption is stale (the
+    // operator flipped login_required and restarted) - flip it before
+    // re-chroming, or the open chrome would keep fetching the guarded feed
+    loginRequired = true;
+    lockAdmin();
+    throw new Error("session expired — sign in again");
   }
-  const inp = $("f_" + f);
-  inp.disabled = on;
-  if (on) {
-    inp.dataset.manual = inp.value;    // stash: un-auto restores the typed value
-    inp.value = "";
-    inp.placeholder = formDetected[f] !== undefined
-      ? "auto — engine reports " + fmtVal(f, formDetected[f]) : "auto";
-  } else if (inp.dataset.manual) {
-    inp.value = inp.dataset.manual;
-  }
+  if (!r.ok) throw new Error(data.error || "HTTP " + r.status);
+  return data;
 }
 
-function renderFormWarn() {
-  const lines = [];
-  for (const f of AUTO_FIELDS) {
-    if (isAuto(f) || formDetected[f] === undefined) continue;
-    // pinned value vs what the engine reports: divergence warning
-    const m = formValue(f);
-    if (!sameVal(f, m, formDetected[f]))
-      lines.push(`<div>⚠ ${esc(f)}: pinned to <b>${esc(fmtVal(f, m))}</b>, engine reports <b>${esc(fmtVal(f, formDetected[f]))}</b> — routing uses the pinned value.</div>`);
-  }
-  const w = $("formwarn");
-  w.innerHTML = lines.join("");
-  w.style.display = lines.length ? "block" : "none";
-  // one-click reset-to-auto: offered while editing and anything is pinned
-  $("resetauto").style.display =
-    editingId === "" || AUTO_FIELDS.every(isAuto) ? "none" : "inline-block";
-}
-
-function openForm(b) {
-  editingId = b ? b.id : "";
-  $("formtitle").textContent = b ? "Edit backend — " + b.id : "Add backend";
-  $("editform").style.display = "block";
-  $("formerr").textContent = "";
-  $("f_id").value = b ? b.id : "";
-  $("f_id").disabled = !!b;            // id cannot be changed after creation
-  $("f_name").value = b ? b.name : "";
-  $("f_base_url").value = b ? b.base_url : "";
-  $("f_health_url").value = b ? (b.health_url || "") : "";
-  $("f_api_key").value = "";           // never pre-filled with a secret
-  $("f_api_key_env").value = b ? (b.api_key_env || "") : "";
-  $("f_models").value = (b ? b.models || [] : []).join(", ");
-  $("f_serves").value = b ? Object.entries(b.serves || {}).map(([k, v]) => k + "=" + v).join("\n") : "";
-  $("f_slots").value = b ? b.slots : 1;
-  $("f_max_context").value = b ? b.max_context : 0;
-  $("f_seed_decode_tps").value = b ? b.seed_decode_tps : "";
-  $("f_seed_prefill_tps").value = b ? b.seed_prefill_tps : "";
-  $("f_seed_cold_load_s").value = b ? b.seed_cold_load_s : "";
-  $("f_idle_unload_s").value = b ? b.idle_unload_s : "";
-  $("f_quality").value = b ? b.quality : 0;
-  $("f_enabled").checked = b ? b.enabled !== false : true;
-  $("f_tools").checked = b ? b.tools !== false : true;
-  $("f_vision").checked = b ? !!b.vision : false;
-  $("f_thermal_guard").checked = b ? !!b.thermal_guard : false;
-  $("f_thermal_disable_c").value = b ? b.thermal_disable_c : 90;
-  $("f_thermal_resume_c").value = b ? b.thermal_resume_c : 70;
-  $("f_temp_url").value = b ? (b.temp_url || "") : "";
-  // auto/manual state: trust the server's explicit set; fall back to
-  // "differs from the default = manual" when talking to an older server
-  formDetected = (b && b.detected) || {};
-  const ex = b && Array.isArray(b.explicit) ? b.explicit : null;
-  const guess = { models: !!(b && (b.models || []).length), vision: !!(b && b.vision),
-                  max_context: !!(b && b.max_context), slots: !!b && b.slots !== 1,
-                  idle_unload_s: !!(b && b.idle_unload_s) };
-  for (const f of AUTO_FIELDS) {
-    $("a_" + f).checked = ex ? !ex.includes(f) : !guess[f];
-    $("f_" + f).dataset.manual = "";
-    syncAutoField(f);
-  }
-  renderFormWarn();
-  $("editform").scrollIntoView({ behavior: "smooth", block: "nearest" });
-}
-
-function collectForm() {
-  const n = id => { const v = $(id).value.trim(); return v === "" ? 0 : Number(v); };
-  const body = {
-    id: $("f_id").value.trim(), name: $("f_name").value.trim(),
-    base_url: $("f_base_url").value.trim(),
-    health_url: $("f_health_url").value.trim(),
-    api_key_env: $("f_api_key_env").value.trim(),
-    // an auto field is saved as null: the server resets it to auto and the
-    // engine's next report fills it in (never pinned into config.json)
-    models: isAuto("models") ? null
-            : $("f_models").value.split(",").map(s => s.trim()).filter(Boolean),
-    serves: {},
-    slots: isAuto("slots") ? null : Math.max(1, n("f_slots") || 1),
-    max_context: isAuto("max_context") ? null : n("f_max_context"),
-    seed_decode_tps: n("f_seed_decode_tps"), seed_prefill_tps: n("f_seed_prefill_tps"),
-    seed_cold_load_s: n("f_seed_cold_load_s"),
-    idle_unload_s: isAuto("idle_unload_s") ? null : n("f_idle_unload_s"),
-    quality: n("f_quality"),
-    enabled: $("f_enabled").checked, tools: $("f_tools").checked,
-    vision: isAuto("vision") ? null : $("f_vision").checked,
-    thermal_guard: $("f_thermal_guard").checked,
-    thermal_disable_c: n("f_thermal_disable_c") || 90,
-    thermal_resume_c: n("f_thermal_resume_c") || 70,
-    temp_url: $("f_temp_url").value.trim(),
-  };
-  for (const line of $("f_serves").value.split("\n")) {
-    const i = line.indexOf("=");
-    if (i > 0) body.serves[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-  }
-  if ($("f_api_key").value.trim()) body.api_key = $("f_api_key").value.trim();
-  return body;
-}
-
-async function saveBackend() {
-  try {
-    const body = collectForm();
-    if (!body.id || !body.name || !body.base_url) throw new Error("id, name and base url are required");
-    if (editingId === "") {
-      await api("/admin/api/backends", "POST", body);
-      toast("backend added — probing it now");
-    } else {
-      const patch = { ...body }; delete patch.id;
-      if (!patch.api_key) delete patch.api_key;   // blank = keep existing
-      await api("/admin/api/backends/" + editingId, "PATCH", patch);
-      toast("backend saved");
-    }
-    $("editform").style.display = "none";
-    await refreshData();
-  } catch (e) { $("formerr").textContent = e.message; }
-}
-
-async function deleteBackend(id) {
-  if (!confirm("Delete backend '" + id + "'? In-flight work will fail over. Learned stats are purged with it.")) return;
-  try { await api("/admin/api/backends/" + id, "DELETE"); toast("backend deleted"); await refreshData(); }
-  catch (e) { toast(e.message, true); }
-}
-
-async function resetStats(id) {
-  if (!confirm("Delete learned speeds for '" + id + "'? The row is removed; config seeds take over until re-learned.")) return;
-  try { await api("/admin/api/stats/" + encodeURIComponent(id), "DELETE"); toast("learned stats deleted"); await refreshData(); }
-  catch (e) { toast(e.message, true); }
-}
-
-// settings ------------------------------------------------------------------
-
-async function saveSettings() {
-  try {
-    const custom = $("s_shadow_custom").value.split(",").map(s => s.trim()).filter(Boolean);
-    const shadow = KNOWN_SHADOWS.filter(k => $("ss_" + k).checked)
-      .concat(custom.filter(c => !KNOWN_SHADOWS.includes(c)));
-    await api("/admin/api/settings", "PATCH", {
-      default_model: $("s_default_model").value,
-      best_order: bestOrder,
-      shadow_strategies: shadow,
-    });
-    bestDirty = shadowDirty = false;
-    toast("settings saved");
-    $("settingserr").textContent = "";
-  } catch (e) { $("settingserr").textContent = e.message; }
-}
-
-// change password ------------------------------------------------------------
-
-async function changePassword() {
-  $("pwerr").textContent = "";
-  const cur = $("p_cur").value, nw = $("p_new").value, nw2 = $("p_new2").value;
-  if (nw.length < 8) { $("pwerr").textContent = "new password must be at least 8 characters"; return; }
-  if (nw !== nw2) { $("pwerr").textContent = "new passwords do not match"; return; }
-  try {
-    await api("/admin/api/password", "POST",
-              { current_password: cur, new_password: nw });
-    $("p_cur").value = ""; $("p_new").value = ""; $("p_new2").value = "";
-    toast("admin password changed — other sessions signed out");
-  } catch (e) { $("pwerr").textContent = e.message; }
-}
-
-// login ---------------------------------------------------------------------
-
-async function login() {
-  $("loginerr").textContent = "";
-  try {
-    const r = await fetch("/admin/login", {
-      method: "POST", credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: $("pw").value }),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || "HTTP " + r.status);
-    csrf = data.csrf;
-    try { localStorage.setItem(CSRF_KEY, csrf); } catch (e) {}
-    $("pw").value = "";
-    setAccess(true);
-    lastAdminPull = Date.now();
-    await refreshData();
-    toast("logged in");
-  } catch (e) { $("loginerr").textContent = e.message; }
-}
-
-// wire-up --------------------------------------------------------------------
-
-$("loginbtn").addEventListener("click", login);
-$("pw").addEventListener("keydown", e => { if (e.key === "Enter") login(); });
-
-$("addbtn").addEventListener("click", () => openForm(null));
-$("cancelbtn").addEventListener("click", () => { $("editform").style.display = "none"; });
-$("savebtn").addEventListener("click", saveBackend);
-for (const f of AUTO_FIELDS)
-  $("a_" + f).addEventListener("change", () => { syncAutoField(f); renderFormWarn(); });
-$("resetauto").addEventListener("click", () => {
-  for (const f of AUTO_FIELDS) $("a_" + f).checked = true;
-  for (const f of AUTO_FIELDS) syncAutoField(f);
-  renderFormWarn();
-});
-$("savesettingsbtn").addEventListener("click", saveSettings);
-$("savepwbtn").addEventListener("click", changePassword);
-$("backends").addEventListener("click", async e => {
-  const ed = e.target.dataset.edit, del = e.target.dataset.del;
-  if (ed) {
-    const list = await api("/admin/api/backends", "GET");
-    openForm(list.find(b => b.id === ed) || null);
-  } else if (del) deleteBackend(del);
-});
-
-$("stats").addEventListener("click", async e => {
-  const rs = e.target.dataset.resetStats;
-  if (rs) resetStats(rs);
-});
-
-// decisions: click or keyboard toggles the breakdown row; focus follows
-// the rebuild so keyboard users don't lose their place
-$("decisions").addEventListener("click", e => {
-  const tr = e.target.closest("tr.dec");
-  if (tr) toggleDec(tr);
-});
-$("decisions").addEventListener("keydown", e => {
-  if (e.key !== "Enter" && e.key !== " ") return;
-  const tr = e.target.closest("tr.dec");
-  if (!tr) return;
-  e.preventDefault();
-  const key = tr.dataset.key;
-  toggleDec(tr);
-  const again = $("decisions").querySelector('tr.dec[data-key="' +
-    key.replace(/(["\\])/g, "\\$1") + '"]');
-  if (again) again.focus();
-});
-
-// decisions: cap toggle (newest DEC_LIMIT until expanded)
-$("decexpandbtn").addEventListener("click", () => {
-  decShowAll = !decShowAll;
-  renderDecisions(lastStatus, true);
-});
-
-$("resetallbtn").addEventListener("click", async () => {
-  if (!confirm("Delete learned speeds for ALL backends? The rows are removed; config seeds take over until re-learned.")) return;
-  try { await api("/admin/api/stats/reset", "POST", {}); toast("all learned stats deleted"); await refreshData(); }
-  catch (e) { toast(e.message, true); }
-});
-
-// best-order list: move / remove / add
-$("s_best_list").addEventListener("click", e => {
-  const t = e.target;
-  const id = t.dataset.id || t.dataset.remove;
-  if (!id) return;
-  const i = bestOrder.indexOf(id);
-  if (i < 0) return;
-  if (t.dataset.remove !== undefined) bestOrder.splice(i, 1);
-  else if (t.dataset.move === "up" && i > 0)
-    [bestOrder[i - 1], bestOrder[i]] = [bestOrder[i], bestOrder[i - 1]];
-  else if (t.dataset.move === "down" && i < bestOrder.length - 1)
-    [bestOrder[i + 1], bestOrder[i]] = [bestOrder[i], bestOrder[i + 1]];
-  else return;
-  bestDirty = true;
-  renderBestOrder();
-});
-$("s_best_add").addEventListener("change", e => {
-  const v = e.target.value;
-  if (v && !bestOrder.includes(v)) { bestOrder.push(v); bestDirty = true; }
-  renderBestOrder();
-});
-
-// shadow strategies: any touch marks the group dirty until saved/resynced
-for (const k of KNOWN_SHADOWS)
-  $("ss_" + k).addEventListener("change", () => (shadowDirty = true));
-$("s_shadow_custom").addEventListener("input", () => (shadowDirty = true));
-
-pollStatus();
-setInterval(pollStatus, 2000);
-// Reload / reopen the browser: the cookie still authenticates, but writes
-// also need the CSRF token - restored from localStorage so a page reload (or
-// a fresh browser session) stays signed in without re-typing the password.
-// Server restart or a week of idleness drops back to the public view; the
-// login box is then the only thing that changes.
 async function tryRestoreSession() {
   let saved = "";
   try { saved = localStorage.getItem(CSRF_KEY) || ""; } catch (e) { return; }
   if (!saved) return;
   csrf = saved;
-  try {
-    await api("/admin/api/overview", "GET");   // 401 => api() locks + clears
-  } catch (e) {
+  try { await adminApi("/admin/api/backends", "GET"); }
+  catch (e) { return; }        // 401 already locked; network error: retry next load
+  signedIn = true;
+  await loadAdminSlice();
+  renderChrome();
+  renderActive(false);
+}
+
+// sign-in modal (from the user-menu button)
+function openSignIn() {
+  openModal(
+    `<h3>Sign in</h3>
+     <div class="dsub">Admin access to backends, learned stats and settings.</div>
+     <div class="field"><input type="password" id="m-pw" class="mono"
+        placeholder="admin password" autocomplete="current-password"></div>
+     <div class="formerr" id="m-err"></div>
+     <div class="actions">
+       <button class="accent" id="m-ok">Sign in</button>
+       <button id="m-cancel">Cancel</button>
+     </div>`, "narrow");
+  const go = async () => {
+    try { await doLogin($("m-pw").value); }
+    catch (e) { $("m-err").textContent = e.message; }
+  };
+  $("m-ok").addEventListener("click", go);
+  $("m-pw").addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+  $("m-cancel").addEventListener("click", closeModal);
+  $("m-pw").focus();
+}
+
+function openChangePassword() {
+  const set = view && view.settings && view.settings.admin_password_hash === "(set)";
+  openModal(
+    `<h3>Change admin password</h3>
+     <div class="dsub">At least 8 characters. Other signed-in browsers are logged out;
+       this one stays signed in.</div>
+     <div class="fgrid">
+       ${set ? '<div class="field wide"><span>Current password</span><input type="password" id="m-cur" class="mono" autocomplete="current-password"></div>' : ""}
+       <div class="field"><span>New password</span><input type="password" id="m-new" class="mono" autocomplete="new-password"></div>
+       <div class="field"><span>Repeat new password</span><input type="password" id="m-rep" class="mono" autocomplete="new-password"></div>
+     </div>
+     <div class="formerr" id="m-err"></div>
+     <div class="actions">
+       <button class="accent" id="m-ok">Change password</button>
+       <button id="m-cancel">Cancel</button>
+     </div>`, "narrow");
+  $("m-cancel").addEventListener("click", closeModal);
+  $("m-ok").addEventListener("click", async () => {
+    const err = $("m-err"); err.textContent = "";
+    const nw = $("m-new").value, rp = $("m-rep").value;
+    if (nw.length < 8) { err.textContent = "new password must be at least 8 characters"; return; }
+    if (nw !== rp) { err.textContent = "the two new passwords don't match"; return; }
+    try {
+      await adminApi("/admin/api/password", "POST",
+        { current_password: set ? $("m-cur").value : "", new_password: nw });
+      closeModal();
+      toast("password changed");
+    } catch (e) { err.textContent = e.message; }
+  });
+  ($("m-cur") || $("m-new")).focus();
+}
+
+/* ============================================================================
+   modal helpers
+   ========================================================================= */
+
+function openModal(html, cls) {
+  const m = $("modal");
+  m.className = "modal" + (cls ? " " + cls : "");
+  m.innerHTML = html;
+  $("overlay").classList.add("open");
+}
+function closeModal() { $("overlay").classList.remove("open"); }
+$("overlay").addEventListener("click", e => { if (e.target === $("overlay")) closeModal(); });
+
+let toastTimer = null;
+function toast(msg, bad) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = bad ? "bad" : "";
+  t.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.style.display = "none"; }, 3500);
+}
+
+// auto-refresh must never steal focus: remember which row/button the
+// keyboard user sits on, re-render, then refocus the matching element
+function grabFocus(container) {
+  const a = document.activeElement;
+  if (!a || !container.contains(a) || !a.dataset) return null;
+  if (a.dataset.rid) return "rid:" + a.dataset.rid;
+  if (a.dataset.edit) return "edit:" + a.dataset.edit;
+  if (a.dataset.dots) return "dots:" + a.dataset.dots;
+  return null;
+}
+function restoreFocus(container, key) {
+  if (!key) return;
+  const i = key.indexOf(":");
+  const kind = key.slice(0, i), val = key.slice(i + 1);
+  const sel = kind === "rid" ? `tr[data-rid="${val}"]`
+    : kind === "edit" ? `button[data-edit="${val}"]`
+    : `button[data-dots="${val}"]`;
+  const n = container.querySelector(sel);
+  if (n) n.focus();
+}
+
+/* ============================================================================
+   Overview
+   ========================================================================= */
+
+function renderOverview(keepScroll) {
+  if (!view) return;
+  renderKpis();
+  renderCards(keepScroll);
+  renderEvents(keepScroll);
+}
+
+function renderKpis() {
+  const k = view.kpis || {};
+  const w = "last " + Math.round((k.window_s || 300) / 60) + " min";
+  const eta = k.eta_ratio;
+  const etaSub = eta == null ? "no completed runs yet"
+    : eta <= 1.2 ? "ETA accurate" : "runs slower than predicted";
+  const tiles = [
+    ["Requests / min", fmt1(k.requests_per_min), `${w} · ${k.requests ?? 0} requests`],
+    ["P50 actual", k.p50_s == null ? "—" : fmtS(k.p50_s), w + " · completed runs"],
+    ["P95 actual", k.p95_s == null ? "—" : fmtS(k.p95_s), w + " · completed runs"],
+    ["Tokens / s", fmt1(k.tokens_per_s), w + " · output speed"],
+    ["Actual ÷ ETA", eta == null ? "—" : eta.toFixed(2) + "×", etaSub,
+      eta != null && eta > 1.2 ? "warn" : ""],
+    ["Cache hit", k.cache_hit_pct == null ? "—" : k.cache_hit_pct + "%",
+      k.cache_hit_pct == null ? "engine hasn't reported cache" : w + " · reporting engines"],
+    ["Queue", String(k.queue ? k.queue.waiting : 0),
+      k.queue && k.queue.avg_wait_s != null
+        ? `avg wait ${fmtS(k.queue.avg_wait_s)} · max ${fmtS(k.queue.max_wait_s)}`
+        : "no waits recorded"],
+    ["Errors", k.error_pct == null ? "—" : k.error_pct + "%",
+      `${k.errors ?? 0} of ${k.requests ?? 0} failed · ${w}`,
+      k.errors > 0 ? "bad" : ""],
+  ];
+  $("kpis").innerHTML = tiles.map(([l, v, s, cls]) =>
+    `<div class="kpi"><div class="k-l">${esc(l)}</div>
+     <div class="k-v ${cls || ""}">${esc(v)}</div>
+     <div class="k-s" title="${esc(s)}">${esc(s)}</div></div>`).join("");
+}
+
+function sparkSvg(pts) {
+  if (!pts || pts.length < 2) return "";
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y1 = Math.max(...ys) * 1.15 || 1;
+  const W = 100, H = 26;
+  const px = t => (x1 > x0 ? (t - x0) / (x1 - x0) * W : W / 2);
+  const py = v => H - 1.5 - (v / y1) * (H - 3);
+  const d = pts.map((p, i) =>
+    (i ? "L" : "M") + px(p[0]).toFixed(1) + " " + py(p[1]).toFixed(1)).join(" ");
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+    <path d="${d}" fill="none" stroke="var(--accent)" stroke-width="1.5"
+      vector-effect="non-scaling-stroke"/></svg>`;
+}
+
+function renderCards(keepScroll) {
+  const st = (view.sparks) || {};
+  const live = (status && status.backends) || {};
+  const stats = view.stats || {};
+  const bs = orderedBackends();
+  if (!bs.length) {
+    $("cards").innerHTML =
+      '<div class="empty card">No backends configured yet — add one under the Backends tab.</div>';
     return;
   }
-  setAccess(true);
-  lastAdminPull = Date.now();
-  await refreshData().catch(() => {});
+  $("cards").innerHTML = bs.map(b => {
+    const s = live[b.id] || {};
+    const learned = stats[b.id] || {};
+    const pts = st[b.id] || [];
+    const eff = b.effective || {};
+    const decode = learned.decode_tps;
+    const cold = learned.cold_load_s;
+    const facts = [
+      ["Slots", `${s.active ?? 0}/${s.slots ?? eff.slots ?? b.slots ?? "?"}`],
+      ["Decode", decode ? fmt1(decode) + " t/s" : "—"],
+      ["Latency", s.latency_ms ? fmtNum(s.latency_ms) + " ms" : "—"],
+      ["GPU temp", (s.temp_c ?? b.temp_c) != null ? fmt1(s.temp_c ?? b.temp_c) + " °C" : "—"],
+      ["Util VRAM", "—"],
+      ["Cold load", cold ? fmtS(cold) : "—"],
+      ["Last request", s.last_busy_s != null ? agoDur(s.last_busy_s) : "never"],
+    ];
+    return `<div class="card">
+      <div class="top"><div class="name">${esc(b.name || b.id)}</div>${stateChip(b, s)}</div>
+      <div class="reason" title="${esc(reasonLine(b, s))}">${esc(reasonLine(b, s))}</div>
+      <div class="facts">${facts.map(([l, v]) =>
+        `<div class="fact"><span>${esc(l)}</span><b>${esc(v)}</b></div>`).join("")}</div>
+      ${pts.length >= 2 ? sparkSvg(pts) : ""}
+      <div class="sparkcap">decode tok/s · last hour${pts.length >= 2 ? "" : " · no samples yet"}</div>
+    </div>`;
+  }).join("");
 }
-tryRestoreSession();
-lastAdminPull = Date.now();
-refreshData().catch(() => {});   // paint immediately (public view for
-                                 // visitors; the restore above upgrades it
-                                 // to the admin view if a session survived)
 
-$("signoutbtn").addEventListener("click", async () => {
-  try { await api("/admin/logout", "POST", {}); } catch (e) { /* clear locally regardless */ }
-  lockAdmin();
-  toast("signed out");
+function eventText(e) {
+  if (e.kind !== "state") return e.text;
+  const { from, to } = e;
+  if (to === "disabled") return "disabled by admin";
+  if (from === "disabled") return "enabled by admin";
+  if (to === "offline") return "went offline";
+  if (from === "offline") return "back online";
+  if (to === "online_loaded") return "woke — model loaded";
+  if (to === "online_idle") return "slept — model unloaded";
+  if (to === "online_loading") return "loading model";
+  return `${from} → ${to}`;
+}
+const EVENT_CHIP = { state: "c-blue", config: "c-gray", stats: "c-gray" };
+
+function renderEvents(keepScroll) {
+  const wrap = $("events-wrap");
+  const top = wrap.scrollTop;
+  const evs = (viewAdmin && viewAdmin.events) || view.events || [];
+  if (!evs.length) {
+    $("events-body").innerHTML =
+      '<tr><td colspan="3" class="empty">No events yet — state changes (sleep / wake / offline) and admin edits land here.</td></tr>';
+    return;
+  }
+  $("events-body").innerHTML = evs.map(e => {
+    const cls = EVENT_CHIP[e.kind] || "c-gray";
+    return `<tr>
+      <td class="mono muted" title="${esc(absTime(e.ts))}">${esc(ago(e.ts))}</td>
+      <td class="mono">${esc(e.backend || "—")}</td>
+      <td><span class="chip ${cls}">${esc(e.kind)}</span> ${esc(eventText(e))}
+        ${e.kind === "state" ? `<span class="sub mono">${esc(e.from)} → ${esc(e.to)}</span>` : ""}</td>
+    </tr>`;
+  }).join("");
+  if (keepScroll) wrap.scrollTop = top;
+}
+
+/* ============================================================================
+   Routing
+   ========================================================================= */
+
+function decisionRows() {
+  // one row per routing decision (each attempt), newest last in the ring;
+  // terminal outcomes join by request id
+  const decs = (view.decisions || []).slice();
+  const obsByRid = new Map();
+  for (const o of ((viewAdmin && viewAdmin.observations) || []))
+    obsByRid.set(o.rid, o);                    // ring is append-only: last wins
+  const lastTsByRid = new Map();
+  for (const d of decs)
+    lastTsByRid.set(d.rid, Math.max(lastTsByRid.get(d.rid) || 0, d.ts));
+  const rows = decs.map(d => {
+    const obs = d.shed ? null : (obsByRid.get(d.rid) || null);
+    const isLast = d.ts >= (lastTsByRid.get(d.rid) || 0);
+    let result = "inflight", actual = null;
+    if (d.shed) result = "shed";
+    else if (obs && isLast) { result = obs.kind; actual = obs.actual_s; }
+    else if (!isLast) result = "retried";
+    // logged out: the observation ring is admin-only, so fall back to the
+    // stamps the decision row itself carries (actual_s / outcome) - the
+    // same public picture main published before the ring existed
+    else if (d.outcome === "cancelled") { result = "cancelled"; actual = d.actual_s; }
+    else if (d.outcome) { result = "error"; actual = d.actual_s; }
+    else if (d.actual_s != null) { result = "done"; actual = d.actual_s; }
+    const dec = { ...d, result, actual,
+                  model: d.model, waited: d.waited_s, eta: d.eta_s };
+    return dec;
+  });
+  return rows;
+}
+
+const RESULT_LABEL = { ok: "OK", done: "OK", error: "error", cancelled: "cancelled",
+                       shed: "shed", inflight: "in flight", retried: "retried" };
+
+// logged-out fallback for the admin-only observation ring: the stamps the
+// decision row itself carries (actual_s / outcome) - the public picture
+// main published before the ring existed
+function stampObs(d) {
+  if (d.shed || d.actual_s == null) return null;
+  return { actual_s: d.actual_s,
+           kind: d.outcome === "cancelled" ? "cancelled"
+               : d.outcome ? "error" : "done" };
+}
+function resultCell(r) {
+  const label = RESULT_LABEL[r.result] || r.result;
+  // miss badge: actual more than 20% off the prediction (spec: amber either way)
+  let badge = "";
+  if (r.result === "done" && r.actual != null && r.eta_s) {
+    const pct = Math.round(100 * (r.actual - r.eta_s) / r.eta_s);
+    if (pct > 20) badge = ` <span class="chip c-amber" title="actual vs predicted">▲ ${pct}% slower</span>`;
+    else if (pct < -20) badge = ` <span class="chip c-amber" title="actual vs predicted">▼ ${Math.abs(pct)}% faster</span>`;
+  }
+  const cls = r.result === "done" ? "ok"
+    : r.result === "error" ? "err-t"
+    : r.result === "shed" ? "amber-t" : "muted";
+  return `<span class="${cls}">${esc(label)}</span>${badge}`;
+}
+
+function filteredRows() {
+  let rows = decisionRows();
+  const f = routing;
+  if (f.backend !== "all") rows = rows.filter(r => r.backend === f.backend);
+  if (f.model !== "all") rows = rows.filter(r => r.model === f.model);
+  if (f.outcome !== "all") rows = rows.filter(r => r.result === f.outcome);
+  if (f.q) { const q = f.q.toLowerCase(); rows = rows.filter(r => (r.rid || "").toLowerCase().includes(q)); }
+  const key = f.sortKey, dir = f.sortDir;
+  const val = r => key === "ts" ? r.ts
+    : key === "backend" ? (r.backend || "")
+    : key === "waited" ? (r.waited ?? -1)
+    : key === "eta" ? (r.eta ?? -1)
+    : key === "actual" ? (r.actual ?? -1)
+    : (["done", "error", "cancelled", "shed", "inflight", "retried"].indexOf(r.result));
+  rows.sort((a, b) => {
+    const va = val(a), vb = val(b);
+    return (va < vb ? -1 : va > vb ? 1 : 0) * dir;
+  });
+  return rows;
+}
+
+function renderRouting(keepScroll) {
+  if (!view) return;
+  // filter option lists (rebuild only when the choice set changes); a
+  // filter naming a backend/model that no longer exists falls back to all
+  const bids = orderedBackends().map(b => b.id);
+  if (routing.backend !== "all" && !bids.includes(routing.backend)) routing.backend = "all";
+  syncOptions("rf-backend", bids, v => "Backend: " + v, routing.backend);
+  const models = [...new Set(decisionRows().map(r => r.model).filter(Boolean))].sort();
+  if (routing.model !== "all" && !models.includes(routing.model)) routing.model = "all";
+  syncOptions("rf-model", models, v => "Model: " + v, routing.model);
+  // sort arrows
+  for (const th of document.querySelectorAll("th.sortable")) {
+    const on = th.dataset.sort === routing.sortKey;
+    th.querySelector(".sarrow").textContent = on ? (routing.sortDir < 0 ? "▼" : "▲") : "";
+  }
+  const wrap = $("routing-wrap");
+  const top = wrap.scrollTop;
+  const rows = filteredRows();            // top 8 of the current sort order
+  const shown = routing.showAll ? rows : rows.slice(0, 8);
+  const body = $("routing-body");
+  const fk = grabFocus(body);
+  body.innerHTML = shown.length ? shown.map(r => {
+    const sel = r.rid === routing.selRid;
+    return `<tr class="clickable ${sel ? "sel" : ""}" tabindex="0" role="button"
+        aria-expanded="${sel}" data-rid="${esc(r.rid)}" title="click for the decision detail">
+      <td class="mono muted" title="${esc(absTime(r.ts))}">${esc(ago(r.ts))}</td>
+      <td class="mono">${r.backend ? esc(r.backend) : '<span class="muted">—</span>'}</td>
+      <td class="mono num">${esc(fmtS(r.waited))}</td>
+      <td class="mono num">${r.shed ? '<span class="muted">—</span>' : esc(fmtS(r.eta_s))}</td>
+      <td class="mono num">${r.actual != null ? esc(fmtS(r.actual)) : '<span class="muted">—</span>'}</td>
+      <td class="mono muted">${esc(r.model || "—")}</td>
+      <td>${resultCell(r)}</td>
+    </tr>`;
+  }).join("") : '<tr><td colspan="7" class="empty">No requests match these filters.</td></tr>';
+  restoreFocus(body, fk);
+  const btn = $("showallbtn");
+  if (rows.length > 8) {
+    btn.hidden = false;
+    btn.textContent = routing.showAll ? "Show fewer" : `Show all ${rows.length} decisions`;
+  } else btn.hidden = true;
+  renderRoutingDetail();
+  if (keepScroll) wrap.scrollTop = top;
+}
+
+function syncOptions(id, values, label, current) {
+  const sel = $(id);
+  const sig = values.join(",") + "|" + current;
+  if (sel.dataset.sig === sig) return;
+  sel.dataset.sig = sig;
+  sel.innerHTML = `<option value="all">${esc(label("all"))}</option>` +
+    values.map(v => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(label(v))}</option>`).join("");
+}
+
+function renderRoutingDetail() {
+  const box = $("routing-detail");
+  if (!routing.selRid) { box.innerHTML = ""; return; }
+  const decs = (view.decisions || []).filter(d => d.rid === routing.selRid);
+  const d = decs[decs.length - 1];
+  if (!d) { box.innerHTML = ""; routing.selRid = null; return; }
+  const obs = ((viewAdmin && viewAdmin.observations) || [])
+    .filter(o => o.rid === d.rid).pop() || stampObs(d);
+
+  if (d.shed) {
+    box.innerHTML = `<div class="dcard" style="grid-column:1/-1">
+      <h3 class="mono">${esc(d.rid)}</h3>
+      <div class="dsub">shed before dispatch</div>
+      <div>Queue refused this request (<b class="amber-t">${esc(d.shed_kind)}</b>)
+        after ${esc(fmtS(d.waited_s))} — retry after ${esc(fmtS(d.retry_after_s))}.</div>
+      <div class="dline" style="margin-top:6px">${esc(d.reason)}</div>
+    </div>`;
+    return;
+  }
+
+  // ETA breakdown (decision-time prediction)
+  const p = d.parts || {};
+  const segs = [
+    ["queue", p.queue_wait_s, "var(--amber)"],
+    ["cold load", p.load_wait_s, "var(--gray)"],
+    ["prefill", p.prefill_s, "var(--accent)"],
+    ["generation", p.decode_s, "var(--green)"],
+  ].filter(([, v]) => v != null && v > 0);
+  const total = segs.reduce((a, [, v]) => a + v, 0);
+  const bar = total > 0
+    ? `<div class="stackbar">${segs.map(([k, v, c]) =>
+        `<div style="width:${(v / total * 100).toFixed(1)}%;background:${c}" title="${esc(k)} ${esc(fmtS(v))}"></div>`).join("")}</div>`
+    : "";
+  const cap = total > 0
+    ? segs.map(([k, v]) => `${k} ${fmtS(v)}`).join(" · ") +
+      (p.out_pred ? ` · ~${p.out_pred} tokens` : "") +
+      (p.cache_saves_s > 0 ? ` · cache saves ${fmtS(p.cache_saves_s)}` : "")
+    : "no timing components recorded for this decision";
+
+  // alternatives
+  const alts = Object.entries(d.alternatives || {});
+  const altHtml = alts.length ? alts
+    .sort((a, b) => (a[0] === d.backend ? -1 : b[0] === d.backend ? 1 : a[1] - b[1]))
+    .map(([bid, eta]) => bid === d.backend
+      ? `<div class="altrow"><b class="mono">${esc(bid)}</b> (chosen) · ${esc(d.reason || "")}</div>`
+      : `<div class="altrow"><span class="mono">${esc(bid)}</span> · ${esc(fmtS(eta))}</div>`).join("")
+    : '<div class="dline">no alternatives recorded for this decision</div>';
+
+  // shadow strategies: config-only field; Waypoint never simulates them, so
+  // there is honestly nothing to compare (see report)
+  const shadow =
+    `<h3>Shadow strategies</h3>
+     <div class="dsub">not simulated — stored only</div>
+     <div class="dline">Waypoint doesn't simulate shadow strategies — there is no
+     comparison data to show. The strategy list in Settings is stored for a future
+     comparison pass.</div>`;
+
+  box.innerHTML =
+    `<div class="dcard">
+       <h3 class="mono">${esc(d.rid)}</h3>
+       <div class="dsub">Total at decision ≈ ${esc(fmtS(d.eta_s))}${obs && obs.actual_s != null ? ` · actual ${esc(fmtS(obs.actual_s))} (${esc(RESULT_LABEL[obs.kind] || obs.kind)})` : ""}</div>
+       ${bar}<div class="dline">${esc(cap)}</div>
+     </div>
+     <div class="dcard"><h3>Alternatives</h3>
+       <div class="dsub">predicted total</div>${altHtml}</div>
+     <div class="dcard">${shadow}</div>`;
+}
+
+// routing tab wiring (static controls: never rebuilt, focus never stolen)
+$("rf-backend").addEventListener("change", e => { routing.backend = e.target.value; renderRouting(true); });
+$("rf-model").addEventListener("change", e => { routing.model = e.target.value; renderRouting(true); });
+$("rf-outcome").addEventListener("change", e => { routing.outcome = e.target.value; renderRouting(true); });
+$("rf-q").addEventListener("input", e => { routing.q = e.target.value.trim(); renderRouting(true); });
+for (const th of document.querySelectorAll("th.sortable")) {
+  th.addEventListener("click", () => {
+    const k = th.dataset.sort;
+    if (routing.sortKey === k) routing.sortDir *= -1;
+    else { routing.sortKey = k; routing.sortDir = k === "ts" ? -1 : 1; }
+    renderRouting(true);
+  });
+}
+$("showallbtn").addEventListener("click", () => {
+  routing.showAll = !routing.showAll;
+  renderRouting(true);
 });
+function toggleRow(tr) {
+  const rid = tr.dataset.rid;
+  routing.selRid = routing.selRid === rid ? null : rid;
+  renderRouting(true);
+}
+$("routing-body").addEventListener("click", e => {
+  const tr = e.target.closest("tr[data-rid]");
+  if (tr) toggleRow(tr);
+});
+$("routing-body").addEventListener("keydown", e => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const tr = e.target.closest("tr[data-rid]");
+  if (tr) { e.preventDefault(); toggleRow(tr); }
+});
+
+/* ============================================================================
+   Backends (admin)
+   ========================================================================= */
+
+function renderBackends(keepScroll) {
+  if (!view) return;
+  const wrap = $("backends-wrap");
+  const top = wrap.scrollTop;
+  const bs = orderedBackends();
+  const live = (status && status.backends) || {};
+  const body = $("backends-body");
+  const fk = grabFocus(body);
+  body.innerHTML = bs.length ? bs.map(b => {
+    const s = live[b.id] || {};
+    const model = s.model || (b.models && b.models[0]) || "";
+    return `<tr>
+      <td><b class="mono">${esc(b.id)}</b><span class="sub">${esc(b.name || "")}</span></td>
+      <td><span class="mono">${esc(b.base_url)}</span>
+        <span class="sub">${esc(model || "no model reported")}</span></td>
+      <td>${stateChip(b, s)}</td>
+      <td class="num mono">${s.active ?? 0}</td>
+      <td class="num mono">${s.failures ?? 0}</td>
+      <td class="num mono">${s.slots ?? (b.effective && b.effective.slots) ?? b.slots ?? "?"}</td>
+      <td style="white-space:nowrap">
+        <button class="accent small" data-edit="${esc(b.id)}">Edit</button>
+        <button class="dots-btn" data-dots="${esc(b.id)}" aria-haspopup="true"
+          aria-label="Actions for ${esc(b.id)}">⋯</button></td>
+    </tr>`;
+  }).join("") : '<tr><td colspan="7" class="empty">No backends yet — add the first one.</td></tr>';
+  restoreFocus(body, fk);
+  if (keepScroll) wrap.scrollTop = top;
+}
+
+$("backends-body").addEventListener("click", async e => {
+  const edit = e.target.closest("[data-edit]");
+  if (edit) { openBackendForm(edit.dataset.edit); return; }
+  const dots = e.target.closest("[data-dots]");
+  if (dots) {
+    e.stopPropagation();
+    closeMenus();
+    const bid = dots.dataset.dots;
+    const r = dots.getBoundingClientRect();
+    const m = document.createElement("div");
+    m.className = "bmenu";
+    m.style.left = Math.min(r.left, innerWidth - 160) + "px";
+    m.style.top = (r.bottom + 4) + "px";
+    m.innerHTML = `<button data-del="${esc(bid)}">Delete…</button>`;
+    document.body.appendChild(m);
+  }
+});
+document.addEventListener("click", async e => {
+  const del = e.target.closest("[data-del]");
+  if (!del) return;
+  closeMenus();
+  openDeleteConfirm(del.dataset.del);
+});
+
+function openDeleteConfirm(bid) {
+  openModal(
+    `<h3>Delete backend</h3>
+     <div class="dsub">⋯ menu → Delete</div>
+     <div>Delete backend <b class="mono">${esc(bid)}</b>? This removes it from routing.</div>
+     <div class="formerr" id="m-err"></div>
+     <div class="actions">
+       <button id="m-cancel">Cancel</button>
+       <button class="danger" id="m-ok">Delete ${esc(bid)}</button>
+     </div>`, "narrow");
+  $("m-cancel").addEventListener("click", closeModal);
+  $("m-ok").addEventListener("click", async () => {
+    try {
+      await adminApi("/admin/api/backends/" + encodeURIComponent(bid), "DELETE");
+      closeModal();
+      toast("backend " + bid + " deleted");
+      tick();
+    } catch (err) { $("m-err").textContent = err.message; }
+  });
+}
+
+$("addbackend").addEventListener("click", () => openBackendForm(null));
+
+async function openBackendForm(bid) {
+  let b = null;
+  try {
+    const list = await adminApi("/admin/api/backends", "GET");
+    b = bid ? list.find(x => x.id === bid) : null;
+    if (bid && !b) { toast("backend " + bid + " not found", true); return; }
+  } catch (e) { toast(e.message, true); return; }
+  const g = (f, d) => b ? (b[f] ?? d) : d;
+  const isAuto = f => !b || !(b.explicit || []).includes(f);
+  const modelText = v => Array.isArray(v) ? v.join(", ") : (v || "");
+  const servesText = v => v && Object.keys(v).length
+    ? Object.entries(v).map(([k, w]) => k + "=" + w).join("\n") : "";
+
+  openModal(
+    `<h3>${b ? "Edit backend" : "Add backend"}</h3>
+     <div class="dsub">${b ? esc(b.id) + " · changes apply immediately" : "Waypoint begins probing the new backend right away"}</div>
+     <fieldset><legend>connection</legend>
+       <div class="fgrid">
+         <div class="field"><span>id</span>
+           <input id="f_id" class="mono" value="${esc(g("id", ""))}" ${b ? "disabled" : ""} autocomplete="off">
+           <span class="why">short stable name; can't be changed after creation</span></div>
+         <div class="field"><span>name</span>
+           <input id="f_name" class="mono" value="${esc(g("name", ""))}" autocomplete="off"></div>
+         <div class="field wide"><span>base URL</span>
+           <input id="f_base_url" class="mono" value="${esc(g("base_url", ""))}" placeholder="http://host:port/v1" autocomplete="off"></div>
+         <div class="field"><span>health URL</span>
+           <input id="f_health_url" class="mono" value="${esc(g("health_url", ""))}" placeholder="default: base_url host + /health" autocomplete="off"></div>
+         <div class="field"><span>API key</span>
+           <input id="f_api_key" type="password" autocomplete="new-password"
+             placeholder="${b ? "keep existing — blank leaves it unchanged" : "optional"}"></div>
+         <div class="field"><span>API key env var</span>
+           <input id="f_api_key_env" class="mono" value="${esc(g("api_key_env", ""))}" placeholder="e.g. WP_KEY_S1" autocomplete="off"></div>
+       </div>
+       <div class="row" style="margin-top:10px">
+         <button class="small" id="f-test">Test connection</button>
+         <span id="testconn-result" class="muted"></span>
+       </div>
+     </fieldset>
+     <fieldset><legend>models & engine</legend>
+       <div class="fgrid">
+         <div class="field wide"><span>models</span>
+           <input id="f_models" class="mono" value="${esc(modelText(isAuto("models") ? "" : g("models", [])))}" placeholder="mistral-7b-instruct, …" autocomplete="off">
+           <label class="autochk"><input type="checkbox" class="autoc" data-f="models" ${isAuto("models") ? "checked" : ""}> auto — follow the engine's reports</label></div>
+         <div class="field wide"><span>serves (client model → upstream id)</span>
+           <textarea id="f_serves" class="mono" rows="2" placeholder="mistral-7b=mistral-7b-instruct-q4_k_m">${esc(servesText(g("serves", {})))}</textarea></div>
+         <div class="field"><span>slots</span>
+           <input id="f_slots" class="mono" type="number" min="1" value="${esc(isAuto("slots") ? "" : g("slots", 1))}">
+           <label class="autochk"><input type="checkbox" class="autoc" data-f="slots" ${isAuto("slots") ? "checked" : ""}> auto</label></div>
+         <div class="field"><span>max context</span>
+           <input id="f_max_context" class="mono" type="number" value="${esc(isAuto("max_context") ? "" : g("max_context", 0))}">
+           <label class="autochk"><input type="checkbox" class="autoc" data-f="max_context" ${isAuto("max_context") ? "checked" : ""}> auto</label></div>
+         <div class="field"><span>seed decode tok/s</span>
+           <input id="f_seed_decode_tps" class="mono" type="number" step="any" value="${esc(g("seed_decode_tps", 0))}">
+           <span class="why">0 = no prior</span></div>
+         <div class="field"><span>seed prefill tok/s</span>
+           <input id="f_seed_prefill_tps" class="mono" type="number" step="any" value="${esc(g("seed_prefill_tps", 0))}">
+           <span class="why">0 = no prior</span></div>
+         <div class="field"><span>seed cold load s</span>
+           <input id="f_seed_cold_load_s" class="mono" type="number" step="any" value="${esc(g("seed_cold_load_s", 0))}"></div>
+         <div class="field"><span>idle unload s</span>
+           <input id="f_idle_unload_s" class="mono" type="number" value="${esc(isAuto("idle_unload_s") ? "" : g("idle_unload_s", 0))}">
+           <label class="autochk"><input type="checkbox" class="autoc" data-f="idle_unload_s" ${isAuto("idle_unload_s") ? "checked" : ""}> auto</label></div>
+         <div class="field"><span>quality</span>
+           <input id="f_quality" class="mono" type="number" value="${esc(g("quality", 0))}">
+           <span class="why">decides "best" when best order is empty</span></div>
+       </div>
+     </fieldset>
+     <fieldset><legend>capabilities</legend>
+       <div class="row">
+         <label class="switch"><input type="checkbox" id="f_enabled" ${g("enabled", true) ? "checked" : ""}> routes traffic</label>
+         <label class="switch"><input type="checkbox" id="f_tools" ${g("tools", true) ? "checked" : ""}> tool calls</label>
+         <label class="switch"><input type="checkbox" id="f_vision" ${isAuto("vision") ? "" : (g("vision", false) ? "checked" : "")}> vision</label>
+         <label class="autochk"><input type="checkbox" class="autoc" data-f="vision" ${isAuto("vision") ? "checked" : ""}> auto</label>
+       </div>
+     </fieldset>
+     <fieldset><legend>thermal guard (optional)</legend>
+       <div class="row"><label class="switch"><input type="checkbox" id="f_thermal_guard" ${g("thermal_guard", false) ? "checked" : ""}> hold this box when its GPU is too hot</label></div>
+       <div class="fgrid" style="margin-top:10px">
+         <div class="field"><span>hold at °C</span>
+           <input id="f_thermal_disable_c" class="mono" type="number" step="any" value="${esc(g("thermal_disable_c", 90))}"></div>
+         <div class="field"><span>resume at °C</span>
+           <input id="f_thermal_resume_c" class="mono" type="number" step="any" value="${esc(g("thermal_resume_c", 70))}">
+           <span class="why">must stay below hold-at</span></div>
+         <div class="field"><span>temp URL</span>
+           <input id="f_temp_url" class="mono" value="${esc(g("temp_url", ""))}" placeholder="default: engine /metrics" autocomplete="off"></div>
+       </div>
+     </fieldset>
+     <div class="warnbox" id="formwarn" style="display:none"></div>
+     <div class="formerr" id="m-err"></div>
+     <div class="actions">
+       <button class="accent" id="m-save">${b ? "Save" : "Add backend"}</button>
+       <button id="m-resetauto" title="Put every auto-capable field back on auto — the engine's reports fill them in again from the next detection pass." style="display:none">Reset all to auto</button>
+       <button id="m-cancel">Cancel</button>
+     </div>`);
+
+  // auto checkboxes gate their input
+  const syncAuto = cb => {
+    const inp = $("f_" + cb.dataset.f);
+    if (inp) inp.disabled = cb.checked;
+    if (cb.dataset.f === "vision") $("f_vision").disabled = cb.checked;
+  };
+  for (const cb of document.querySelectorAll(".autoc")) {
+    cb.addEventListener("change", () => syncAuto(cb));
+    syncAuto(cb);
+  }
+  // divergence warning (kept from the 0.3.5 editor): a pinned auto field
+  // that disagrees with what the engine reports - routing uses the pinned
+  // value, so surface the disagreement instead of hiding it
+  const det = (b && b.detected) || {};
+  const curVal = f => {
+    if (f === "models")
+      return $("f_models").value.split(",").map(s => s.trim()).filter(Boolean);
+    if (f === "vision") return $("f_vision").checked;
+    const s = $("f_" + f).value.trim();
+    return s === "" ? 0 : Number(s);
+  };
+  const sameVal = (f, m, d) => {
+    if (f === "models") {
+      const norm = v => (Array.isArray(v) ? v : String(v).split(","))
+        .map(s => String(s).trim()).filter(Boolean).sort();
+      const a = norm(m), c = norm(d);
+      return a.length === c.length && a.every((x, i) => x === c[i]);
+    }
+    if (f === "vision") return !!m === !!d;
+    return Number(m) === Number(d);
+  };
+  const fmtVal = (f, v) => Array.isArray(v) ? v.join(", ") : String(v);
+  const renderWarn = () => {
+    const lines = [];
+    for (const f of AUTO_FIELDS) {
+      if (isAuto(f) || det[f] === undefined) continue;
+      const m = curVal(f);
+      if (!sameVal(f, m, det[f]))
+        lines.push(`<div>⚠ ${f}: pinned to <b>${esc(fmtVal(f, m))}</b>, ` +
+          `engine reports <b>${esc(fmtVal(f, det[f]))}</b> — routing uses the pinned value.</div>`);
+    }
+    const w = $("formwarn");
+    w.innerHTML = lines.join("");
+    w.style.display = lines.length ? "block" : "none";
+  };
+  $("m-resetauto").style.display =
+    b && AUTO_FIELDS.some(f => !isAuto(f)) ? "" : "none";
+  $("m-resetauto").addEventListener("click", () => {
+    for (const cb of document.querySelectorAll(".autoc")) { cb.checked = true; syncAuto(cb); }
+    renderWarn();
+  });
+  for (const cb of document.querySelectorAll(".autoc"))
+    cb.addEventListener("change", renderWarn);
+  for (const f of AUTO_FIELDS) {
+    const inp = $("f_" + f);
+    if (inp) inp.addEventListener("input", renderWarn);
+  }
+  $("f_vision").addEventListener("change", renderWarn);
+  renderWarn();
+  $("m-cancel").addEventListener("click", closeModal);
+  $("f-test").addEventListener("click", async () => {
+    const out = $("testconn-result");
+    const base = $("f_base_url").value.trim();
+    if (!base) { out.textContent = "enter a base URL first"; out.className = "err-t"; return; }
+    out.textContent = "testing…"; out.className = "muted";
+    $("f-test").disabled = true;
+    try {
+      const r = await adminApi("/admin/api/test-connection", "POST",
+        { base_url: base, health_url: $("f_health_url").value.trim() });
+      out.textContent = r.ok
+        ? `● reachable — HTTP ${r.status_code} · ${r.latency_ms} ms`
+        : `● unreachable — ${r.detail}`;
+      out.className = r.ok ? "ok" : "err-t";
+    } catch (e) { out.textContent = e.message; out.className = "err-t"; }
+    $("f-test").disabled = false;
+  });
+  $("m-save").addEventListener("click", () => saveBackend(bid));
+  $("f_id").focus();
+}
+
+function collectForm(bid) {
+  const v = id => $(id) ? $(id).value.trim() : "";
+  const auto = f => {
+    const cb = document.querySelector(`.autoc[data-f="${f}"]`);
+    return cb ? cb.checked : true;
+  };
+  const num = id => { const s = v(id); return s === "" ? 0 : Number(s); };
+  const err = [];
+  const id = bid || v("f_id");
+  if (!bid && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(id))
+    err.push("id: use letters, digits, - and _ (first character letter or digit)");
+  if (!v("f_name")) err.push("name is required");
+  const base = v("f_base_url");
+  if (!/^https?:\/\//.test(base)) err.push("base URL must start with http:// or https://");
+  if (num("f_thermal_resume_c") >= num("f_thermal_disable_c"))
+    err.push("resume °C must stay below hold-at °C");
+  if (err.length) return { err };
+
+  const body = {
+    name: v("f_name"), base_url: base,
+    health_url: v("f_health_url"),
+    api_key_env: v("f_api_key_env"),
+    models: auto("models") ? null : v("f_models") ? v("f_models").split(",").map(s => s.trim()).filter(Boolean) : [],
+    slots: auto("slots") ? null : num("f_slots"),
+    max_context: auto("max_context") ? null : num("f_max_context"),
+    idle_unload_s: auto("idle_unload_s") ? null : num("f_idle_unload_s"),
+    vision: auto("vision") ? null : $("f_vision").checked,
+    tools: $("f_tools").checked,
+    enabled: $("f_enabled").checked,
+    quality: num("f_quality"),
+    seed_decode_tps: num("f_seed_decode_tps"),
+    seed_prefill_tps: num("f_seed_prefill_tps"),
+    seed_cold_load_s: num("f_seed_cold_load_s"),
+    thermal_guard: $("f_thermal_guard").checked,
+    thermal_disable_c: num("f_thermal_disable_c"),
+    thermal_resume_c: num("f_thermal_resume_c"),
+    temp_url: v("f_temp_url"),
+    serves: {},
+  };
+  const key = $("f_api_key").value;
+  if (key) body.api_key = key;                 // blank = keep existing
+  for (const line of v("f_serves").split("\n")) {
+    const [k, w] = line.split("=").map(s => (s || "").trim());
+    if (k && w) body.serves[k] = w;
+  }
+  if (!bid) body.id = id;
+  return { body };
+}
+
+async function saveBackend(bid) {
+  const { body, err } = collectForm(bid);
+  if (err) { $("m-err").textContent = err.join(" · "); return; }
+  $("m-err").textContent = "";
+  try {
+    if (bid) await adminApi("/admin/api/backends/" + encodeURIComponent(bid), "PATCH", body);
+    else await adminApi("/admin/api/backends", "POST", body);
+    closeModal();
+    toast(bid ? "backend saved" : "backend added");
+    tick();
+  } catch (e) { $("m-err").textContent = e.message; }
+}
+
+/* ============================================================================
+   Learned stats (admin)
+   ========================================================================= */
+
+function confDots(n) {
+  const filled = n >= 250 ? 3 : n >= 50 ? 2 : n >= 1 ? 1 : 0;
+  let s = "";
+  for (let i = 0; i < 3; i++)
+    s += i < filled ? "●" : "○";
+  return `<span class="mono muted" title="${n} samples"> ${s}</span>`;
+}
+function seedTag(learned) { return learned ? '<span class="tag">seed</span>' : ""; }
+
+function renderLearned(keepScroll) {
+  if (!view) return;
+  const wrap = $("learned-wrap");
+  const top = wrap.scrollTop;
+  const stats = view.stats || {};
+  const bs = orderedBackends();
+  $("learned-body").innerHTML = bs.length ? bs.map(b => {
+    const s = stats[b.id];
+    if (!s) return `<tr><td class="mono"><b>${esc(b.id)}</b></td>
+      <td colspan="6" class="empty" style="padding:8px 14px">no traffic yet — seeds in use</td></tr>`;
+    const seedD = seedTag(s.n_decode_obs === 0);
+    const seedP = seedTag(s.n_prefill_obs === 0);
+    const seedC = seedTag(s.n_cold_obs === 0);
+    // ETA's own output-length guess, shown only when it differs from the mean
+    const etaNote = s.gen_len_median != null && s.out_tokens_mean
+      && Math.abs(s.gen_len_median - s.out_tokens_mean) / s.out_tokens_mean > 0.1
+      ? `<span class="sub">ETA length ${fmt1(s.gen_len_median)}</span>` : "";
+    const cache = s.cache_hit_rate == null
+      ? `<span title="engine hasn't reported cache state">—</span>`
+      : Math.round((1 - s.cache_hit_rate) * 100) + "%";
+    return `<tr>
+      <td class="mono"><b>${esc(b.id)}</b></td>
+      <td class="num mono">${esc(fmt1(s.decode_tps))}${seedD}</td>
+      <td class="num mono">${esc(fmtNum(s.prefill_tps))}${seedP}</td>
+      <td class="num mono">${s.cold_load_s ? esc(fmtS(s.cold_load_s)) : "—"}${seedC}</td>
+      <td class="num mono">${esc(fmt1(s.out_tokens_mean))}${etaNote}</td>
+      <td class="num mono">${cache}</td>
+      <td class="num mono">${s.n_samples}${confDots(s.n_samples)}</td>
+    </tr>`;
+  }).join("") : '<tr><td colspan="7" class="empty">No backends yet.</td></tr>';
+  if (keepScroll) wrap.scrollTop = top;
+  // danger zone: options + enablement (never touches typed text)
+  const sel = $("dz-backend");
+  const sig = bs.map(b => b.id).join(",");
+  if (sel.dataset.sig !== sig) {
+    const cur = sel.value;
+    sel.dataset.sig = sig;
+    sel.innerHTML = '<option value="">(choose a backend…)</option>' +
+      bs.map(b => `<option value="${esc(b.id)}">${esc(b.id)}</option>`).join("");
+    if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+  }
+  updateDangerButtons();
+}
+function updateDangerButtons() {
+  const typed = $("dz-confirm").value === "DELETE";
+  $("dz-delete-one").disabled = !typed || !$("dz-backend").value;
+  $("dz-delete-all").disabled = !typed;
+}
+$("dz-confirm").addEventListener("input", updateDangerButtons);
+$("dz-backend").addEventListener("change", updateDangerButtons);
+$("dz-delete-one").addEventListener("click", async () => {
+  const bid = $("dz-backend").value;
+  if (!bid || $("dz-confirm").value !== "DELETE") return;
+  try {
+    const r = await adminApi("/admin/api/stats/" + encodeURIComponent(bid), "DELETE");
+    toast(r.had_stats ? "learned stats reset for " + bid : "no learned stats for " + bid + " to reset");
+    $("dz-confirm").value = "";
+    updateDangerButtons();
+    tick();
+  } catch (e) { toast(e.message, true); }
+});
+$("dz-delete-all").addEventListener("click", async () => {
+  if ($("dz-confirm").value !== "DELETE") return;
+  try {
+    const r = await adminApi("/admin/api/stats/reset", "POST", {});
+    toast("learned stats reset for all backends (" + r.reset + " rows)");
+    $("dz-confirm").value = "";
+    updateDangerButtons();
+    tick();
+  } catch (e) { toast(e.message, true); }
+});
+
+/* ============================================================================
+   Settings (admin)
+   ========================================================================= */
+
+let settingsDirty = false;
+let settingsSnap = "";
+
+function currentSettingsForm() {
+  const shadow = [...document.querySelectorAll("#shadow-checks input:checked")].map(cb => cb.value);
+  const extra = $("s-shadow-extra").value.split(",").map(s => s.trim()).filter(Boolean)
+    .filter(s => !shadow.includes(s));
+  const order = [...document.querySelectorAll("#best-order .orderrow")].map(r => r.dataset.bid);
+  return { default_model: $("s-default-model").value,
+           best_order: order,
+           shadow_strategies: [...shadow, ...extra] };
+}
+
+function setDirty(on) {
+  settingsDirty = on;
+  $("dirtybadge").classList.toggle("show", on);
+  $("s-save").disabled = !on;
+}
+
+// one-time wiring: the static controls are never rebuilt wholesale, so their
+// listeners attach once - auto-refresh can neither accumulate duplicates nor
+// steal focus from a field being edited
+function settingsEdited() {
+  setDirty(JSON.stringify(currentSettingsForm()) !== settingsSnap);
+}
+$("s-default-model").addEventListener("change", settingsEdited);
+$("s-shadow-extra").addEventListener("input", settingsEdited);
+$("shadow-checks").addEventListener("change", settingsEdited);
+
+function renderSettings(keepScroll) {
+  if (!view || !view.settings) return;
+  const s = view.settings;
+  // never clobber unsaved edits
+  if (settingsDirty) { renderStartup(); return; }
+  // default model: union of backend-reported models + current value
+  const models = [...new Set(orderedBackends().flatMap(b => b.models || []))];
+  if (s.default_model && !models.includes(s.default_model)) models.push(s.default_model);
+  const dmSig = models.join(",") + "|" + (s.default_model || "");
+  const dm = $("s-default-model");
+  if (dm.dataset.sig !== dmSig) {
+    dm.dataset.sig = dmSig;
+    dm.innerHTML = '<option value="">(unset)</option>' +
+      models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+    dm.value = s.default_model || "";
+  }
+  // best order
+  renderBestOrder(s.best_order || []);
+  // shadow strategies (rebuild only when the stored list changes)
+  const vals = s.shadow_strategies || [];
+  const shSig = vals.join(",");
+  const sh = $("shadow-checks");
+  if (sh.dataset.sig !== shSig) {
+    sh.dataset.sig = shSig;
+    sh.innerHTML = KNOWN_SHADOWS.map(k =>
+      `<label class="switch"><input type="checkbox" value="${k}" ${vals.includes(k) ? "checked" : ""}> ${k}</label>`).join("");
+    $("s-shadow-extra").value = vals.filter(v => !KNOWN_SHADOWS.includes(v)).join(", ");
+  }
+  settingsSnap = JSON.stringify(currentSettingsForm());
+  setDirty(false);
+  renderStartup();
+}
+
+function renderBestOrder(order) {
+  const known = orderedBackends().map(b => b.id);
+  const list = $("best-order");
+  const sig = order.join(",") + "|" + known.join(",");
+  if (list.dataset.sig === sig) return;
+  list.dataset.sig = sig;
+  list.innerHTML = order.length ? order.map((bid, i) =>
+    `<div class="orderrow" data-bid="${esc(bid)}">
+       <span class="pos">${i + 1}.</span><b>${esc(bid)}</b>
+       <button data-mv="up" ${i === 0 ? "disabled" : ""} aria-label="move up">↑</button>
+       <button data-mv="down" ${i === order.length - 1 ? "disabled" : ""} aria-label="move down">↓</button>
+       <button data-mv="rm" aria-label="remove">×</button>
+     </div>`).join("")
+    : '<div class="hint" style="padding:4px 0">(empty — quality scores decide)</div>';
+  const add = $("order-add");
+  const rest = known.filter(k => !order.includes(k));
+  add.innerHTML = '<option value="">+ add…</option>' +
+    rest.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
+  add.disabled = !rest.length;
+  list.onclick = e => {
+    const btn = e.target.closest("button[data-mv]");
+    if (!btn) return;
+    const row = btn.closest(".orderrow");
+    const bids = [...list.querySelectorAll(".orderrow")].map(r => r.dataset.bid);
+    const i = bids.indexOf(row.dataset.bid);
+    if (btn.dataset.mv === "up" && i > 0) [bids[i - 1], bids[i]] = [bids[i], bids[i - 1]];
+    else if (btn.dataset.mv === "down" && i < bids.length - 1) [bids[i + 1], bids[i]] = [bids[i], bids[i + 1]];
+    else if (btn.dataset.mv === "rm") bids.splice(i, 1);
+    else return;
+    renderBestOrder(bids);
+    settingsEdited();
+  };
+  add.onchange = () => {
+    if (!add.value) return;
+    renderBestOrder([...currentSettingsForm().best_order, add.value]);
+    settingsEdited();
+  };
+}
+
+function renderStartup() {
+  const s = view.settings || {};
+  const rows = [
+    ["Listen port", s.listen_port ?? "—"],
+    ["Client keys", (s.api_keys && s.api_keys.length) ? "hidden" : "none"],
+    ["Admin password", s.admin_password_hash === "(set)" ? "set" : "unset"],
+    ["Admin login", s.login_required ? "required" : "not required (open)"],
+    ["Queue deadline", fmtS(s.queue_max_wait_s)],
+    ["Stickiness TTL", fmtS(s.stickiness_ttl_s)],
+    ["Probe pace", `${fmt1(s.probe_interval_s)}s / ${fmt1(s.probe_idle_interval_s)}s idle`],
+    ["Request timeout", fmtS(s.request_timeout_s)],
+  ];
+  $("startup-table").innerHTML = rows.map(([k, v]) =>
+    `<tr><td>${esc(k)}</td><td>${esc(String(v))}</td></tr>`).join("");
+}
+
+$("s-save").addEventListener("click", async () => {
+  try {
+    await adminApi("/admin/api/settings", "PATCH", currentSettingsForm());
+    toast("settings saved");
+    settingsSnap = JSON.stringify(currentSettingsForm());
+    setDirty(false);
+    tick();
+  } catch (e) { toast(e.message, true); }
+});
+
+// leaving a tab with unsaved edits: keep them (the badge stays); a reload
+// is the only thing that drops them - settings live in config.json only
+// after Save.
+
+/* ============================================================================
+   wire-up
+   ========================================================================= */
+
+for (const b of document.querySelectorAll("nav#tabs button"))
+  b.addEventListener("click", () => setTab(b.dataset.tab));
+
+setTab(location.hash.replace("#", "") || "overview", false);
+tick();
+setInterval(tick, 2500);
+tryRestoreSession();
 </script>
 </body>
 </html>
