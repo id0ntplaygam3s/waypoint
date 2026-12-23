@@ -684,3 +684,48 @@ def test_phantom_cold_guards(tmp_path):
     # recently transitioned: warm
     st_b.last_change = time.time()
     assert r._backend_eta(st_b, mk_job("j")).load_wait == 0.0
+
+
+# ---------- 0.4.5: thermal hold gate ----------
+
+def test_thermal_hold_excludes_from_routing(tmp_path):
+    """A held backend prices as INF even when it is the fastest box: the
+    guard's latch is a machine-level gate like `enabled`, checked before
+    everything else except the user's own disable."""
+    hot = _loaded(mk_state("hot", seed_decode_tps=1000))     # fastest box
+    hot.thermal_hold = True
+    hot.temp_c = 93.5
+    cool = _loaded(mk_state("cool", seed_decode_tps=10))
+    r = mk_router({"hot": hot, "cool": cool}, tmp_path)
+    br = r._backend_eta(hot, mk_job("j"))
+    assert br.total == INF and "thermal hold" in br.reason
+    assert "93.5 C" in br.reason
+    assert r.best_backend(mk_job("j")).backend_id == "cool"
+    # release: the latch drops, routing resumes on the next scoring pass
+    hot.thermal_hold = False
+    assert r.best_backend(mk_job("j")).backend_id == "hot"
+
+
+def test_thermal_hold_reason_without_reading(tmp_path):
+    """Held with the last reading lost (restart, cleared state): the reason
+    still excludes, it just cannot quote a temperature."""
+    st = _loaded(mk_state("a"))
+    st.thermal_hold = True
+    r = mk_router({"a": st}, tmp_path)
+    br = r._backend_eta(st, mk_job("j"))
+    assert br.total == INF and "thermal hold" in br.reason
+
+
+def test_thermal_hold_beats_stickiness_and_diversion(tmp_path):
+    """The hold is checked in the ETA gate every scoring pass uses, so no
+    scheduling path (stickiness preference, free-slot diversion escape)
+    can route into a hot box."""
+    hot = _loaded(mk_state("hot", seed_decode_tps=1000))
+    hot.thermal_hold = True
+    hot.temp_c = 91.0
+    cool = _loaded(mk_state("cool", seed_decode_tps=10))
+    r = mk_router({"hot": hot, "cool": cool}, tmp_path)
+    job = mk_job("j")
+    job.sticky_preferred = "hot"
+    assert r.best_backend(job).backend_id == "cool"
+    assert r._best_free_slot(job).backend_id == "cool"
