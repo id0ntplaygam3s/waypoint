@@ -12,7 +12,7 @@ import pytest
 
 from conftest import mk_job, mk_router, mk_state
 from wp.backends import InFlightHandle, State
-from wp.router import INF
+from wp.router import INF, QueueShed
 from wp.stats import LEN_WINDOW_N
 
 
@@ -528,11 +528,16 @@ async def test_dispatch_waits_for_free_slot(tmp_path):
 
 
 async def test_queue_timeout(tmp_path):
+    """Wait past the deadline is a RETRYABLE shed (0.5.1), not the old
+    terminal timeout: the job leaves the queue and QueueShed carries a
+    drain-based Retry-After hint. Cold start (no lifetime observations) =>
+    the deadline is the floor, so max_queue_wait_s still bounds the wait."""
     a = _loaded(mk_state("a", slots=1))
     a.active.append(InFlightHandle("busy", time.time(), 999.0))
     r = mk_router({"a": a}, tmp_path, max_queue_wait_s=0.2)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(QueueShed) as ei:
         await r.submit(mk_job("j"))
+    assert ei.value.retry_after_s > 0
     assert r.waiting == []
 
 
@@ -706,13 +711,14 @@ async def test_queue_diverts_to_free_machine_after_wait(tmp_path):
 
 async def test_young_job_keeps_waiting_for_best_machine(tmp_path):
     """Divert must not fire early: a job younger than divert_wait_s still
-    waits for its (priced-honestly) best machine until the cap."""
+    waits for its (priced-honestly) best machine - until the deadline sheds
+    it (retryable QueueShed, 0.5.1), not onto the slower free machine."""
     a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
     a.active.append(InFlightHandle("stuck", time.time() - 1.0, 0.9))
     b = _loaded(mk_state("b", slots=1, seed_decode_tps=10))
     r = mk_router({"a": a, "b": b}, tmp_path,
                   divert_wait_s=5.0, max_queue_wait_s=0.2)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(QueueShed):
         await r.submit(mk_job("j", out=10))
     assert r.waiting == []
 
@@ -889,11 +895,12 @@ async def test_cancel_storm_keeps_queue_consistent(tmp_path):
 
 async def test_all_offline_waits_then_recovers(tmp_path):
     """With every backend offline, submit waits (a machine may come back)
-    and times out cleanly; if one recovers while a job waits, it dispatches."""
+    and sheds cleanly at the deadline (retryable QueueShed, 0.5.1); if one
+    recovers while a job waits, it dispatches."""
     a = mk_state("a", slots=1)
     a.state = State.OFFLINE
     r = mk_router({"a": a}, tmp_path, max_queue_wait_s=0.3)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(QueueShed):
         await r.submit(mk_job("j"))
     assert r.waiting == []
 
@@ -1011,3 +1018,159 @@ def test_thermal_hold_beats_stickiness_and_diversion(tmp_path):
     job.sticky_preferred = "hot"
     assert r.best_backend(job).backend_id == "cool"
     assert r._best_free_slot(job).backend_id == "cool"
+
+
+# ---------- 0.5.1: adaptive queue admission ----------
+
+def test_deadline_is_floor_on_cold_start(tmp_path):
+    """Cold start (nothing observed yet) => the deadline is EXACTLY the
+    floor, so a fleet with no history keeps the 0.5.0 behaviour to the
+    second - no shedding regression before anything is known."""
+    a = _loaded(mk_state("a"))
+    r = mk_router({"a": a}, tmp_path, max_queue_wait_s=120.0)
+    assert r._queue_deadline_s() == 120.0
+
+
+def test_deadline_tracks_observed_lifetimes(tmp_path):
+    """The deadline is DERIVED from the fleet (product rule: no fleet
+    constants): fast observed in-system times keep it at the floor; slow
+    ones grow it to p90 x margin; the ceiling caps it; it never drops
+    below the floor."""
+    a = _loaded(mk_state("a"))
+    r = mk_router({"a": a}, tmp_path, max_queue_wait_s=120.0)
+
+    r._lifetimes.extend([10.0] * 5)                    # fast regime
+    assert r._queue_deadline_s() == 120.0              # p90*1.4=14 < floor
+
+    r._lifetimes.clear()
+    r._lifetimes.extend([100.0] * 5)                   # slow regime
+    assert r._queue_deadline_s() == pytest.approx(140.0)   # 100*1.4 > floor
+
+    r.queue_ceiling_s = 130.0                          # operator hard bound
+    r._lifetimes.clear()
+    r._lifetimes.extend([200.0] * 5)                  # 200*1.4=280, capped
+    assert r._queue_deadline_s() == pytest.approx(130.0)
+
+
+async def test_slow_regime_waiter_outlives_the_floor(tmp_path):
+    """A waiter is judged against the ROLLING deadline, not an
+    admission-time snapshot: with a slow regime observed (p90 lifetime x
+    margin > floor), a job that the old fixed cap would have killed at the
+    floor keeps waiting for its slot."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path, max_queue_wait_s=0.3,
+                  queue_poll_tick_s=0.05)
+    a.active.append(InFlightHandle("busy", time.time(), 999.0))  # full -> waits
+    r._lifetimes.extend([1.0] * 5)          # observed slow regime -> deadline 1.4
+
+    t = asyncio.create_task(r.submit(mk_job("j")))
+    await asyncio.sleep(0.6)                # past the 0.3 floor, under 1.4
+    assert not t.done(), "waiter shed at the floor despite the slow regime"
+    a.active.clear()
+    await r.on_event("slot_freed")
+    bid, _s, _h, _bd = await asyncio.wait_for(t, timeout=2)
+    assert bid == "a"
+
+
+async def test_stalled_fleet_sheds_waiters_early(tmp_path):
+    """A fleet with a wedged handle and NO sign of life sheds its waiters
+    after the stall limit - they are not made to queue behind a corpse up
+    to the full deadline."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path, max_queue_wait_s=100.0,   # deadline far
+                  queue_stall_limit_s=0.3, queue_poll_tick_s=0.05)
+    # wedged handle: dispatched long ago, nothing since (no tick, no token)
+    a.active.append(InFlightHandle("wedged", time.time() - 5.0, 999.0))
+
+    t0 = time.time()
+    with pytest.raises(QueueShed) as ei:
+        await r.submit(mk_job("j"))
+    elapsed = time.time() - t0
+    assert "no progress" in ei.value.reason
+    assert elapsed < 2.0, f"stall shed took {elapsed:.1f}s (should be ~limit)"
+
+
+async def test_dispatch_in_shed_gap_wins(tmp_path):
+    """A dispatch landing while a shed verdict is pending must WIN: the job
+    runs, it is not shed. The shed branch re-checks queue membership under
+    the lock; a job pump already dispatched is not there, so the verdict
+    yields and the loop resolves the dispatch."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path, max_queue_wait_s=0.15,
+                  queue_poll_tick_s=0.05)
+    a.active.append(InFlightHandle("busy", time.time(), 999.0))  # full -> waits
+
+    job = mk_job("j")
+    real = r._shed_reason
+    raced = {"done": False}
+
+    def shed_reason(j):
+        reason = real(j)
+        if reason is not None and not raced["done"]:
+            raced["done"] = True
+            # simulate pump dispatching j in the gap: popped from waiting,
+            # event set, backend + handle attached
+            if j in r.waiting:
+                r.waiting.remove(j)
+            h = InFlightHandle(rid=j.rid, dispatched_at=time.time(),
+                               eta_total_s=5.0)
+            a.active.append(h)
+            j.handle = h
+            j.backend_id = "a"
+            j.breakdown = {"eta_s": 1.0, "reason": "test-dispatch"}
+            j._event.set()
+        return reason
+
+    r._shed_reason = shed_reason
+    bid, st, h, bd = await asyncio.wait_for(r.submit(job), timeout=2)
+    assert bid == "a", "a dispatched job must not be shed by a pending verdict"
+    assert raced["done"]
+
+
+async def test_resubmit_measures_wait_since_queue_entry(tmp_path):
+    """Failover re-queues the SAME Job object (the proxy clears the
+    dispatch and re-submits). The deadline must measure the wait since
+    (re-)entry (queued_at), NOT the request's total age (created_at) - a
+    re-queued job gets a fresh deadline, not an instant shed for its whole
+    life."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path, max_queue_wait_s=0.5,
+                  queue_poll_tick_s=0.05)
+    a.active.append(InFlightHandle("busy", time.time(), 999.0))  # full -> waits
+
+    job = mk_job("j")
+    job.created_at = time.time() - 30        # request is 30s old (past attempts)
+    t = asyncio.create_task(r.submit(job))
+    await asyncio.sleep(0.25)                # under the 0.5 deadline
+    assert not t.done(), \
+        "re-queued job shed instantly on its total age instead of its wait"
+    a.active.clear()
+    await r.on_event("slot_freed")
+    bid, _s, _h, _bd = await asyncio.wait_for(t, timeout=2)
+    assert bid == "a"
+
+
+def test_lifetime_observation_gates_on_completed_jobs(tmp_path):
+    """The adaptive deadline learns only from jobs that ran to completion.
+    A censored sample - cancelled, upstream error, pre-output failover -
+    never ran to completion and must not teach the deadline from a
+    truncated distribution. A stream that spoke its first token and closed
+    with the verdict open DOES count (it ran)."""
+    a = _loaded(mk_state("a"))
+    r = mk_router({"a": a}, tmp_path)
+    h = InFlightHandle("j", time.time() - 10.0, 5.0)   # dispatched 10s ago
+
+    def observe(outcome, first_token=None):
+        r._lifetimes.clear()
+        job = mk_job("j")
+        job.queued_at = time.time() - 10.0
+        job.handle = h
+        h.first_token_at = first_token
+        r._observe_completion(job, outcome)
+        return list(r._lifetimes)
+
+    assert observe("cancelled") == []                  # censored: excluded
+    assert observe("upstream_error") == []             # censored: excluded
+    assert observe(None) == []                         # no token, no verdict: out
+    assert observe(None, first_token=time.time()) != []  # spoke, ran: counted
+    assert observe("done") != []                       # completed: counted

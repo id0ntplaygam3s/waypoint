@@ -30,7 +30,7 @@ import httpx
 
 from .backends import BackendState, InFlightHandle, State
 from .config import Config
-from .router import Job, Router
+from .router import Job, QueueShed, Router
 from .stats import Learner, median
 
 log = logging.getLogger("waypoint.proxy")
@@ -395,12 +395,16 @@ def session_key(body: dict, headers) -> str:
 
 class ProxyResult:
     def __init__(self, status_code: int, body: bytes | None = None,
-                 stream=None, backend_id: str = "", note: str = ""):
+                 stream=None, backend_id: str = "", note: str = "",
+                 extra_headers: dict[str, str] | None = None):
         self.status_code = status_code
         self.body = body
         self.stream = stream
         self.backend_id = backend_id
         self.note = note
+        # response headers the way out must carry beyond the standard set
+        # (0.5.1: Retry-After on a queue shed - the client acts on it)
+        self.extra_headers = extra_headers or {}
 
 
 class Proxy:
@@ -544,6 +548,22 @@ class Proxy:
                 else:
                     try:
                         backend_id, st, handle, _bd = await self.router.submit(job)
+                    except QueueShed as shed:
+                        # Retryable admission refusal (0.5.1): the fixed queue
+                        # cap used to end the request here with a terminal
+                        # 502 after ~120 s of zombie waiting. A shed says
+                        # "the queue is saturated RIGHT NOW" - answer 429 +
+                        # Retry-After (drain-based) and let the client retry.
+                        # Does NOT consume an attempt: the job never touched
+                        # a backend, so this is not a failed attempt of it.
+                        return ProxyResult(
+                            429, json.dumps({"error": {
+                                "message": (f"queue saturated: {shed.reason}; "
+                                            f"retry after {shed.retry_after_s:.0f}s"),
+                                "type": "rate_limit_error"}}).encode(),
+                            note="queue-shed",
+                            extra_headers={"Retry-After":
+                                           str(max(1, math.ceil(shed.retry_after_s)))})
                     except (TimeoutError, RuntimeError) as e:
                         return ProxyResult(502, json.dumps({"error": {
                             "message": f"router could not dispatch: {e}",
@@ -723,7 +743,10 @@ class Proxy:
                                       prompt=prompt_u, completion=total_u,
                                       visible=vis_u if vis_u is not None else total_u,
                                       cached_tokens=_cached_prompt_tokens(usage))
-            await self.router.finish(job)
+            # outcome="done": the adaptive queue deadline learns from jobs
+            # that ran to completion - a non-stream success is one (the
+            # router's lifetime gate excludes censored samples otherwise).
+            await self.router.finish(job, outcome="done")
             self.remember_session(skey, b.id)
             return ProxyResult(200, r)
         except _PreOutputError:

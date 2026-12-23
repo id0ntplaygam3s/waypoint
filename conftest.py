@@ -62,7 +62,10 @@ def mk_proxy(states: dict, tmp_path, prober=None, **settings_kw):
                  backends=[st.backend for st in states.values()])
     learner = Learner(str(tmp_path / "stats.db"))
     router = Router(cfg, states, learner,
-                    max_queue_wait_s=settings.queue_max_wait_s)
+                    max_queue_wait_s=settings.queue_max_wait_s,
+                    queue_deadline_margin=settings.queue_deadline_margin,
+                    queue_ceiling_s=settings.queue_ceiling_s,
+                    queue_stall_limit_s=settings.queue_stall_limit_s)
     return Proxy(cfg, states, router, learner, prober=prober)
 
 
