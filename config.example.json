@@ -15,6 +15,8 @@
     "probe_timeout_s": 0.9,
     "probe_fail_strikes": 2,
     "discover_interval_s": 60,
+    "occupancy_interval_s": 0,
+    "_occupancy_comment": "Engine-reported occupancy: how often each backend's /metrics live block is read, so work that bypasses the gateway (direct client traffic) is visible to routing. 0 (default) keeps the slot-blind picture. Engines that do not report occupancy simply never engage the feature; readings older than 3 intervals are ignored.",
     "queue_max_wait_s": 120,
     "_queue_comment": "0.5.1 adaptive queue admission: queue_max_wait_s is the FLOOR of the deadline (fast fleets keep the old fixed-cap behaviour exactly). The deadline may grow to queue_deadline_margin x the p90 of observed in-system job lifetimes, re-evaluated while a job waits; queue_ceiling_s caps that growth (0 = off); a fleet with no sign of life sheds waiters after queue_stall_limit_s (0 = derive: 2x p90 lifetime, never below 90 s). A shed is retryable: 429 + Retry-After, never a terminal 502.",
     "queue_deadline_margin": 1.4,

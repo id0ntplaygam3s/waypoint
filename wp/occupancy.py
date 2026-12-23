@@ -1,0 +1,258 @@
+"""Engine-reported occupancy: see the work the router never dispatched (opt-in).
+
+Waypoint's slot picture is built from its OWN dispatch records: a slot is
+busy while a handle it handed out is live. Traffic that bypasses the
+gateway - a client talking straight to the engine - is invisible to that
+picture, so the router can dispatch into a box that is already full and
+the job sits in the engine's queue while Waypoint believes it started.
+
+This module closes the gap with the engine's own report. Strata 0.2.x
+(verified live, 2026-12) answers GET /metrics with JSON whose "live"
+block carries the occupancy truth:
+
+    {"live": {"state": "generating"|"idle"|"unloaded", "queued": 0, ...},
+     "requests": [last ~12 COMPLETED jobs, newest first, each with
+                  "duration_s", ...], ...}
+
+  state   what the engine is doing right now: a job in process reads
+          "generating" (the block's fields populate: phase, generated,
+          tok_s, elapsed_s); idle = loaded with nothing running;
+          unloaded = no model. Anything outside the known-idle set
+          counts as busy - an engine saying it is doing SOMETHING must
+          never read as free.
+  queued  jobs WAITING for a slot, excluding the one in process - direct
+          traffic shows up here the moment it arrives (verified: a second
+          request sent straight at a busy engine flips queued 0 -> 1).
+
+busy = (state not idle/unloaded) + queued. The engine counts every job,
+Waypoint's or not, so the router takes max(own in-flight, engine busy) -
+never the sum, which would double-count the jobs they share.
+
+Cadence and failure rules mirror the thermal guard: a slow interval poll
+(occupancy moves in seconds; the /health pace is for liveness), the
+backend's own key as Bearer, unreadable/non-200/junk leaves the last
+reading alone, and a reading older than STALE_FACTOR poll intervals is
+IGNORED. An engine that does not report occupancy (stock llama.cpp
+answers Prometheus text here) simply never produces a reading, so the
+feature degrades to exactly the pre-feature behavior instead of pinning
+a stale verdict. Off by default: Settings.occupancy_interval_s = 0
+disables polling entirely and every busy_now() reads 0.
+
+The monitor never gates anything by itself - it publishes readings and
+fires on_change when the busy count moves, and the router (wp/router.py)
+decides what to do with them: the dispatch gates and the queue-residue
+pricing both consult busy_now().
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import statistics
+import time
+from dataclasses import dataclass
+
+import httpx
+
+from .backends import BackendState, State
+
+log = logging.getLogger("waypoint.occupancy")
+
+_POLL_TIMEOUT_S = 2.0
+
+# The engine states that mean "nothing running". Anything else the engine
+# reports (verified live: "generating"; the test fake also uses "loading")
+# means the box is doing work, and unknown vocabulary stays busy: a stuck
+# exotic reading expires on its own via the freshness window rather than
+# being guessed at.
+IDLE_STATES = frozenset({"idle", "unloaded"})
+
+# A reading older than this many poll intervals is missed-cycle territory
+# (engine down, key rotated, network flap): ignore it rather than route on
+# a guess about how busy a box was three cycles ago.
+STALE_FACTOR = 3
+
+
+@dataclass(frozen=True)
+class LiveReading:
+    """One parsed /metrics reading: how many engine slots are busy, the
+    raw state string (diagnostics), and the median duration of the
+    engine's recent completed jobs (None = no evidence yet)."""
+    busy: int
+    state: str | None
+    median_dur_s: float | None
+
+
+def _nonneg_int(v):
+    """A usable count: an int, not a bool, not negative. Junk reads as 0 -
+    one bad field must not poison the whole reading."""
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        return 0
+    return v
+
+
+def parse_live(body) -> LiveReading | None:
+    """Extract occupancy from a decoded /metrics JSON body.
+
+    Tolerant across the shapes real engines export; returns None when the
+    body carries no occupancy at all (Prometheus text never reaches here -
+    json() raises first - but a JSON body without a "live" block does)."""
+    if not isinstance(body, dict):
+        return None
+    live = body.get("live")
+    if not isinstance(live, dict):
+        return None
+    state = live.get("state")
+    if not isinstance(state, str) or not state:
+        state = None
+    queued = _nonneg_int(live.get("queued"))
+    if state is not None:
+        processing = 0 if state in IDLE_STATES else 1
+    else:
+        # no usable state string: fall back to the slot block some shapes
+        # report instead (live.slots.{active,queue_depth})
+        processing = 0
+        slots = live.get("slots")
+        if isinstance(slots, dict):
+            processing = 1 if _nonneg_int(slots.get("active")) else 0
+            if "queued" not in live:
+                queued = _nonneg_int(slots.get("queue_depth"))
+    # median duration of completed jobs (rolling window, newest first on
+    # the real engines): the router prices invisible work with it
+    med = None
+    reqs = body.get("requests")
+    if isinstance(reqs, list):
+        durs = [e["duration_s"] for e in reqs
+                if isinstance(e, dict)
+                and isinstance(e.get("duration_s"), (int, float))
+                and not isinstance(e.get("duration_s"), bool)
+                and e["duration_s"] > 0]
+        if durs:
+            med = float(statistics.median(durs))
+    return LiveReading(busy=processing + queued, state=state, median_dur_s=med)
+
+
+def metrics_url(st: BackendState) -> str:
+    """The engine's /metrics endpoint: base_url host root, /v1 stripped."""
+    base = st.backend.base_url.rstrip("/")
+    host = base[: -len("/v1")] if base.endswith("/v1") else base
+    return host + "/metrics"
+
+
+def busy_now(st: BackendState, interval_s: float) -> int:
+    """How many engine slots are busy RIGHT NOW per the engine's own last
+    report - or 0 when there is nothing usable to act on (polling off,
+    never polled, or the reading is older than STALE_FACTOR intervals).
+    0 is exactly the pre-feature answer, so every degrade path lands on
+    the old behavior."""
+    if interval_s <= 0 or st.occ_seen is None:
+        return 0
+    if time.time() - st.occ_seen > STALE_FACTOR * interval_s:
+        return 0
+    return st.occ_busy
+
+
+class OccupancyMonitor:
+    """Slow-cadence /metrics poller publishing engine-reported occupancy
+    onto each backend's state. Read-only visibility: it never gates
+    anything by itself, the router consults busy_now()."""
+
+    def __init__(self, states: dict[str, BackendState], *,
+                 interval: float = 0.0, on_change=None):
+        self.states = states
+        self.interval = interval          # 0 disables polling entirely
+        # callback(backend_id, busy: int, state: str | None) whenever the
+        # busy count MOVES between readings (up or down: a drained engine
+        # must re-pump the router queue); sync or async, delivered like the
+        # prober's on_event
+        self.on_change = on_change
+        self._task: asyncio.Task | None = None
+        self._client: httpx.AsyncClient | None = None
+        self._stop = asyncio.Event()
+
+    def start(self) -> None:
+        if self.interval <= 0:
+            return                        # feature configured off; no task
+        # trust_env=False: LAN-direct like the prober, never via proxies
+        self._client = httpx.AsyncClient(timeout=_POLL_TIMEOUT_S,
+                                         trust_env=False)
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        if self._client:
+            await self._client.aclose()
+
+    async def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.interval)
+                break                     # stop() fired during the wait
+            except asyncio.TimeoutError:
+                pass
+            # membership is re-read every cycle: backends can be added,
+            # removed or toggled while the monitor sleeps
+            watched = self._watched()
+            if watched:
+                await asyncio.gather(*(self._poll(st) for st in watched),
+                                     return_exceptions=True)
+
+    def _watched(self) -> list:
+        """Backends worth polling this cycle: user-enabled and not
+        known-dead (an OFFLINE box is the prober's problem; polling its
+        /metrics just burns timeouts)."""
+        return [st for st in self.states.values()
+                if st.backend.enabled and st.state != State.OFFLINE]
+
+    async def _poll(self, st: BackendState) -> None:
+        url = metrics_url(st)
+        headers = {}
+        key = st.backend.resolved_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        try:
+            assert self._client is not None
+            r = await self._client.get(url, headers=headers)
+            if r.status_code != 200:
+                return                    # unknown reading; keep last value
+            body = r.json()
+        except Exception:                 # noqa: BLE001 - junk is normal here
+            return                        # (Prometheus text, 401, dead box)
+        reading = parse_live(body)
+        if reading is None:
+            return                        # engine does not report occupancy
+        # publish FIRST, then notify: the callback re-pumps the router, and
+        # a pump reading the pre-update busy count would act on the past
+        moved = reading.busy != st.occ_busy
+        st.occ_busy = reading.busy
+        st.occ_state = reading.state
+        st.occ_seen = time.time()
+        if reading.median_dur_s is not None:
+            st.occ_median_s = reading.median_dur_s
+        if moved:
+            log.debug("occupancy %s now %d busy (state=%s)",
+                      st.id, reading.busy, reading.state)
+            self._notify(st, reading)
+
+    def _notify(self, st: BackendState, reading: LiveReading) -> None:
+        if self.on_change is None:
+            return
+        try:
+            result = self.on_change(st.id, reading.busy, reading.state)
+            if asyncio.iscoroutine(result):
+                task = asyncio.create_task(result)
+                task.add_done_callback(_discard)
+        except Exception as e:            # noqa: BLE001 - never break the loop
+            log.warning("occupancy on_change callback failed: %s", e)
+
+
+def _discard(task):
+    try:
+        task.result()
+    except Exception as e:                # noqa: BLE001
+        log.warning("occupancy on_change callback failed: %s", e)

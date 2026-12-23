@@ -35,6 +35,7 @@ from .backends import BackendState, Prober
 from .config import AUTO_FIELDS, Backend, Config, _coerce_field
 from .discovery import Detected, Discoverer
 from .events import EventLog
+from .occupancy import OccupancyMonitor
 from .proxy import Proxy
 from .router import Router
 from .stats import Learner
@@ -76,6 +77,15 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
         # PATCH (the dataclass fields above carry the user's intent only).
         d["temp_c"] = st.temp_c
         d["thermal_hold"] = st.thermal_hold
+        # engine-reported occupancy (opt-in poll): last reading, raw engine
+        # state string, when it was read (age), and the recent-job duration
+        # median the router prices invisible work with. The router acts on
+        # it through occupancy.busy_now() (age-gated); the dashboard shows
+        # the raw picture.
+        d["occ_busy"] = st.occ_busy
+        d["occ_state"] = st.occ_state
+        d["occ_seen"] = st.occ_seen
+        d["occ_median_s"] = st.occ_median_s
     return d
 
 
@@ -145,6 +155,15 @@ class App:
         # (or no backend with thermal_guard) makes it a no-op.
         self.thermal = ThermalGuard(self.states,
                                     interval=config.settings.thermal_interval_s)
+        # engine-reported occupancy poll (opt-in): reads each backend's
+        # /metrics live block so work that bypassed the gateway (direct
+        # client traffic) is visible to routing. Interval 0 keeps the
+        # slot-blind picture, exactly the pre-feature behavior. A busy-count
+        # move re-pumps the queue: a drained engine must release waiters.
+        self.occupancy = OccupancyMonitor(
+            self.states,
+            interval=config.settings.occupancy_interval_s,
+            on_change=self._on_occupancy_change)
         self.proxy = Proxy(config, self.states, self.router, self.learner,
                            prober=self.prober)
         self.sessions: dict[str, float] = {}     # token -> expiry
@@ -172,6 +191,15 @@ class App:
         self.events.add("state", f"{old.value} → {new.value}",
                         backend=backend_id, frm=old.value, to=new.value)
         await self.router.on_event("state_change", f"{backend_id}:{new}")
+
+    async def _on_occupancy_change(self, backend_id: str, busy: int,
+                                   state) -> None:
+        """The engine's busy count moved (occupancy poll): re-evaluate the
+        queue. Up means waiters keep their places with a re-priced residue;
+        down means a drained engine can take the next job now - without
+        this pump, a waiter would sit until some unrelated event woke it."""
+        log.debug("occupancy %s: %d busy (%s)", backend_id, busy, state)
+        await self.router.on_event("occupancy_change", f"{backend_id}:{busy}")
 
     def _on_cold_load(self, backend_id: str, load_s: float) -> None:
         """Prober timed an idle->loaded wake it did not dispatch itself
@@ -336,7 +364,10 @@ class App:
                                "model": st.observed.get("model", ""),
                                "idle_unload_s": st.eff("idle_unload_s"),
                                "temp_c": st.temp_c,
-                               "thermal_hold": st.thermal_hold}
+                               "thermal_hold": st.thermal_hold,
+                               "occ_busy": st.occ_busy,
+                               "occ_state": st.occ_state,
+                               "occ_seen": st.occ_seen}
                          for bid, st in self.states.items()},
             "queued": len(self.router.waiting),
             "decisions": self.router.decisions[-50:],
@@ -739,6 +770,7 @@ class App:
         self.prober.start()
         self.discoverer.start()
         self.thermal.start()
+        self.occupancy.start()
         log.info("waypoint up: %d backends, port %d", len(self.config.backends),
                  self.config.settings.listen_port)
 
@@ -746,6 +778,7 @@ class App:
         await self.discoverer.stop()
         await self.prober.stop()
         await self.thermal.stop()
+        await self.occupancy.stop()
         await self.proxy.aclose()
         self.detected.close()
         self.learner.close()

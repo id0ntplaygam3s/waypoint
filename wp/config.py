@@ -315,6 +315,13 @@ class Settings:
     # temperature is read. 0 disables polling (guards idle). Temperature
     # moves in tens of seconds, so this stays far slower than /health.
     thermal_interval_s: float = 20.0
+    # engine-reported occupancy poll cadence: how often each backend's
+    # /metrics live block is read, so work that bypasses the gateway
+    # (direct client traffic) is visible to routing. 0 disables polling -
+    # the router keeps its slot-blind picture, exactly the pre-feature
+    # behavior. Readings older than 3 poll intervals are ignored, so an
+    # engine that does not report simply never engages the feature.
+    occupancy_interval_s: float = 0.0
 
     def __post_init__(self):
         _coerce_field_types(self)
