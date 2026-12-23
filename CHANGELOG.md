@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.3 — 2026-12-23
+
+Result column and routing detail cleanup from live feedback —
+presentation only, no routing/API/config changes.
+
+- **Result column: one tidy chip per outcome.** `✓ OK` (green), `✕ error`
+  (red), `shed`/`cancelled` (amber), `retried`/`in flight` (grey) — instead
+  of loose coloured text. The prediction-miss chip now names its reference
+  in its text: `▼ 12% faster than ETA` / `▲ 12% slower than ETA` (tooltip
+  still carries the exact numbers).
+- **The "Shadow strategies" card is gone from every routing detail.** Waypoint
+  never simulates shadow strategies, so the card repeated "there is no
+  comparison data to show" on every single request. Settings still lists the
+  stored strategies and explains they're not simulated.
+
 ## 0.6.2 — 2026-12-23
 
 Engine-reported occupancy: work that bypasses the gateway is now visible

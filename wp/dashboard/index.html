@@ -397,7 +397,7 @@
           <th class="sortable num" data-sort="eta" data-tip="The end-to-end time Waypoint predicted at decision time: queue wait + cold load + prefill + generation. Click the row for the full breakdown.">Predicted run <span class="sarrow"></span></th>
           <th class="sortable num" data-sort="actual" data-tip="Measured end-to-end: dispatch to last token. '—' while the request is still running.">Actual run <span class="sarrow"></span></th>
           <th>Model</th>
-          <th class="sortable" data-sort="result" data-tip="How the request ended. An amber badge means the actual run was more than 20% off the prediction — measured against 'Predicted run': ▲ slower, ▼ faster. Hover a badge for the exact numbers.">Result <span class="sarrow"></span></th>
+          <th class="sortable" data-sort="result" data-tip="How the request ended. An amber chip is a prediction miss: '▼ 12% faster than ETA' / '▲ 12% slower than ETA' compares the Actual run against the decision-time prediction ('Predicted run') — shown when the gap exceeds 20%. Hover a chip for the exact numbers.">Result <span class="sarrow"></span></th>
         </tr></thead>
         <tbody id="routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
       </table>
@@ -1184,6 +1184,14 @@ function decisionRows() {
 
 const RESULT_LABEL = { ok: "OK", done: "OK", error: "error", cancelled: "cancelled",
                        shed: "shed", inflight: "in flight", retried: "retried" };
+// the Result column renders every outcome as one tidy chip; the transient
+// states (in flight / retried) stay neutral grey, the rest carry a verdict
+const RESULT_CHIP = {
+  ok: ["c-green", "✓ OK"], done: ["c-green", "✓ OK"],
+  error: ["c-red", "✕ error"],
+  cancelled: ["c-amber", "cancelled"], shed: ["c-amber", "shed"],
+  retried: ["c-gray", "retried"], inflight: ["c-gray", "in flight"],
+};
 
 // logged-out fallback for the admin-only observation ring: the stamps the
 // decision row itself carries (actual_s / outcome) - the public picture
@@ -1195,21 +1203,22 @@ function stampObs(d) {
                : d.outcome ? "error" : "done" };
 }
 function resultCell(r) {
-  const label = RESULT_LABEL[r.result] || r.result;
-  // miss badge: actual more than 20% off the prediction (spec: amber either way)
+  // miss chip: actual more than 20% off the decision-time prediction
+  // (spec: amber either way). The chip text itself names the reference —
+  // "... than ETA" — so it never needs the tooltip to be understood;
+  // the tooltip keeps the exact numbers.
   let badge = "";
   if (r.result === "done" && r.actual != null && r.eta_s) {
     const pct = Math.round(100 * (r.actual - r.eta_s) / r.eta_s);
-    // the badge states its reference: it compares Actual run against the
-    // Predicted run (the decision-time ETA) — never against another request
     const tip = `completed in ${fmtS(r.actual)} — predicted ${fmtS(r.eta_s)} at decision time: ${Math.abs(pct)}% ${pct < 0 ? "faster" : "slower"} than predicted`;
-    if (pct > 20) badge = ` <span class="chip c-amber" data-tip="${esc(tip)}">▲ ${pct}% slower</span>`;
-    else if (pct < -20) badge = ` <span class="chip c-amber" data-tip="${esc(tip)}">▼ ${Math.abs(pct)}% faster</span>`;
+    if (pct > 20) badge = ` <span class="chip c-amber" style="margin-left:6px" data-tip="${esc(tip)}">▲ ${pct}% slower than ETA</span>`;
+    else if (pct < -20) badge = ` <span class="chip c-amber" style="margin-left:6px" data-tip="${esc(tip)}">▼ ${Math.abs(pct)}% faster than ETA</span>`;
   }
-  const cls = r.result === "done" ? "ok"
-    : r.result === "error" ? "err-t"
-    : r.result === "shed" ? "amber-t" : "muted";
-  return `<span class="${cls}">${esc(label)}</span>${badge}`;
+  const chip = RESULT_CHIP[r.result];
+  const lead = chip
+    ? `<span class="chip ${chip[0]}">${esc(chip[1])}</span>`
+    : `<span class="muted">${esc(RESULT_LABEL[r.result] || r.result)}</span>`;
+  return lead + badge;
 }
 
 function filteredRows() {
@@ -1334,16 +1343,11 @@ function renderRoutingDetail() {
       : `<div class="altrow"><span class="mono">${esc(bid)}</span> · ${esc(fmtS(eta))}</div>`).join("")
     : '<div class="dline">no alternatives recorded for this decision</div>';
 
-  // shadow strategies: config-only field; Waypoint never simulates them, so
-  // there is honestly nothing to compare (see report)
-  const shadow =
-    `<h3>Shadow strategies</h3>
-     <div class="dsub">not simulated — stored only</div>
-     <div class="dline">Waypoint doesn't simulate shadow strategies — there is no
-     comparison data to show. The strategy list in Settings is stored for a future
-     comparison pass.</div>`;
+  // (shadow strategies are deliberately NOT shown here: they are never
+  // simulated, so this card used to repeat "there is nothing to compare" on
+  // every single request — Settings already explains the stored list)
 
-  // the routing table's speed badge, spelled out: actual vs the decision-time
+  // the routing table's speed chip, spelled out: actual vs the decision-time
   // prediction (the same two numbers the Predicted/Actual run columns show)
   let cmpLine = "";
   if (obs && obs.actual_s != null && d.eta_s) {
@@ -1361,8 +1365,7 @@ function renderRoutingDetail() {
        ${bar}<div class="dline">${esc(cap)}</div>${cmpLine}
      </div>
      <div class="dcard"><h3>Alternatives</h3>
-       <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>
-     <div class="dcard">${shadow}</div>`;
+       <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>`;
 }
 
 // routing tab wiring (static controls: never rebuilt, focus never stolen)
