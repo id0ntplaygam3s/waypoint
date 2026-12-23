@@ -53,6 +53,31 @@ class BackendStats:
                                    # the bound - or, with nothing learned
                                    # yet, seeds the censored bound; any
                                    # completion resets)
+    # NOTE: fields appended after this point must stay last (positional SELECT)
+    n_cache_obs: int = 0           # completed requests whose engine REPORTED
+                                   # prompt-cache state (usage.
+                                   # prompt_tokens_details.cached_tokens) -
+                                   # the cache-evidence denominator. Unreported
+                                   # (None) is unknown, never evidence.
+    n_cache_hits: int = 0          # of the evidenced requests, confirmed hits
+                                   # (cached > 0): the engine's own signal
+    cache_remainder: float = 0.0   # EWMA of the uncached fraction
+                                   # (prompt - cached) / prompt over evidenced
+                                   # requests: 1.0 = every evidenced request
+                                   # missed, ~0 = full prefix reuse. The
+                                   # learned basis of the router's sticky
+                                   # prefill credit (0.5.0 workstream A).
+    cache_obs_at: float = 0.0      # wall-clock of the latest evidenced
+                                   # request: staleness gate - evidence older
+                                   # than CACHE_MAX_AGE_S must not bias the
+                                   # router's credit forever
+    len_window: list[float] = field(default_factory=list)
+                                   # most recent above-floor TOTAL generated
+                                   # lengths (reasoning included - the
+                                   # gen/decode_tps scale): the robust
+                                   # recency-aware basis of the output-length
+                                   # prediction (0.5.0 workstream B).
+                                   # Persisted as CSV, oldest first.
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -88,7 +113,19 @@ MIN_LENGTH_SAMPLE_TOKENS = 24
 # floor the sample teaches nothing (per-metric pattern: the first-
 # observation slot stays free). Engines that report nothing (cached=None)
 # keep the full-prompt behavior with the same floor.
-MIN_PREFILL_SAMPLE_TOKENS = 32
+#
+# 0.5.0 (workstream C): floor raised 32 -> 128. The measured prefill window
+# carries a fixed overhead (network, scheduling, wake residue): a sample
+# whose work is small against that overhead measures overhead, not the
+# engine - rate = work / (work/true_rate + overhead) is BIASED LOW, and
+# biased low is not neutral: the live s2 box learned ~308 tok/s of prefill
+# against an engine truth of ~470-506 because overhead-dominated tiny
+# remainders (cache-hit leftovers above the old 32 floor) dragged the EWMA
+# down sample after sample. At 128 uncached tokens the honest window on
+# this fleet is >= ~0.25 s, where the overhead bias stays inside EWMA noise.
+# Samples below the floor still count (n_samples, totals, lengths) and keep
+# the first-observation slot free.
+MIN_PREFILL_SAMPLE_TOKENS = 128
 
 # Sanity range for the token-ratio hint (engine-reported prompt_tokens /
 # chars/4 estimate). Real tokenizers run ~0.8-3x chars/4 on prose and up
@@ -97,6 +134,78 @@ MIN_PREFILL_SAMPLE_TOKENS = 32
 # keeps the first-observation slot free.
 MIN_TOKEN_RATIO = 0.25
 MAX_TOKEN_RATIO = 8.0
+
+# Cache-evidence model (0.5.0 workstream A). The router's sticky prefill
+# credit used to be a static inference (cache_hit_factor: assume ~85%
+# prefix reuse on every session repeat, whatever the engine actually
+# did). The engine's own report (usage.prompt_tokens_details.cached_tokens)
+# is the trustworthy signal; these constants govern how fast telemetry
+# may override the inference:
+#   - CACHE_MIN_OBS: evidenced requests before the learned value is used
+#     at all (below it: static inference stands - safe cold start);
+#   - CACHE_SHRINK_K: shrinkage strength - the learned remainder carries
+#     weight w = n / (n + K) against the static prior, so thin evidence
+#     mostly keeps the inference and thick evidence converges to the
+#     telemetry;
+#   - CACHE_MAX_AGE_S: evidence older than this is stale - a box whose
+#     cache reporting stopped (or whose workload regime changed) must not
+#     keep its old credit forever;
+#   - MIN_PREFILL_REMAINDER: the discount cap - however much reuse the
+#     telemetry shows, at least this fraction of the prefill is always
+#     priced (no request is ever "free").
+CACHE_MIN_OBS = 5
+CACHE_SHRINK_K = 8.0
+CACHE_MAX_AGE_S = 6 * 3600.0
+MIN_PREFILL_REMAINDER = 0.05
+
+# Robust output-length estimator (0.5.0 workstream B). gen_tokens_mean is an
+# EWMA, and EWMAs are not outlier-resistant: a handful of 2,300-token
+# completions against a ~770-token median dragged the learned length (and
+# every decode ETA priced with it) up ~2x, and an EWMA forgets slowly
+# enough that the bias persisted for days. The replacement keeps a bounded
+# window of the most recent above-floor completions and predicts its
+# MEDIAN: robust to outliers by construction, recency-aware by window (a
+# regime shift flushes within LEN_WINDOW_N completions - self-healing from
+# traffic, no manual reset). Thin windows shrink toward the CONFIGURED
+# default - never toward the EWMA, whose contamination is the thing being
+# fixed - so one early outlier or one tiny first completion cannot whipsaw
+# the ETA; a full window speaks for itself. Category discipline: the
+# window stores TOTAL generated lengths (reasoning included) - the same
+# scale as decode_tps and the ETA; the visible-only out_tokens_mean stays
+# a display/client-expectation figure.
+LEN_WINDOW_N = 32          # bounded ring: most recent above-floor completions
+LEN_SHRINK_K = 8.0         # thin-window weight w = n/(n+K) against the default
+
+
+def median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    if n % 2:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _parse_len_window(raw) -> list[float]:
+    """CSV round-trip for the persisted length window. Junk entries (hand-
+    edited DB, truncated write) are skipped, not fatal - a malformed window
+    degrades to the anchor, it must not crash the learner like the None-float
+    era did. Only the most recent LEN_WINDOW_N entries are kept."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        vals = [float(v) for v in raw]
+    else:
+        vals = []
+        for part in str(raw).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                vals.append(float(part))
+            except ValueError:
+                continue
+    return vals[-LEN_WINDOW_N:]
 
 
 class Learner:
@@ -126,7 +235,12 @@ class Learner:
                             "n_len_obs INTEGER DEFAULT 0, "
                             "token_ratio REAL DEFAULT 1.0, "
                             "n_ratio_obs INTEGER DEFAULT 0, "
-                            "kill_streak INTEGER DEFAULT 0)")
+                            "kill_streak INTEGER DEFAULT 0, "
+                            "n_cache_obs INTEGER DEFAULT 0, "
+                            "n_cache_hits INTEGER DEFAULT 0, "
+                            "cache_remainder REAL DEFAULT 0, "
+                            "cache_obs_at REAL DEFAULT 0, "
+                            "len_window TEXT DEFAULT '')")
             # migration: databases written before gen_mean existed keep every
             # learned value; the new column is backfilled from the visible-output
             # mean (a lower bound - total generated >= visible - so ETAs stay sane
@@ -181,6 +295,31 @@ class Learner:
             if "kill_streak" not in cols:
                 self.db.execute("ALTER TABLE stats ADD COLUMN "
                                 "kill_streak INTEGER DEFAULT 0")
+            # migration: 0.5.0 cache-evidence columns (workstream A). Legacy
+            # rows carry no evidence: n_cache_obs = 0 keeps the router on the
+            # static stickiness inference until real engine telemetry
+            # arrives, and cache_remainder = 0 is never read at that point
+            # (Learner.cache_remainder gates on n_cache_obs). ALTER ADD
+            # COLUMN with DEFAULT backfills existing rows; no UPDATE needed.
+            if "n_cache_obs" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_cache_obs INTEGER DEFAULT 0")
+            if "n_cache_hits" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_cache_hits INTEGER DEFAULT 0")
+            if "cache_remainder" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "cache_remainder REAL DEFAULT 0")
+            if "cache_obs_at" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "cache_obs_at REAL DEFAULT 0")
+            # migration: 0.5.0 robust-length window (workstream B). Legacy
+            # rows carry no window: empty keeps the prediction on its
+            # cold-start chain (EWMA anchor / configured default) until real
+            # completions refill it. TEXT DEFAULT '' needs no UPDATE.
+            if "len_window" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "len_window TEXT DEFAULT ''")
             self.db.execute("COMMIT")
         except BaseException:
             try:
@@ -195,13 +334,18 @@ class Learner:
                                    "out_mean, out_var, n, last_seen, total_requests, "
                                    "total_tokens_out, n_cold_obs, gen_mean, "
                                    "n_decode_obs, n_prefill_obs, n_len_obs, "
-                                   "token_ratio, n_ratio_obs, kill_streak FROM stats"):
+                                   "token_ratio, n_ratio_obs, kill_streak, "
+                                   "n_cache_obs, n_cache_hits, cache_remainder, "
+                                   "cache_obs_at, len_window FROM stats"):
             # NULL columns (hand-edited rows, partially migrated files) become
             # the dataclass defaults - not None. A single None left in the
             # stats crashes every later EWMA with TypeError and takes each
-            # proxied request down with it.
-            self._cache[row[0]] = BackendStats(*(0 if v is None else v
-                                                 for v in row[1:]))
+            # proxied request down with it. The trailing len_window is TEXT:
+            # parsed separately (None/'' -> empty window, junk entries
+            # skipped), never coerced through the 0 trick.
+            st = BackendStats(*(0 if v is None else v for v in row[1:-1]))
+            st.len_window = _parse_len_window(row[-1])
+            self._cache[row[0]] = st
 
     def get(self, backend_id: str) -> BackendStats:
         return self._cache.setdefault(backend_id, BackendStats())
@@ -275,6 +419,26 @@ class Learner:
                     st.prefill_tps = self._ewma(st.prefill_tps, rate,
                                                 st.n_prefill_obs, seed_prefill_tps)
                     st.n_prefill_obs += 1
+        # Cache-evidence tracking (0.5.0 workstream A): the engine's own
+        # report is the only trustworthy cache signal - stickiness is an
+        # inference. Every COMPLETED evidenced request updates the
+        # uncached-fraction EWMA: a miss (cached=0) is real evidence of
+        # remainder 1.0, a hit pulls it toward the observed reuse, and
+        # UNKNOWN (cached=None) updates NOTHING - unknown is not a hit.
+        # Pure prompt-side accounting: no reasoning tokens, no decode
+        # duration, no wall-clock timing enters the ratio. Cancelled,
+        # failed and malformed requests never reach here (the proxy only
+        # records completed, well-formed bodies).
+        if cached_tokens is not None and prompt_tokens > 0:
+            cached = min(max(cached_tokens, 0), prompt_tokens)   # engine quirk:
+            st.cache_remainder = self._ewma(                     # cached may
+                st.cache_remainder,                              # exceed the
+                (prompt_tokens - cached) / prompt_tokens,        # reported
+                st.n_cache_obs)                                  # prompt
+            st.n_cache_obs += 1
+            if cached > 0:
+                st.n_cache_hits += 1
+            st.cache_obs_at = time.time()
         if prompt_ratio is not None and MIN_TOKEN_RATIO <= prompt_ratio <= MAX_TOKEN_RATIO:
             # per-metric counter: out-of-range junk keeps the slot free
             st.token_ratio = self._ewma(st.token_ratio, prompt_ratio,
@@ -310,6 +474,13 @@ class Learner:
         if length_ok and output_tokens > 0:
             st.gen_tokens_mean = self._ewma(st.gen_tokens_mean, output_tokens,
                                             st.n_len_obs)
+            # Robust window (0.5.0 workstream B): the SAME above-floor gate
+            # feeds the recency-aware median predictor. The ring cap evicts
+            # the oldest sample, so a regime shift flushes within
+            # LEN_WINDOW_N completions - no manual reset, ever.
+            st.len_window.append(float(output_tokens))
+            if len(st.len_window) > LEN_WINDOW_N:
+                del st.len_window[:len(st.len_window) - LEN_WINDOW_N]
         if length_ok and (vis > 0 or output_tokens > 0):
             st.n_len_obs += 1
         self._persist(backend_id)
@@ -391,6 +562,64 @@ class Learner:
         st.n_cold_obs += 1
         self._persist(backend_id)
 
+    def cache_remainder(self, backend_id: str, *, prior: float,
+                        now: float | None = None) -> float | None:
+        """Expected fraction of prefill work a STICKY repeat request still
+        pays on this backend, from engine-reported cache evidence only.
+
+        None = no usable evidence (never evidenced, below the confidence
+        threshold, or stale): the caller keeps its static stickiness
+        inference. Otherwise the learned uncached-fraction EWMA shrunk
+        toward `prior` (the static inference) by the evidence weight
+        w = n / (n + CACHE_SHRINK_K) - thin evidence mostly keeps the
+        inference, thick evidence converges to the telemetry - and floored
+        at MIN_PREFILL_REMAINDER so no amount of observed reuse credits
+        the prefill away entirely. Stale evidence (older than
+        CACHE_MAX_AGE_S, or never timestamped) is dropped: last week's
+        cache behaviour must not bias credit forever."""
+        st = self._cache.get(backend_id)
+        if st is None or st.n_cache_obs < CACHE_MIN_OBS:
+            return None
+        now = time.time() if now is None else now
+        if st.cache_obs_at <= 0.0 or now - st.cache_obs_at > CACHE_MAX_AGE_S:
+            return None
+        w = st.n_cache_obs / (st.n_cache_obs + CACHE_SHRINK_K)
+        r = w * st.cache_remainder + (1.0 - w) * prior
+        return max(r, MIN_PREFILL_REMAINDER)
+
+    def gen_len_estimate(self, backend_id: str, *, fallback: float) -> float:
+        """Predicted TOTAL generated length (reasoning included - the
+        decode_tps/ETA scale) for this backend: the MEDIAN of the recent
+        above-floor window.
+
+        Why not the EWMA mean: EWMAs are not outlier-resistant - a handful
+        of 2,300-token completions against a ~770-token median dragged the
+        learned length (and every decode ETA) up ~2x for days. A median of
+        the bounded recent window is robust by construction and recency-
+        aware by window: a regime shift flushes within LEN_WINDOW_N
+        completions.
+
+        Shrinkage (thin windows only, n < LEN_WINDOW_N): the median of a
+        few samples is noisy, so it carries weight w = n/(n+LEN_SHRINK_K)
+        against the CONFIGURED default - never against the EWMA, whose
+        contamination is the very thing being fixed. A full window predicts
+        its median outright.
+
+        0.0 = nothing known at all (empty window AND no EWMA): the caller
+        falls back to the configured default. An empty window WITH an
+        established EWMA degrades to that EWMA - an upgraded fleet keeps
+        its pre-0.5.0 behaviour until fresh completions refill the window
+        (migration safety), and the refill hands over gradually."""
+        st = self._cache.get(backend_id)
+        if st is None:
+            return 0.0
+        if not st.len_window:
+            return st.gen_tokens_mean          # 0.0 when nothing is known
+        if len(st.len_window) >= LEN_WINDOW_N:
+            return median(st.len_window)       # full ring: thick evidence
+        w = len(st.len_window) / (len(st.len_window) + LEN_SHRINK_K)
+        return w * median(st.len_window) + (1.0 - w) * fallback
+
     def reset(self, backend_id: str) -> bool:
         """Forget everything learned about one backend (cache + DB row).
         Config seeds take over again: the next observation sets estimates
@@ -411,14 +640,20 @@ class Learner:
 
     def _persist(self, backend_id: str) -> None:
         st = self.get(backend_id)
+        # placeholder count and value order MUST match the CREATE-TABLE
+        # column order (positional INSERT OR REPLACE); the 0.5.0 cache
+        # columns were appended last there too.
         self.db.execute(
-            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
              st.out_tokens_mean, st.out_tokens_var, st.n_samples,
              st.total_requests, st.total_tokens_out, st.last_seen,
              st.n_cold_obs, st.gen_tokens_mean, st.n_decode_obs,
              st.n_prefill_obs, st.n_len_obs, st.token_ratio,
-             st.n_ratio_obs, st.kill_streak))
+             st.n_ratio_obs, st.kill_streak,
+             st.n_cache_obs, st.n_cache_hits, st.cache_remainder,
+             st.cache_obs_at,
+             ",".join(str(v) for v in st.len_window)))
         self.db.commit()
 
     def snapshot(self) -> dict[str, dict]:
@@ -430,7 +665,22 @@ class Learner:
                       "token_ratio": round(s.token_ratio, 2),
                       "kill_streak": s.kill_streak,
                       "n_samples": s.n_samples,
-                      "total_requests": s.total_requests}
+                      "total_requests": s.total_requests,
+                      # cache-evidence diagnostics (0.5.0): hit probability
+                      # with its evidence count (confidence), and the learned
+                      # uncached fraction the router's sticky credit shrinks
+                      # from. None while no engine has reported cache state.
+                      "n_cache_obs": s.n_cache_obs,
+                      "cache_hit_rate": (round(s.n_cache_hits / s.n_cache_obs, 2)
+                                         if s.n_cache_obs else None),
+                      "cache_remainder": (round(s.cache_remainder, 3)
+                                          if s.n_cache_obs else None),
+                      # robust length prediction (0.5.0 workstream B): the
+                      # median of the recent window (None until completions
+                      # refill it) and how full the window is.
+                      "gen_len_median": (round(median(s.len_window), 1)
+                                         if s.len_window else None),
+                      "n_len_window": len(s.len_window)}
                 for bid, s in self._cache.items()}
 
     def close(self) -> None:
