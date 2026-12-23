@@ -13,6 +13,7 @@ import pytest
 from conftest import mk_job, mk_router, mk_state
 from wp.backends import InFlightHandle, State
 from wp.router import INF
+from wp.stats import LEN_WINDOW_N
 
 
 def _loaded(st):
@@ -259,6 +260,190 @@ async def test_sticky_ttft_faces_full_prefill_even_on_assumed_hit(tmp_path):
     assert bid == "a"
     assert h_plain.first_token_expected_at - h_plain.dispatched_at == \
         pytest.approx(4.0, abs=0.1)
+
+
+# ---------- 0.5.0 routing-safety regressions ----------
+# The ETA re-pricing (cache-evidence credit, robust length window, tiny-sample
+# prefill hardening) must change only the PRICE of a request, never the RULES:
+# capability filters, cold-load and queue accounting, stickiness, anti-
+# starvation and slow-box eligibility are untouched. Eight deterministic
+# checks, one per safety property, against pure arithmetic on known hardware.
+
+def test_safety_cached_request_gets_reduced_estimate(tmp_path):
+    """A request the router expects to repeat on a box with CONFIRMED cache
+    hits must get a strictly lower ETA than the same request without the
+    credit - and the reduction is exactly the discount that was granted (the
+    breakdown stays honest: full prefill priced, saving subtracted once)."""
+    st = _loaded(mk_state("a", seed_prefill_tps=1000, seed_decode_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    _feed_cache_evidence(r, "a", 20, cached=4000)      # confirmed hits
+
+    def job(sticky):
+        j = mk_job("j", out=10)
+        j.input_tokens = 4000                          # 4 s of prefill
+        j.session_key = "s1"
+        if sticky:
+            j.sticky_preferred = "a"
+        return j
+
+    br_plain = r._backend_eta(st, job(False))
+    br_cached = r._backend_eta(st, job(True))
+    assert br_cached.total < br_plain.total
+    assert br_plain.total - br_cached.total == pytest.approx(br_cached.cache_discount)
+    assert br_cached.cache_discount > 0
+
+
+def test_safety_unverified_gets_no_aggressive_credit(tmp_path):
+    """Unknown is not a hit. A backend with NO cache telemetry earns only the
+    static inference; a backend with confirmed MISSES earns LESS than the
+    static inference. The learned credit may only exceed the guess where the
+    engine's own reports justify it."""
+    r = mk_router({"miss": _loaded(mk_state("miss", seed_prefill_tps=1000,
+                                            seed_decode_tps=1000)),
+                   "unk": _loaded(mk_state("unk", seed_prefill_tps=1000,
+                                           seed_decode_tps=1000))},
+                  tmp_path)
+    _feed_cache_evidence(r, "miss", 20, cached=0)      # confirmed misses
+    static = 4.0 * (1 - r.cache_hit_factor)
+
+    def job(bid):
+        j = mk_job("j", out=10)
+        j.input_tokens = 4000
+        j.session_key = "s1"
+        j.sticky_preferred = bid
+        return j
+
+    br_miss = r._backend_eta(r.states["miss"], job("miss"))
+    br_unk = r._backend_eta(r.states["unk"], job("unk"))
+    assert br_unk.cache_discount == pytest.approx(static)   # unknown == guess
+    assert br_miss.cache_discount < static                  # misses < guess
+    assert br_miss.cache_discount >= 0.0
+
+
+def test_safety_short_workload_cheaper_than_old_fleet_mean(tmp_path):
+    """The live overpricing driver, at the routing layer: a workload whose
+    real median is ~770 but which saw a few 2,300+ outliers. The old EWMA
+    fleet mean priced every decode at the contaminated figure; the robust
+    window median prices the workload. Same hardware, same job - the new
+    estimate is strictly cheaper."""
+    st = _loaded(mk_state("a", seed_prefill_tps=2000, seed_decode_tps=100))
+    r = mk_router({"a": st}, tmp_path)
+    l = r.learner
+    for i in range(20):
+        out = 750 + (i % 5) * 10
+        l.record_request("a", prompt_tokens=400, output_tokens=out,
+                         prefill_s=0.2, decode_s=out / 100.0)
+    for out in (2300, 2450, 2600):
+        l.record_request("a", prompt_tokens=400, output_tokens=out,
+                         prefill_s=0.2, decode_s=out / 100.0)
+    old_pred = l.get("a").gen_tokens_mean             # contaminated EWMA
+    new_pred = l.gen_len_estimate("a", fallback=400)  # robust window median
+    assert old_pred > 1200, "test premise: the EWMA got dragged up"
+    assert new_pred < 800, "the robust estimate tracks the workload"
+    j_old = mk_job("old", out=old_pred)
+    j_old.input_tokens = 400
+    j_new = mk_job("new", out=new_pred)
+    j_new.input_tokens = 400
+    br_old = r._backend_eta(st, j_old)
+    br_new = r._backend_eta(st, j_new)
+    assert br_new.total < br_old.total
+
+
+def test_safety_long_workload_not_underpriced(tmp_path):
+    """The mirror risk: a genuinely LONG workload must not be collapsed
+    toward the configured default by the robust estimator. A full ring of
+    ~2000-token completions predicts ~2000 - the median speaks for itself -
+    and the decode is priced at the workload, not at 400."""
+    st = _loaded(mk_state("a", seed_prefill_tps=2000, seed_decode_tps=100))
+    r = mk_router({"a": st}, tmp_path)
+    for _ in range(LEN_WINDOW_N):
+        r.learner.record_request("a", prompt_tokens=400, output_tokens=2000,
+                                 prefill_s=0.2, decode_s=20.0)
+    est = r.learner.gen_len_estimate("a", fallback=400)
+    assert est == pytest.approx(2000.0)               # full ring: pure median
+    j = mk_job("j", out=est)
+    j.input_tokens = 400
+    br = r._backend_eta(st, j)
+    assert br.decode == pytest.approx(20.0)           # 2000/100, not 400/100
+    assert br.total > 15.0
+
+
+def test_safety_slow_backend_stays_eligible(tmp_path):
+    """Slow must never mean dead. A warm slow box stays a finite, honestly
+    priced candidate - and for a short job it still beats a cold fast box,
+    exactly as before the re-pricing."""
+    slow = _loaded(mk_state("slow", seed_decode_tps=35))
+    fast = mk_state("fast", seed_decode_tps=270, seed_cold_load_s=75)
+    fast.state = State.ONLINE_IDLE
+    r = mk_router({"slow": slow, "fast": fast}, tmp_path)
+    job = mk_job("j", out=200)
+    job.input_tokens = 100
+    br_slow = r._backend_eta(slow, job)
+    assert br_slow.total < INF                        # eligible, not excluded
+    assert br_slow.decode == pytest.approx(200 / 35)  # priced at its own rate
+    assert r.best_backend(job).backend_id == "slow"   # short job: warm wins
+
+
+def test_safety_selection_does_not_regress_under_load(tmp_path):
+    """Load-aware selection is untouched: a saturated fast box still prices
+    its queue residue and still loses to the free slower box - the new
+    length estimate does not paper over a busy machine."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))   # fast, busy
+    a.active.append(InFlightHandle(rid="busy", dispatched_at=time.time() - 10,
+                                   eta_total_s=20.0))           # ~10 s left
+    b = _loaded(mk_state("b", slots=1, seed_decode_tps=100))    # free, slower
+    r = mk_router({"a": a, "b": b}, tmp_path)
+    job = mk_job("j", out=100)
+    job.input_tokens = 100
+    br_a = r._backend_eta(a, job)
+    assert br_a.queue_wait == pytest.approx(10.0, abs=0.5)      # load priced
+    assert r.best_backend(job).backend_id == "b"                # free box wins
+
+
+def test_safety_sticky_window_correct(tmp_path):
+    """Stickiness semantics survive the re-pricing: the credit belongs to
+    the session's sticky box, is subtracted exactly once (0.3.4), the total
+    stays positive, and the TTFT watchdog still faces the FULL prefill
+    (0.4.3 invariant - br.prefill is never discounted)."""
+    a = _loaded(mk_state("a", seed_prefill_tps=1000, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    _feed_cache_evidence(r, "a", 20, cached=4000)
+
+    def job(sticky):
+        j = mk_job("j", out=10)
+        j.input_tokens = 4000                          # 4 s of prefill
+        j.session_key = "s1"
+        if sticky:
+            j.sticky_preferred = "a"
+        return j
+
+    br_plain = r._backend_eta(a, job(False))
+    br_sticky = r._backend_eta(a, job(True))
+    assert br_plain.prefill == pytest.approx(4.0)     # watchdog faces full
+    assert br_sticky.prefill == pytest.approx(4.0)
+    assert br_plain.total - br_sticky.total == pytest.approx(br_sticky.cache_discount)
+    assert br_sticky.total > 0
+    assert br_sticky.cache_discount == pytest.approx(4.0 * 0.95)
+
+
+def test_safety_cold_load_and_queue_costs_intact(tmp_path):
+    """The cold-load prior and the queue-residue price are untouched by the
+    re-pricing: an idle box is still charged its cold load, a saturated box
+    still carries its residue, and both fold into the total."""
+    cold = mk_state("cold", seed_decode_tps=100, seed_cold_load_s=75)
+    cold.state = State.ONLINE_IDLE
+    busy = _loaded(mk_state("busy", slots=1, seed_decode_tps=300))
+    busy.active.append(InFlightHandle(rid="b", dispatched_at=time.time() - 10,
+                                      eta_total_s=20.0))         # ~10 s left
+    r = mk_router({"cold": cold, "busy": busy}, tmp_path)
+    job = mk_job("j", out=200)
+    job.input_tokens = 100
+    br_cold = r._backend_eta(cold, job)
+    br_busy = r._backend_eta(busy, job)
+    assert br_cold.load_wait == pytest.approx(75)               # cold prior
+    assert br_busy.queue_wait == pytest.approx(10.0, abs=0.5)   # residue
+    assert br_cold.total >= br_cold.load_wait
+    assert br_busy.total >= br_busy.queue_wait
 
 
 def test_learned_speeds_override_seeds(tmp_path):
