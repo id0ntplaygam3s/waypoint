@@ -502,7 +502,13 @@ class App:
         idx = os.path.join(DASHBOARD_DIR, "index.html")
         if os.path.exists(idx):
             with open(idx, encoding="utf-8") as f:
-                return Response(f.read(), media_type="text/html")
+                # no-cache: the dashboard is an operator tool - a stale
+                # cached copy after a deploy shows old stats/decisions and
+                # wastes debugging time. Same rationale as the SSE stream
+                # header above. HTML only: API routes keep their caching
+                # semantics (and auth) untouched.
+                return Response(f.read(), media_type="text/html",
+                                headers={"cache-control": "no-cache"})
         return PlainTextResponse("dashboard not built yet", status_code=404)
 
     def _build_app(self) -> Starlette:

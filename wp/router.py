@@ -71,6 +71,11 @@ class EtaBreakdown:
     decode: float = 0.0
     cache_discount: float = 0.0
     reason: str = ""
+    # 0.5.0 observability: the inputs behind the price, so a decision can be
+    # read back ("generation priced at N tokens", "cache credit pays R of
+    # prefill"). cache_remainder is None when no credit was granted.
+    out_pred: float = 0.0
+    cache_remainder: float | None = None
 
 
 class Router:
@@ -193,14 +198,26 @@ class Router:
             # This box already prefilled this conversation's prefix, so most
             # of the prefill work is skipped: cache_discount is the seconds
             # saved (display only) and total subtracts it ONCE - see the
-            # README formula. hit_factor is the fraction of the prefill that
-            # still has to be paid (0.15 = ~85% prefix reuse assumed).
-            br.cache_discount = br.prefill * (1 - self.cache_hit_factor)
+            # README formula. 0.5.0 (workstream A): the fraction still paid
+            # comes from the engine's OWN cache telemetry (learned per
+            # backend from evidenced completions, shrunk toward the static
+            # inference while evidence is thin); with no usable evidence the
+            # static hit_factor stands (0.15 = ~85% prefix reuse assumed).
+            # br.prefill itself stays FULL: the TTFT watchdog deadline must
+            # face the undiscounted prefill - the discount only ever shrinks
+            # the routing ETA (0.4.3 invariant).
+            remainder = self.learner.cache_remainder(b.id, prior=self.cache_hit_factor,
+                                                     now=now)
+            if remainder is None:
+                remainder = self.cache_hit_factor
+            br.cache_discount = br.prefill * (1 - remainder)
+            br.cache_remainder = remainder
 
         # decode
         decode_tps = stats.decode_tps or b.seed_decode_tps or 50.0
         out_pred = max(job.output_pred, 1)
         br.decode = out_pred / decode_tps
+        br.out_pred = out_pred
 
         br.total = br.load_wait + br.queue_wait + br.prefill + br.decode - br.cache_discount
         parts = []
@@ -516,12 +533,17 @@ class Router:
     @staticmethod
     def _parts(br: EtaBreakdown) -> dict:
         """Numeric ETA breakdown for the dashboard (hover detail): every
-        component that sums (minus the cache saving) to eta_s."""
+        component that sums (minus the cache saving) to eta_s, plus the
+        0.5.0 pricing inputs (output-length prediction, cache credit) so a
+        decision can be read back against its actual."""
         return {"load_wait_s": round(br.load_wait, 2),
                 "queue_wait_s": round(br.queue_wait, 2),
                 "prefill_s": round(br.prefill, 2),
                 "decode_s": round(br.decode, 2),
-                "cache_saves_s": round(br.cache_discount, 2)}
+                "cache_saves_s": round(br.cache_discount, 2),
+                "out_pred": round(br.out_pred),
+                "cache_remainder": (round(br.cache_remainder, 3)
+                                    if br.cache_remainder is not None else None)}
 
     async def _record_decision(self, job: Job, br: EtaBreakdown, reason: str,
                                alts: dict | None = None) -> None:

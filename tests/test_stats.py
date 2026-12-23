@@ -11,7 +11,8 @@ import sqlite3
 
 import pytest
 
-from wp.stats import Learner
+from wp.stats import (CACHE_MAX_AGE_S, LEN_WINDOW_N, MIN_LENGTH_SAMPLE_TOKENS,
+                      MIN_PREFILL_REMAINDER, Learner, _parse_len_window)
 
 
 def test_first_sample_equals_observation(tmp_path):
@@ -115,6 +116,15 @@ def test_snapshot_shape(tmp_path):
                  "out_tokens_mean", "gen_tokens_mean",
                  "n_samples", "total_requests"):
         assert key in row
+    # 0.5.0 observability keys: cache evidence + robust length prediction
+    for key in ("n_cache_obs", "cache_hit_rate", "cache_remainder",
+                "gen_len_median", "n_len_window"):
+        assert key in row
+    assert row["n_cache_obs"] == 0                  # no engine cache report
+    assert row["cache_hit_rate"] is None
+    assert row["cache_remainder"] is None
+    assert row["n_len_window"] == 1                 # 50 >= the 24 floor
+    assert row["gen_len_median"] == 50.0
 
 
 # ---------- reasoning-aware accounting (investigation 2026-12-22 §2.2) ----------
@@ -125,11 +135,13 @@ def test_reasoning_split_accounting(tmp_path):
     over the generation window; out_tokens_mean stays visible-scale;
     gen_tokens_mean - the ETA scale - tracks the total."""
     l = Learner(str(tmp_path / "db.sqlite"))
-    l.record_request("b", prompt_tokens=100, output_tokens=72,
-                     prefill_s=0.05, decode_s=0.72, visible_tokens=32)
+    # 400 prompt tokens: above MIN_PREFILL_SAMPLE_TOKENS so the prefill
+    # sample teaches a rate (this test is about the visible/total split)
+    l.record_request("b", prompt_tokens=400, output_tokens=72,
+                     prefill_s=0.2, decode_s=0.72, visible_tokens=32)
     st = l.get("b")
     assert st.decode_tps == pytest.approx(100.0)       # 72 tok / 0.72 s
-    assert st.prefill_tps == pytest.approx(2000.0)     # 100 tok / 0.05 s
+    assert st.prefill_tps == pytest.approx(2000.0)     # 400 tok / 0.2 s
     assert st.out_tokens_mean == pytest.approx(32.0)   # visible scale
     assert st.gen_tokens_mean == pytest.approx(72.0)   # total scale
     assert st.total_tokens_out == 72
@@ -196,7 +208,7 @@ def test_first_sample_blends_with_seed_not_replaces(tmp_path):
     seeded 85 tok/s estimate outright, and routing then avoided s1 forever.
     With a seed, the first observation must move the estimate by alpha only."""
     l = Learner(str(tmp_path / "db.sqlite"))
-    l.record_request("s1", prompt_tokens=40, output_tokens=64,
+    l.record_request("s1", prompt_tokens=400, output_tokens=64,
                      prefill_s=0.4, decode_s=16.6,      # ~3.9 tok/s outlier
                      cold_load_s=200.0,                 # wild cold obs too
                      seed_decode_tps=85.0, seed_prefill_tps=230.0,
@@ -204,10 +216,10 @@ def test_first_sample_blends_with_seed_not_replaces(tmp_path):
     st = l.get("s1")
     # decode: 0.8*85 + 0.2*3.9 = 68.9  (must NOT be 3.9, must have moved)
     assert 60.0 < st.decode_tps < 75.0, st.decode_tps
-    # prefill: 40 tok / 0.4 s = 100 tok/s vs seed 230 -> 204
-    # (40 tokens: above MIN_PREFILL_SAMPLE_TOKENS, the size at which a
+    # prefill: 400 tok / 0.4 s = 1000 tok/s vs seed 230 -> 388
+    # (400 tokens: above MIN_PREFILL_SAMPLE_TOKENS, the size at which a
     # prefill sample may teach a rate at all)
-    assert 195.0 < st.prefill_tps < 215.0, st.prefill_tps
+    assert 370.0 < st.prefill_tps < 405.0, st.prefill_tps
     # cold: 0.8*82 + 0.2*200 = 105.6  (must NOT be 200)
     assert 100.0 < st.cold_load_s < 111.0, st.cold_load_s
 
@@ -566,29 +578,426 @@ def test_prefill_rate_learns_from_uncached_tokens_only(tmp_path):
     slot (the per-metric counter pattern)."""
     l = Learner(str(tmp_path / "db.sqlite"))
     # cold, unreported: the full prompt is the work (old behaviour kept)
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.05, decode_s=0.32)          # 2000 tok/s
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.2, decode_s=0.32)          # 2000 tok/s
     assert l.get("b").prefill_tps == pytest.approx(2000.0)
     # 30% cached - inside the old guard's blind spot: the rate comes from
-    # the 70 uncached tokens, not the full prompt
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.1, decode_s=0.32, cached_tokens=30)
+    # the 280 uncached tokens, not the full prompt
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.4, decode_s=0.32, cached_tokens=120)
     assert l.get("b").prefill_tps == pytest.approx(1740.0)  # 0.8*2000+0.2*700
-    # tiny uncached remainder (4 of 100): cache-lookup speed, not work ->
+    # tiny uncached remainder (4 of 400): cache-lookup speed, not work ->
     # skipped, observation slot preserved
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.001, decode_s=0.32, cached_tokens=96)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=396)
     assert l.get("b").prefill_tps == pytest.approx(1740.0)
     assert l.get("b").n_prefill_obs == 2
     # cached > reported prompt (engine quirk): zero work -> skipped
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.001, decode_s=0.32, cached_tokens=150)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=450)
     assert l.get("b").prefill_tps == pytest.approx(1740.0)
     # the floor boundary: exactly MIN_PREFILL_SAMPLE_TOKENS uncached teaches
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.1, decode_s=0.32, cached_tokens=68)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.4, decode_s=0.32, cached_tokens=272)
     assert l.get("b").prefill_tps == pytest.approx(1456.0)  # 0.8*1740+0.2*320
     l.close()
+
+
+def test_prefill_floor_blocks_overhead_biased_samples(tmp_path):
+    """0.5.0 workstream C: the measured prefill window carries a fixed
+    overhead (network, scheduling, wake residue), so a sample whose work is
+    small against it is BIASED LOW - rate = work / (work/true + overhead)
+    < true rate, systematically. The live s2 box learned ~308 tok/s against
+    an engine truth of ~470-506: cache-hit leftovers above the old 32-token
+    floor dragged the EWMA down one overhead-dominated sample at a time.
+    Samples below MIN_PREFILL_SAMPLE_TOKENS (128) teach nothing and keep
+    the first-observation slot free; one token below the floor is out, the
+    floor itself is in."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # one token below the floor: 127 uncached -> skipped entirely
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=273)
+    assert l.get("b").prefill_tps == 0.0
+    assert l.get("b").n_prefill_obs == 0       # slot preserved for a real one
+    # the first OBSERVATION is a valid sample: it must set/blended with the
+    # seed outright, never dilute against the 0 default (the gated-first-
+    # sample bug class - confirmed fixed on main, kept fixed here)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.8, decode_s=0.32,  # 500 tok/s
+                     seed_prefill_tps=400.0)
+    assert l.get("b").prefill_tps == pytest.approx(0.8 * 400 + 0.2 * 500)
+    assert l.get("b").n_prefill_obs == 1
+    # recovery: a later valid sample blends normally; a sub-floor sample in
+    # between changes nothing (no poisoning path remains)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.02, decode_s=0.32, cached_tokens=390)  # 10 work
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)                        # 400 tok/s
+    assert l.get("b").prefill_tps == pytest.approx(0.8 * 420 + 0.2 * 400)
+    assert l.get("b").n_prefill_obs == 2
+    l.close()
+
+
+def test_prefill_learning_is_backend_isolated(tmp_path):
+    """0.5.0 workstream C: no cross-backend inheritance - one backend's
+    tiny/valid samples never move another backend's prefill estimate."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("a", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.4, decode_s=0.32)     # 1000 tok/s on a
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=399)  # junk-ish
+    assert l.get("a").prefill_tps == pytest.approx(1000.0)
+    assert l.get("b").prefill_tps == 0.0
+    assert l.get("b").n_prefill_obs == 0
+    l.close()
+
+
+# ---------- 0.5.0 workstream A: engine-reported cache evidence ----------
+
+def test_cache_evidence_hit_miss_unknown(tmp_path):
+    """The engine's cache report is the only trustworthy cache signal, and
+    the three states must stay distinct: cached>0 = confirmed hit, cached=0
+    = confirmed miss (real evidence of remainder 1.0), cached=None =
+    UNKNOWN - updates nothing, because unknown is not a hit."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # unknown: the engine reports no cache state at all
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32)
+    st = l.get("b")
+    assert st.n_cache_obs == 0 and st.n_cache_hits == 0
+    assert st.cache_remainder == 0.0 and st.cache_obs_at == 0.0
+    # confirmed miss: the engine reported 0 of 1000 cached
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32, cached_tokens=0)
+    st = l.get("b")
+    assert st.n_cache_obs == 1 and st.n_cache_hits == 0
+    assert st.cache_remainder == pytest.approx(1.0)   # first obs sets outright
+    assert st.cache_obs_at > 0.0
+    # confirmed hit: 800 of 1000 served from cache -> remainder 0.2
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, cached_tokens=800)
+    st = l.get("b")
+    assert st.n_cache_obs == 2 and st.n_cache_hits == 1
+    assert st.cache_remainder == pytest.approx(0.8 * 1.0 + 0.2 * 0.2)
+    l.close()
+
+
+def test_cache_remainder_shrinkage_threshold_and_floor(tmp_path):
+    """Confidence gating with shrinkage: below CACHE_MIN_OBS evidenced
+    requests the learned value is not used at all (None -> the router keeps
+    its static inference); above it the EWMA carries weight
+    w = n/(n+CACHE_SHRINK_K) against the prior, and MIN_PREFILL_REMAINDER
+    caps the discount no matter how much reuse the telemetry shows."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # four full hits: below the threshold the learned value stays unused
+    for _ in range(4):
+        l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                         prefill_s=0.02, decode_s=0.32, cached_tokens=1000)
+    assert l.cache_remainder("b", prior=0.15) is None
+    assert l.get("b").n_cache_obs == 4
+    # the fifth crosses it: the EWMA is 0.0 (every obs a full hit), shrunk
+    # toward the static prior by w = 5/13
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.02, decode_s=0.32, cached_tokens=1000)
+    assert l.get("b").cache_remainder == pytest.approx(0.0)
+    r = l.cache_remainder("b", prior=0.15)
+    assert r == pytest.approx((5 / 13) * 0.0 + (8 / 13) * 0.15)
+    # the floor binds when the prior itself is aggressive: max 95% credit
+    assert l.cache_remainder("b", prior=0.0) == pytest.approx(MIN_PREFILL_REMAINDER)
+    # a mixed workload lands between: 6 misses (remainder 1.0 each) then
+    # 4 hits at 90% reuse (remainder 0.1 each). EWMA: 1.0 held by the
+    # misses, then 4 steps of 0.8x + 0.2*0.1 -> 0.46864 at n=10.
+    l2 = Learner(str(tmp_path / "m.sqlite"))
+    for _ in range(6):
+        l2.record_request("m", prompt_tokens=1000, output_tokens=32,
+                          prefill_s=0.5, decode_s=0.32, cached_tokens=0)
+    for _ in range(4):
+        l2.record_request("m", prompt_tokens=1000, output_tokens=32,
+                          prefill_s=0.05, decode_s=0.32, cached_tokens=900)
+    assert l2.get("m").cache_remainder == pytest.approx(0.46864)
+    r = l2.cache_remainder("m", prior=0.15)
+    assert r == pytest.approx((10 * 0.46864 + 8 * 0.15) / 18)
+    # a backend that mostly misses gets LESS credit than the static
+    # inference assumed - the telemetry overrides the guess in both
+    # directions, it does not just polish it
+    assert r > 0.15
+    l.close()
+    l2.close()
+
+
+def test_cache_remainder_stale_evidence_dropped(tmp_path):
+    """Evidence older than CACHE_MAX_AGE_S must not bias credit forever: a
+    box whose cache reporting stopped (or whose workload regime changed)
+    falls back to the caller's static inference (None), and a legacy row
+    migrated without a timestamp never claims evidence either. Fixed
+    timestamps keep the test deterministic - no wall-clock dependence."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    for _ in range(6):
+        l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                         prefill_s=0.02, decode_s=0.32, cached_tokens=1000)
+    st = l.get("b")
+    assert l.cache_remainder("b", prior=0.15) is not None
+    st.cache_obs_at = 1_000_000.0
+    assert l.cache_remainder("b", prior=0.15,
+                             now=1_000_000.0 + CACHE_MAX_AGE_S) is not None
+    assert l.cache_remainder("b", prior=0.15,
+                             now=1_000_000.0 + CACHE_MAX_AGE_S + 1) is None
+    st.cache_obs_at = 0.0                       # never timestamped
+    assert l.cache_remainder("b", prior=0.15, now=1_000_000.0) is None
+    l.close()
+
+
+def test_cache_evidence_backend_isolated(tmp_path):
+    """0.5.0 workstream A: evidence never crosses backends - and querying
+    an unknown backend creates no row (the query must not materialize
+    stats)."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("a", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32, cached_tokens=0)     # miss on a
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=500)  # half hit on b
+    assert l.get("a").n_cache_obs == 1 and l.get("a").n_cache_hits == 0
+    assert l.get("a").cache_remainder == pytest.approx(1.0)
+    assert l.get("b").n_cache_obs == 1 and l.get("b").n_cache_hits == 1
+    assert l.get("b").cache_remainder == pytest.approx(0.5)
+    assert l.cache_remainder("nobody", prior=0.15) is None
+    assert "nobody" not in l.snapshot()
+    l.close()
+
+
+def test_cache_evidence_malformed_clamped(tmp_path):
+    """Junk cache reports must not produce absurd remainders: cached above
+    the reported prompt clamps to a full hit; a negative report (the
+    proxy's parser rejects it, the learner clamps defensively) reads as a
+    miss; a zero prompt carries no evidence (the ratio is undefined)."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=500)
+    st = l.get("b")
+    assert st.n_cache_obs == 1 and st.n_cache_hits == 1
+    assert st.cache_remainder == pytest.approx(0.0)
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=-7)
+    assert st.n_cache_obs == 2 and st.n_cache_hits == 1     # clamped to 0: miss
+    assert st.cache_remainder == pytest.approx(0.8 * 0.0 + 0.2 * 1.0)
+    l.record_request("b", prompt_tokens=0, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=0)
+    assert st.n_cache_obs == 2                              # no evidence
+    l.close()
+
+
+def test_cache_evidence_persists_restart(tmp_path):
+    """The cache-evidence state survives a restart like every other learned
+    value - and a below-threshold backend is still None after reload."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32, cached_tokens=0)
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, cached_tokens=800)
+    l.close()
+    l2 = Learner(p)
+    st = l2.get("b")
+    assert st.n_cache_obs == 2 and st.n_cache_hits == 1
+    assert st.cache_remainder == pytest.approx(0.8 * 1.0 + 0.2 * 0.2)
+    assert st.cache_obs_at > 0.0
+    assert l2.cache_remainder("b", prior=0.15) is None   # below threshold
+    l2.close()
+
+
+# ---------- 0.5.0 workstream B: robust recency-aware output length ----------
+
+def _feed_lens(l, bid, n, out_tokens, decode_tps=100.0):
+    """n completions of `out_tokens` generated tokens on bid at a clean
+    decode rate (so the decode EWMA stays put while the tests focus on
+    length)."""
+    for _ in range(n):
+        l.record_request(bid, prompt_tokens=400, output_tokens=out_tokens,
+                         prefill_s=0.2, decode_s=out_tokens / decode_tps)
+
+
+def test_len_estimate_robust_to_outliers(tmp_path):
+    """The live failure this workstream fixes: gen_tokens_mean (an EWMA) is
+    not outlier-resistant - a handful of 2,300-token completions against a
+    ~770-token median dragged the learned length up ~2x and every decode
+    ETA with it. The window median ignores the outliers; the thin-window
+    shrinkage (w = n/(n+K) against the configured default) is the ONLY
+    pull away from the median, and it is bounded."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # 20 typical completions cycling 750-790 (median 770) ...
+    for i in range(20):
+        out = 750 + (i % 5) * 10
+        l.record_request("b", prompt_tokens=400, output_tokens=out,
+                         prefill_s=0.2, decode_s=out / 100.0)
+    # ... plus three 2,300+ outliers
+    for out in (2300, 2450, 2600):
+        l.record_request("b", prompt_tokens=400, output_tokens=out,
+                         prefill_s=0.2, decode_s=out / 100.0)
+    st = l.get("b")
+    # the EWMA got dragged up - that is the 0.4.x bug, kept for contrast
+    assert st.gen_tokens_mean > 1200
+    # the robust estimate stays near the workload: n=23 < LEN_WINDOW_N, so
+    # w = 23/31 of the median (770) + 8/31 of the default (400)
+    est = l.gen_len_estimate("b", fallback=400)
+    assert est == pytest.approx((23 * 770 + 8 * 400) / 31)
+    assert est < 800, "outliers dragged the estimate"
+    assert est > 600, "estimate collapsed toward the default"
+    l.close()
+
+
+def test_len_estimate_follows_regime_shifts(tmp_path):
+    """Recency awareness: the ring holds the MOST RECENT completions, so a
+    workload regime shift flushes within LEN_WINDOW_N completions - in
+    both directions - with no manual reset. A full window predicts its
+    median outright (no shrinkage bias on thick evidence)."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    _feed_lens(l, "b", LEN_WINDOW_N, 1500)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(1500.0)
+    # long -> short: 24 short completions evict the long regime past the
+    # median point (even n: the two middle samples are both short)
+    _feed_lens(l, "b", 24, 700)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(700.0)
+    # and fully flushed after a full ring of the new regime
+    _feed_lens(l, "b", LEN_WINDOW_N - 24, 700)
+    assert l.get("b").len_window == [700.0] * LEN_WINDOW_N
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(700.0)
+    # short -> long: the same in the other direction
+    _feed_lens(l, "b", LEN_WINDOW_N, 1600)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(1600.0)
+    l.close()
+
+
+def test_len_estimate_small_samples_shrink_to_default(tmp_path):
+    """Cold start and thin windows: with nothing learned at all the
+    estimate is 0.0 (the caller uses the configured default); one first
+    completion - normal or an outlier - cannot whipsaw the ETA because a
+    thin window carries weight w = n/(n+LEN_SHRINK_K) against the default;
+    and an upgraded fleet (empty window, established EWMA from before the
+    migration) degrades to that EWMA until fresh completions refill."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # nothing learned: the caller's default stands
+    assert l.gen_len_estimate("b", fallback=400) == 0.0
+    assert l.gen_len_estimate("nobody", fallback=400) == 0.0
+    # one normal first completion: heavily shrunk toward the default
+    _feed_lens(l, "b", 1, 800)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(
+        (800 + 8 * 400) / 9)
+    # one outlier first completion: bounded, NOT 2400
+    l2 = Learner(str(tmp_path / "c.sqlite"))
+    _feed_lens(l2, "c", 1, 2400)
+    est = l2.gen_len_estimate("c", fallback=400)
+    assert est == pytest.approx((2400 + 8 * 400) / 9)
+    assert est < 700, "a single outlier swung the estimate"
+    # three samples with an outlier: the median ignores it (800, not 2400)
+    l2.record_request("c", prompt_tokens=400, output_tokens=700,
+                      prefill_s=0.2, decode_s=7.0)
+    l2.record_request("c", prompt_tokens=400, output_tokens=800,
+                      prefill_s=0.2, decode_s=8.0)
+    est = l2.gen_len_estimate("c", fallback=400)
+    assert est == pytest.approx((3 * 800 + 8 * 400) / 11)
+    # upgraded fleet: window empty but the EWMA established -> continuity
+    st = l.get("b")
+    st.len_window = []
+    st.gen_tokens_mean = 1200.0
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(1200.0)
+    l.close()
+    l2.close()
+
+
+def test_len_estimate_backend_isolated(tmp_path):
+    """0.5.0 workstream B: windows never cross backends - one box's long
+    completions cannot inflate another box's length prediction, and
+    querying an unknown backend materializes nothing."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    _feed_lens(l, "a", LEN_WINDOW_N, 1500)
+    _feed_lens(l, "b", LEN_WINDOW_N, 600)
+    assert l.gen_len_estimate("a", fallback=400) == pytest.approx(1500.0)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(600.0)
+    assert l.gen_len_estimate("nobody", fallback=400) == 0.0
+    assert "nobody" not in l.snapshot()
+    l.close()
+
+
+def test_len_window_keeps_gen_scale_and_length_floor(tmp_path):
+    """Category discipline and exclusions: the window stores TOTAL
+    generated lengths (reasoning included - the decode_tps/ETA scale),
+    while the visible-only EWMA stays on its own scale; probe-sized
+    completions (below MIN_LENGTH_SAMPLE_TOKENS) teach nothing and never
+    enter the window, and the boundary sample does."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # reasoning-heavy completion: 2000 reasoning + 300 visible = 2300 total
+    l.record_request("b", prompt_tokens=400, output_tokens=2300,
+                     prefill_s=0.2, decode_s=23.0, visible_tokens=300)
+    st = l.get("b")
+    assert st.len_window == [2300.0], "window must carry the GEN total"
+    assert st.out_tokens_mean == pytest.approx(300.0)   # visible scale kept
+    # probe-sized completion: no window entry, no length teaching
+    l.record_request("b", prompt_tokens=400, output_tokens=10,
+                     prefill_s=0.2, decode_s=0.1)
+    assert st.len_window == [2300.0]
+    # the boundary sample (exactly MIN_LENGTH_SAMPLE_TOKENS) does enter
+    l.record_request("b", prompt_tokens=400,
+                     output_tokens=MIN_LENGTH_SAMPLE_TOKENS,
+                     prefill_s=0.2, decode_s=0.24)
+    assert st.len_window == [2300.0, float(MIN_LENGTH_SAMPLE_TOKENS)]
+    l.close()
+
+
+def test_len_window_persists_and_migrates(tmp_path):
+    """The window round-trips through a restart like every other learned
+    value; a legacy row (pre-0.5.0 schema, no len_window column) migrates
+    to an empty window with EWMA continuity; malformed CSV entries are
+    skipped, never fatal."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    _feed_lens(l, "b", 5, 780)
+    l.close()
+    l2 = Learner(p)
+    assert l2.get("b").len_window == [780.0] * 5
+    # n=5 < LEN_WINDOW_N: w = 5/13 of the median + 8/13 of the default
+    assert l2.gen_len_estimate("b", fallback=400) == pytest.approx(
+        (5 * 780 + 8 * 400) / 13)
+    l2.close()
+    # legacy schema: 12-column table, learned EWMA, no window column
+    p2 = str(tmp_path / "legacy.sqlite")
+    raw = sqlite3.connect(p2)
+    raw.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+                "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                "out_mean REAL, out_var REAL, n INTEGER, "
+                "total_requests INTEGER, total_tokens_out INTEGER, "
+                "last_seen REAL, n_cold_obs INTEGER, gen_mean REAL)")
+    raw.execute("INSERT INTO stats VALUES ('b', 80, 500, 0, 300, 0, 5, "
+                "5, 3850, 1000000, 0, 1200)")
+    raw.commit()
+    raw.close()
+    l3 = Learner(p2)
+    st = l3.get("b")
+    assert st.len_window == [] and st.gen_tokens_mean == 1200.0
+    assert l3.gen_len_estimate("b", fallback=400) == pytest.approx(1200.0)
+    # malformed CSV: junk entries skipped, valid ones kept
+    st.len_window = _parse_len_window("700,junk,,800,abc")
+    assert st.len_window == [700.0, 800.0]
+    st.len_window = _parse_len_window(None)
+    assert st.len_window == []
+    l3.close()
+
+
+def test_len_window_csv_roundtrip_trims_to_ring(tmp_path):
+    """The persisted CSV keeps at most LEN_WINDOW_N entries on load (a
+    hand-edited or oversized window cannot grow the median cost) and the
+    snapshot exposes the median + window fill as diagnostics."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    big = ",".join(str(float(i)) for i in range(LEN_WINDOW_N + 10))
+    raw_vals = _parse_len_window(big)
+    assert len(raw_vals) == LEN_WINDOW_N
+    assert raw_vals[0] == 10.0          # oldest entries trimmed
+    l.close()
+    l2 = Learner(str(tmp_path / "d.sqlite"))
+    _feed_lens(l2, "b", 3, 800)
+    snap = l2.snapshot()["b"]
+    assert snap["gen_len_median"] == pytest.approx(800.0)
+    assert snap["n_len_window"] == 3
+    l2.close()
 
 
 def test_length_floor_holds_the_first_observation_slot(tmp_path):

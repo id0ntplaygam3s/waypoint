@@ -310,7 +310,7 @@
     <div class="tablewrap">
       <table id="stats">
         <thead><tr><th data-tip="Which backend these numbers are for.">backend</th><th class="num" data-tip="Learned output-generation speed — a moving average (EWMA) of recent requests; config seeds act as priors until traffic re-learns.">decode tok/s</th><th class="num" data-tip="Learned prompt-processing speed, same EWMA rules as decode.">prefill tok/s</th>
-        <th class="num" data-tip="Learned time to load the model from cold. Stays — until a cold request has actually been observed.">cold load s</th><th class="num" data-tip="Average output length learned from traffic — used to predict generation time.">avg out tokens</th><th class="num" data-tip="Requests contributing to the speed estimates.">samples</th>
+        <th class="num" data-tip="Learned time to load the model from cold. Stays — until a cold request has actually been observed.">cold load s</th><th class="num" data-tip="Average output length learned from traffic — used to predict generation time.">avg out tokens</th><th class="num" data-tip="Robust output-length prediction for ETA: the median of the recent completion window (resists outlier tails), shrunk toward the configured default while the window is thin. This - not the EWMA mean - is what the router prices generation at.">ETA len ~</th><th class="num" data-tip="Prompt-cache evidence from the engine: fraction of recent completed requests that reported a cache hit, and how many were observed. The sticky-session prefill credit shrinks from this evidence; fewer than 5 observations ('weak') means the credit is still mostly the static assumption.">cache hit</th><th class="num" data-tip="Requests contributing to the speed estimates.">samples</th>
         <th class="num" data-tip="Total requests completed on this backend.">total requests</th><th class="admin-only"></th></tr></thead>
         <tbody></tbody>
       </table>
@@ -669,9 +669,16 @@ function detRow(d) {
     : "";
   const nums = hasParts
     ? [`queue <b>${fmtDur(queueS)}</b>`, `cold load <b>${fmtDur(p.load_wait_s)}</b>`,
-       `prefill <b>${fmtDur(p.prefill_s)}</b>`, `generation <b>${fmtDur(p.decode_s)}</b>`]
+       `prefill <b>${fmtDur(p.prefill_s)}</b>`,
+       `generation <b>${fmtDur(p.decode_s)}</b>` +
+       (p.out_pred ? ` at <b>~${p.out_pred} tokens</b>` : "")]
         .join(" · ") +
-      (p.cache_saves_s ? ` · cache saves <b>−${fmtDur(p.cache_saves_s)}</b>` : "")
+      (p.cache_saves_s
+        ? ` · cache saves <b>−${fmtDur(p.cache_saves_s)}</b>` +
+          (p.cache_remainder != null
+            ? ` (pays <b>${Math.round(p.cache_remainder * 100)}%</b> of prefill)`
+            : "")
+        : "")
     : `breakdown unavailable (recorded by an older version)`;
   const alts = Object.entries(d.alternatives || {})
     .filter(([bid]) => bid !== d.backend)
@@ -823,6 +830,28 @@ function renderAdminLive(st) {
   }
 }
 
+// 0.5.0 observability cells: cache evidence classification + robust length
+// prediction. Both read the learner snapshot; neither exposes secrets.
+function cacheCell(s) {
+  if (!s.n_cache_obs)
+    return `<td class="num muted" data-tip="Engine has not reported prompt-cache state yet. Sticky-session prefill credit uses the static assumption until evidence arrives.">—</td>`;
+  const n = s.n_cache_obs, rate = s.cache_hit_rate, rem = s.cache_remainder;
+  let label;
+  if (n < 5) label = "weak";
+  else if (rate != null && rate >= 0.5) label = `hit ${Math.round(rate * 100)}%`;
+  else label = `miss${rate != null ? " " + Math.round(rate * 100) + "%" : ""}`;
+  const tip = `Cache evidence: ${n} completed request${n === 1 ? "" : "s"} observed with engine cache reports.` +
+    (rem != null ? ` Router pays ~${Math.round(rem * 100)}% of sticky prefill here (learned, shrunk toward the static 15%).` : "") +
+    (n < 5 ? " Fewer than 5 observations: classification is weak; the credit is still mostly the static assumption." : "");
+  return `<td class="num" data-tip="${esc(tip)}">${label} <span class="muted">· n=${n}</span></td>`;
+}
+function lenCell(s) {
+  if (s.gen_len_median == null)
+    return `<td class="num muted" data-tip="No completions in the length window yet — the router prices generation at the configured default (cold start) until they refill it.">default</td>`;
+  const tip = `Robust output-length prediction: median of the last ${s.n_len_window} completion(s) (window cap 32). Resists outlier tails; shrinks toward the configured default while thin. This is what the router prices generation at.`;
+  return `<td class="num" data-tip="${esc(tip)}">~${fmtNum(s.gen_len_median)} <span class="muted">· n=${s.n_len_window}</span></td>`;
+}
+
 function renderOverview(ov) {
   // learned speeds — same backend order and number formatting as everywhere else
   $("stats").querySelector("tbody").innerHTML = orderedEntries(ov.stats)
@@ -831,10 +860,11 @@ function renderOverview(ov) {
       `<td class="num">${s.prefill_tps ? fmtNum(s.prefill_tps) : "—"}</td>` +
       `<td class="num">${s.cold_load_s ? fmtDur(s.cold_load_s) : "—"}</td>` +
       `<td class="num">${s.out_tokens_mean ? fmtNum(s.out_tokens_mean) : "—"}</td>` +
+      lenCell(s) + cacheCell(s) +
       `<td class="num">${s.n_samples ?? "—"}</td>` +
       `<td class="num">${fmtNum(s.total_requests)}</td>` +
       `<td class="admin-only"><button class="danger" data-reset-stats="${esc(bid)}" data-tip="Delete learned stats for ${esc(bid)} — the row disappears and config seeds take over until fresh traffic re-learns.">Delete</button></td></tr>`).join("") ||
-    `<tr><td colspan="8" class="muted">no traffic learned yet</td></tr>`;
+    `<tr><td colspan="10" class="muted">no traffic learned yet</td></tr>`;
 
   // settings widgets: never clobber what the admin is editing
   const s = ov.settings || {};

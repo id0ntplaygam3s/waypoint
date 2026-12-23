@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
-![version](https://img.shields.io/badge/version-0.4.5-blue)
+![version](https://img.shields.io/badge/version-0.5.0-blue)
 [![license: MIT + Commons Clause](https://img.shields.io/badge/license-MIT_+_Commons_Clause-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)
@@ -55,20 +55,29 @@ load_wait      cold-load time, if the engine is idle/loading (learned, seeded fa
 queue_wait     time until the earliest in-flight job on that box finishes
                (stale overruns are priced by time actually elapsed, not 0)
 prefill        input_tokens / prefill_tps        (learned EWMA; seed fallback)
-decode         predicted_out_tokens / decode_tps (learned EWMA; seed fallback)
-cache_discount prefill × (1 − hit_factor) when this box already prefilled
-               the conversation's prefix (session stickiness): hit_factor is
-               the fraction of the prefill still paid, default 0.15 ≈ 85%
-               prefix reuse; the saving is subtracted from the total exactly
-               once, and the predicted first token lands after the
-               post-cache prefill
+decode         out_pred / decode_tps             (per-backend robust length,
+               see below; learned EWMA; seed fallback)
+cache_discount prefill × (1 − remainder) when this box already prefilled
+               the conversation's prefix (session stickiness). remainder is
+               the fraction of prefill still paid: learned per backend from
+               the engine's OWN cache telemetry (confirmed hit / confirmed
+               miss / unknown — unknown earns no credit), shrunk toward the
+               static inference (0.15 ≈ 85% prefix reuse) while evidence is
+               thin (< 5 observations), bounded so no discount ever exceeds
+               95% of prefill, and dropped when stale (> 6 h old). The
+               saving is subtracted from the total exactly once, and the
+               predicted first token lands after the post-cache prefill
 ```
 
 The request goes to the lowest-ETA backend with a free slot. Waiting happens
 **in the router**, re-scored whenever a slot frees or a machine changes state;
 aging bounds the wait so long requests can't starve behind short ones.
-Predicted output length is the learned mean output length across the fleet,
-capped by the client's `max_tokens` when set — not the client's guess.
+Predicted output length (`out_pred`) is the **median of the recent
+completion window per backend** (last 32 above-floor completions, reasoning
+tokens included — the same scale decode_tps measures), shrunk toward the
+configured default while the window is thin. A median, not a mean: one
+2,300-token monster must not re-price every short chat on the box. Capped
+by the client's `max_tokens` when set — not the client's guess.
 
 ```mermaid
 flowchart LR
@@ -83,8 +92,11 @@ flowchart LR
 ```
 
 Every decision is logged with its full breakdown (queue / cold load /
-prefill / generation), the alternatives considered, and the measured actual
-duration — the dashboard shows predicted vs actual side by side.
+prefill / generation at the priced token count, plus the cache credit and
+its remainder), the alternatives considered, and the measured actual
+duration — the dashboard shows predicted vs actual side by side, and the
+learned-speeds table exposes the cache evidence and length prediction
+behind each box's price.
 
 ## Slow is not dead
 
@@ -96,8 +108,12 @@ that pricing repair themselves from live traffic alone — there is no
 
 - **Completions teach.** Every completed request updates the box's
   measured prefill/decode speeds, computed from *uncached* work only
-  (reported prompt tokens minus prompt-cache hits, 32-token floor), so
+  (reported prompt tokens minus prompt-cache hits, 128-token floor), so
   cache-heavy traffic can neither inflate an estimate nor block learning.
+  On a warm engine the measured prefill window can be dominated by wake
+  overhead; the floor keeps those tiny remainders out of the rate, and
+  the overhead is split-priced against the remainder instead of being
+  charged to it.
 - **Kills correct.** A first-token watchdog kill is a censored
   measurement — the box provably did not process the prompt within its
   window. The first consecutive kill nudges the estimate gently toward
@@ -238,7 +254,7 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 | `discover_interval_s` | `60` | metadata poll (`/props`, `/v1/models`) cadence for auto-discovery; `0` disables it |
 | `queue_max_wait_s` | `120` | safety net: forced dispatch after this wait |
 | `stickiness_ttl_s` | `900` | how long a session keeps preferring its box |
-| `output_len_default` | `400` | predicted output length before anything is learned |
+| `output_len_default` | `400` | cold-start output-length prediction, and the shrinkage target the per-backend length median falls back toward while its window is thin |
 | `request_timeout_s` | `600` | upstream request timeout |
 | `best_order` | `[]` | backend ids, best quality first (used by the `best` alias) |
 

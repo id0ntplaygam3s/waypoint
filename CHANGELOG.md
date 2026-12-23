@@ -3,6 +3,119 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.5.0 — 2026-12-23
+
+ETA over-pricing on completed requests — live median 7.0× ETA/actual on
+0.4.4 traffic — had three causes, all in the PRICING inputs, none in the
+routing logic. This release fixes all three with evidence-gated learning;
+routing, health semantics, queue/cold-load accounting, anti-starvation,
+divert/failover and zombie handling are untouched.
+
+### Fixed
+
+- **Sticky cache credit is now learned from the engine's own telemetry
+  instead of guessed.** 0.4.x priced a sticky repeat's prefill discount
+  from a static 0.15 remainder (~85% reuse assumed) regardless of what
+  the engine actually reported; on traffic where the prefix cache served
+  almost everything, that under-credited the saving and the priced
+  post-cache prefill ran ~30× the measured TTFT. The router now learns
+  the uncached fraction per backend from `usage.prompt_tokens_details.cached_tokens`
+  on completed requests: confirmed hit earns more credit, confirmed miss
+  earns less, and **unknown earns nothing** (a request that never reported
+  cache state is not counted as a hit). Credit is confidence-gated: below
+  5 evidenced observations the static inference stands; above it the
+  learned value shrinks toward the static inference by evidence weight
+  w = n/(n+8), is floored so no discount ever exceeds 95% of prefill, and
+  is dropped when older than 6 h so last week's cache behaviour cannot
+  bias credit forever. Failed, cancelled and malformed requests never
+  contribute evidence. The 0.4.3 watchdog invariant holds: the TTFT
+  deadline still faces the FULL undiscounted prefill; the discount only
+  ever shrinks the routing ETA.
+- **Output-length prediction is robust to outlier tails.** 0.4.x priced
+  generation at the fleet-mean of per-backend EWMA means — on live
+  traffic a 2,300+ token tail against a ~770 median re-priced every short
+  request on the box (priced decode ~30 s vs ~9.7 s actual). Generation
+  is now priced at `out_pred`: the **median of a bounded per-backend
+  window** (last 32 completions at or above the 24-token floor, reasoning
+  tokens included — the same scale `decode_tps` measures), shrunk toward
+  the configured default (`output_len_default`, 400) while the window is
+  thin (w = n/(n+8)), and taken outright once the window is full. Cold
+  start prices the configured default; the first completion no longer
+  sets the prediction outright. Nothing is hardcoded to live-traffic
+  values, and backends never inherit each other's lengths.
+- **Tiny prefill samples no longer poison the learned prefill rate.**
+  On a warm engine with a prefix-cache-served prompt, the measured
+  prefill window is dominated by wake overhead — 0.4.x accepted any
+  sample ≥ 32 tokens, so overhead-dominated tiny remainders dragged the
+  learned rate far below the true one (live: ~292–503 tok/s learned vs
+  ~900 true in the calibrated replay). The sample floor is raised to 128
+  uncached-remainder tokens, and wake overhead is split-priced against
+  the remainder rather than charged to the rate. Valid samples still
+  overcome the cold-start prior at full strength; there is no cross-
+  backend inheritance and no artificial optimism.
+
+### Added
+
+- **Dashboard HTML carries `Cache-Control: no-cache`** — an operator tool
+  must never serve a stale view. API routes keep their existing caching
+  semantics and auth; pinned by tests.
+- **Observability for the new pricing inputs.** Decision records now
+  carry `out_pred` (the token count generation is priced at) and
+  `cache_remainder` (the fraction of sticky prefill the credit pays;
+  `None` when no credit was granted) in their numeric breakdown. The
+  learned-speeds table gains *ETA len ~* (window median + fill) and
+  *cache hit* (evidence classification — weak / hit N% / miss N% — with
+  observation count) columns; the decision hover shows the priced token
+  count and the cache-credit remainder. The learner snapshot exposes
+  `n_cache_obs`, `cache_hit_rate`, `cache_remainder`, `gen_len_median`,
+  `n_len_window`. No secrets, no new endpoints.
+- **`scripts/eta_calibration_compare.py`** — deterministic, seeded,
+  version-adaptive harness that runs the real Router/Learner/pricing of
+  whichever tree it lives in against known simulated ground truth, and
+  renders the old-vs-new comparison table (`--merge`). Workload seeds are
+  content digests (not Python's per-process-salted `hash()`), so the
+  evidence is byte-reproducible across processes. Evidence for this
+  release (seed 20261223, 120 jobs/workload): overall median eta/actual
+  ratio 1.28× (0.4.x) → 0.994× (0.5.0); reasoning 1.251× → 0.956×,
+  mixed 1.555× → 0.967× (the old code exceeds the 1.5× target on
+  mixed; the new code is accurate on reasoning/mixed and mildly
+  conservative on chat at 1.131×).
+
+### Migration / rollback
+
+- The stats database migrates atomically on first open: the cache-evidence
+  fields (`n_cache_obs`, `n_cache_hits`, `cache_remainder`, `cache_obs_at`)
+  and the length window (a trailing CSV text column) are appended last.
+  The positional loader tolerates rows written by either version (junk or
+  short windows are skipped, the ring is capped at 32), so an in-place
+  upgrade needs no manual step — learned speeds survive and the new
+  evidence starts accumulating from zero. No manual stats reset is ever
+  required for normal operation: everything re-learns from traffic.
+- **Rolling the binary back to 0.4.x after the database has migrated is
+  not supported.** 0.4.x writes with a positional 18-value INSERT, which
+  SQLite rejects against the 23-column table ("table stats has 23
+  columns but 18 values were supplied"). The old binary would keep
+  serving — its learning path catches every failure by design ("learning
+  must never break serving") — but nothing would persist: learned stats
+  would be lost on every restart, with a `learning failed` log line per
+  request. The supported rollback is image + stats database together:
+  delete the stats DB (or restore a pre-upgrade backup) when reverting;
+  learning resets and re-learns from traffic, the project's standing
+  recovery model.
+
+### Known limitations
+
+- A single per-backend length estimate cannot capture per-job variance
+  within one box: a 120-token job on a backend whose traffic medians at
+  ~600 tokens is still priced at ~600 (the calibrated replay shows one
+  such row at ~3.8×). The median window bounds the damage; it does not
+  eliminate it.
+- The chat workload stays mildly conservative in the replay (median
+  1.13×) — short outputs on a cold window pay the configured default,
+  which over-prices until the window refills.
+- The replay prices ETA arithmetic against a warm idle backend; routing
+  quality under load is covered separately by `scripts/bench_router.py`.
+
 ## 0.4.5 — 2026-12-23
 
 ### Added
@@ -34,6 +147,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
     backend PATCH enforces the same door rule (400, nothing applied).
   - Polling skips manually-disabled and OFFLINE backends — the prober owns
     their health; the guard owns only temperature.
+
 
 ## 0.4.4 — 2026-12-23
 

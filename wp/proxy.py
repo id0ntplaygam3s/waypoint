@@ -31,7 +31,7 @@ import httpx
 from .backends import BackendState, InFlightHandle, State
 from .config import Config
 from .router import Job, Router
-from .stats import Learner
+from .stats import Learner, median
 
 log = logging.getLogger("waypoint.proxy")
 
@@ -132,23 +132,30 @@ def needs_vision(body: dict) -> bool:
     return False
 
 
-def predict_output_len(out_means: list[float], body: dict, default: float) -> float:
+def predict_output_len(out_preds: list[float], body: dict, default: float) -> float:
     """Predicted TOTAL generated length for ETA scoring (reasoning included).
 
-    The means passed in are gen_tokens_mean - the same scale as decode_tps
-    (all generated tokens per second) - so out_pred / decode_tps prices the
-    whole generation, thinking time included. A visible-only mean here would
-    under-price every reasoning request.
+    The values passed in are per-backend robust length estimates
+    (Learner.gen_len_estimate) - the same TOTAL-generated scale as
+    decode_tps (all generated tokens per second) - so out_pred /
+    decode_tps prices the whole generation, thinking time included. A
+    visible-only estimate here would under-price every reasoning request.
 
-    Preference order: the learned mean (what this fleet actually produces),
-    capped by the client's max_tokens (a hard upper bound - engines count
-    reasoning tokens against it), falling back to the configured default when
-    nothing is known. The old code trusted max_tokens outright, so one client
-    asking for 32768 tokens made every ETA ~32768/decode_tps (~5 minutes)
-    while real responses ran ~200 tokens.
+    Aggregation is the MEDIAN across backends, not the mean (0.5.0
+    workstream B): one box's contaminated or thin estimate must not drag
+    the fleet's ETA - the same outlier resistance the per-backend window
+    has, applied one layer up.
+
+    Preference order: the learned estimate (what this fleet actually
+    produces), capped by the client's max_tokens (a hard upper bound -
+    engines count reasoning tokens against it), falling back to the
+    configured default when nothing is known. The old code trusted
+    max_tokens outright, so one client asking for 32768 tokens made every
+    ETA ~32768/decode_tps (~5 minutes) while real responses ran ~200
+    tokens.
     """
-    learned = [m for m in out_means if m and m > 0]
-    mean = sum(learned) / len(learned) if learned else 0.0
+    learned = [m for m in out_preds if m and m > 0]
+    est = median(learned) if learned else 0.0
     cap = body.get("max_tokens") or body.get("max_completion_tokens") or 0
     try:
         cap = float(cap)
@@ -156,8 +163,8 @@ def predict_output_len(out_means: list[float], body: dict, default: float) -> fl
         cap = 0.0
     # NaN/Infinity parse as JSON in Python but poison ETA math: treat as unset
     if cap > 0 and math.isfinite(cap):
-        return min(cap, mean) if mean > 0 else cap
-    return mean if mean > 0 else default
+        return min(cap, est) if est > 0 else cap
+    return est if est > 0 else default
 
 
 def _sse_line_info(line: str) -> tuple[bool, bool, dict | None]:
@@ -497,9 +504,14 @@ class Proxy:
 
         # ETA scale: TOTAL generated length (reasoning included), matching
         # decode_tps which learns the all-generated rate. The visible-only
-        # out_tokens_mean stays a display/client-expectation figure.
-        out_means = [self.learner.get(st.id).gen_tokens_mean for st in self.states.values()]
-        out_pred = predict_output_len(out_means, body,
+        # out_tokens_mean stays a display/client-expectation figure. Per
+        # backend the prediction is the robust recency-aware window median
+        # (0.5.0 workstream B), aggregated by median across backends below.
+        out_preds = [self.learner.gen_len_estimate(
+                         st.id,
+                         fallback=self.config.settings.output_len_default)
+                     for st in self.states.values()]
+        out_pred = predict_output_len(out_preds, body,
                                       self.config.settings.output_len_default)
 
         job = Job(rid=f"j_{uuid.uuid4().hex[:10]}", input_tokens=in_tokens,
@@ -892,6 +904,14 @@ class Proxy:
                     prefill_tps = est.prefill_tps or b.seed_prefill_tps or 1500.0
                     decode_tps = est.decode_tps or b.seed_decode_tps or 50.0
                     ptok = prompt or job.input_tokens
+                    # 0.5.0 (workstream C): the prefill WORK is the uncached
+                    # remainder, not the full prompt - a wake-split priced on
+                    # the full prompt over-estimates prefill time on cache
+                    # hits, under-charges the wake side and feeds the rate
+                    # EWMA a window that is mostly wake (the s2 under-
+                    # learning). cached_tokens None = unreported = full work.
+                    if cached_tokens is not None:
+                        ptok = max(ptok - cached_tokens, 0)
                     est_prefill = ptok / max(prefill_tps, 1.0)
                     est_decode = completion / max(decode_tps, 1.0)
                     cold = max(total - est_prefill - est_decode, 0.0)
@@ -906,8 +926,15 @@ class Proxy:
                 decode_s = max(now - (first_token_at or now), 0.001)
                 cold = 0.0
                 if was_idle and prefill_s > 0:
-                    # crude separation of wake time from prefill work
-                    est_prefill = job.input_tokens / max(self.learner.get(st.id).prefill_tps or 1500.0, 1.0)
+                    # crude separation of wake time from prefill work.
+                    # 0.5.0 (workstream C): price the prefill side on the
+                    # UNCACHED work (same fix as the non-stream path above) -
+                    # the full prompt on a cache hit over-estimates prefill,
+                    # hides the wake and drags the rate EWMA down.
+                    work = job.input_tokens
+                    if cached_tokens is not None:
+                        work = max(work - cached_tokens, 0)
+                    est_prefill = work / max(self.learner.get(st.id).prefill_tps or 1500.0, 1.0)
                     cold = max(prefill_s - est_prefill, 0.0)
                     prefill_s -= cold
             # Token-ratio hint (storm fix 3): the engine-reported count is
