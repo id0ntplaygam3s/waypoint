@@ -13,6 +13,16 @@ Waiting is bounded by aging: a job's dispatch priority is its ETA shrunk by
 how long it has waited, so a long request cannot starve behind a stream of
 short ones (test: starvation test in tests/test_router.py).
 
+Queue admission is ADAPTIVE (product rule: derive it from the fleet in
+front of you, never a fixed cap): how long a job may wait is computed from
+the in-system times jobs of the CURRENT regime actually take (floor:
+max_queue_wait_s; ceiling: queue_ceiling_s if set), and re-evaluated while
+the job waits, so observations that arrive later extend it. A shed is
+retryable - QueueShed becomes 429 + Retry-After at the proxy, never a
+terminal 502 - and a fleet that shows no progress at all (wedged handles,
+leaked slots) sheds waiters after the stall limit instead of making them
+queue behind a corpse.
+
 Anti-stall (found by the benchmark's queue-cap storm): a machine running a
 job that overruns its estimate (contention episodes) used to keep winning
 the sort with a stale "ready now" residue while other machines idled. Two
@@ -24,8 +34,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 
 from .backends import BackendState, InFlightHandle, State
@@ -35,6 +47,24 @@ from .stats import Learner
 log = logging.getLogger("waypoint.router")
 
 INF = float("inf")
+
+
+class QueueShed(Exception):
+    """Retryable queue-admission refusal - the 0.5.1 replacement for the
+    terminal 502 the fixed queue cap produced.
+
+    A waiter that passes its adaptive deadline (_queue_deadline_s), or that
+    faces a fleet with no sign of life, is SHED: removed from the queue at
+    once, carrying a drain-based Retry-After hint. The proxy answers
+    429 + Retry-After and the client may retry - a shed is an admission
+    decision the client can act on, never a failure it cannot.
+    """
+
+    def __init__(self, rid: str, reason: str, retry_after_s: float):
+        self.rid = rid
+        self.reason = reason
+        self.retry_after_s = retry_after_s
+        super().__init__(f"job {rid} shed from router queue: {reason}")
 
 
 @dataclass
@@ -48,6 +78,10 @@ class Job:
     model: str = ""                    # client-facing model name (mapped per backend at dispatch)
     session_key: str = ""              # stickiness
     created_at: float = field(default_factory=time.time)
+    # set by submit() on EVERY (re-)queue entry: the adaptive deadline and
+    # the lifetime observation measure from here, so a failover re-queue is
+    # judged on its own wait, not on the request's total age.
+    queued_at: float = 0.0
     # filled by router
     backend_id: str | None = None
     handle: InFlightHandle | None = None
@@ -81,13 +115,29 @@ class EtaBreakdown:
 class Router:
     def __init__(self, config: Config, states: dict[str, BackendState], learner: Learner,
                  *, aging_tau_s: float = 30.0, cache_hit_factor: float = 0.15,
-                 max_queue_wait_s: float = 120.0, divert_wait_s: float = 20.0):
+                 max_queue_wait_s: float = 120.0, divert_wait_s: float = 20.0,
+                 queue_deadline_margin: float = 1.4, queue_ceiling_s: float = 0.0,
+                 queue_stall_limit_s: float = 0.0, queue_poll_tick_s: float = 5.0):
         self.config = config
         self.states = states
         self.learner = learner
         self.aging_tau = aging_tau_s
         self.cache_hit_factor = cache_hit_factor
+        # adaptive queue admission (0.5.1): max_queue_wait_s is the FLOOR of
+        # the deadline, not a hard cap - see _queue_deadline_s.
         self.max_queue_wait = max_queue_wait_s
+        self.queue_deadline_margin = queue_deadline_margin
+        self.queue_ceiling_s = queue_ceiling_s
+        self.stall_limit_s = queue_stall_limit_s
+        # wake resolution for the ROLLING re-evaluation: a waiter checks its
+        # (possibly extended) deadline this often, not once at admission.
+        self._poll_tick_s = queue_poll_tick_s
+        # rolling observations the deadline derives from (product rule: the
+        # fleet in front of you sizes its own waits - no fleet constants):
+        # in-system seconds of jobs that completed normally in the CURRENT
+        # regime, plus completion timestamps for the drain-rate Retry-After.
+        self._lifetimes: deque[float] = deque(maxlen=64)
+        self._finish_ts: deque[float] = deque(maxlen=256)
         # anti-stall escape: after waiting this long behind a full best
         # machine, take the best machine that actually has a free slot now
         self.divert_wait_s = divert_wait_s
@@ -256,11 +306,17 @@ class Router:
     async def submit(self, job: Job) -> tuple[str, BackendState, InFlightHandle, EtaBreakdown]:
         """Block until the job is dispatched to a backend. Returns (backend_id, state, handle, breakdown).
 
-        Raises TimeoutError if the job waits longer than max_queue_wait.
+        The wait is bounded by the ADAPTIVE deadline (_queue_deadline_s: floor
+        max_queue_wait_s, scaled by the observed in-system times of the
+        current regime, re-evaluated while the job waits) and by the stall
+        detector (a fleet with no sign of life sheds waiters early). Either
+        verdict raises QueueShed - a retryable refusal (429 + Retry-After at
+        the proxy), never the old terminal 502.
         On cancellation (client disconnect) the job is removed from the queue
         and any slot grabbed in a dispatch race is released.
         """
         async with self._lock:
+            job.queued_at = time.time()
             self.waiting.append(job)
         timer: asyncio.TimerHandle | None = None
         try:
@@ -275,28 +331,47 @@ class Router:
                     lambda: loop.create_task(self.on_event("divert_check")))
             while True:
                 try:
-                    await asyncio.wait_for(job._event.wait(), timeout=self.max_queue_wait)
+                    # WAIT-FIRST (pinned by test_cancel_after_dispatch_repumps_
+                    # queue): the event must be ENTERED even when it is already
+                    # set, and the resume may be held - so no is_set() check
+                    # may precede this call.
+                    await asyncio.wait_for(job._event.wait(),
+                                           timeout=self._wait_tick_s(job))
+                except asyncio.TimeoutError:
+                    pass    # poll wake: re-evaluate the event and the ROLLING
+                            # deadline below - observations that arrived since
+                            # the last wake may have extended it
+                if job._event.is_set():
                     if job.backend_id:
-                        # An admin DELETE can land between dispatch and this
-                        # resume: states no longer holds the backend. Same
-                        # verdict as the cancelled-dispatch path below -
-                        # chat()'s (TimeoutError, RuntimeError) handler
-                        # turns it into a clean 502 instead of a KeyError
-                        # escaping past every guard.
                         st = self.states.get(job.backend_id)
                         if st is None:
+                            # An admin DELETE can land between dispatch and this
+                            # resume: states no longer holds the backend. Same
+                            # verdict as the cancelled-dispatch path below -
+                            # chat()'s (TimeoutError, RuntimeError) handler
+                            # turns it into a clean 502 instead of a KeyError
+                            # escaping past every guard.
                             raise RuntimeError(
                                 f"backend {job.backend_id} was removed after dispatch")
                         return job.backend_id, st, job.handle, job.breakdown
                     raise RuntimeError("dispatch cancelled")
-                except asyncio.TimeoutError:
+                # No dispatch: at most ONE shed verdict per iteration - and a
+                # dispatch landing in the gap below WINS over the verdict
+                # (looping back into the shed branch on a dispatched job
+                # would spin). backend_id is set in the pump's synchronous
+                # block together with event.set(), so "not in waiting" here
+                # means dispatched or cancelled: either way the event is set
+                # and the next iteration resolves it above.
+                reason = self._shed_reason(job)
+                if reason is not None:
                     async with self._lock:
                         if job in self.waiting:
                             self.waiting.remove(job)
-                    if job.backend_id and job.handle and not job.handle.done:
-                        # dispatch raced with the timeout: release the slot
-                        await self.finish(job)
-                    raise TimeoutError(f"job {job.rid} waited > {self.max_queue_wait}s in router queue")
+                        else:
+                            reason = None
+                if reason is None:
+                    continue
+                raise QueueShed(job.rid, reason, self._retry_after_s())
         except asyncio.CancelledError:
             async with self._lock:
                 if job in self.waiting:
@@ -318,6 +393,128 @@ class Router:
         finally:
             if timer is not None:
                 timer.cancel()
+
+    # ---------- adaptive queue admission ----------
+    # The fixed cap (0.4.x/0.5.0) was the saturation benchmark's drop
+    # mechanism: under load the queue wait grows WITH the regime, and a fixed
+    # cap kills exactly the jobs that waited longest - a terminal 502 at
+    # ~120 s (25/96 and 38/96 drops in the 2026-12-23 heavy runs, every one
+    # at total_s ~ 120.0). The deadline is now DERIVED from the fleet: the
+    # p90 of the in-system times jobs of the current regime actually take,
+    # times a margin, re-evaluated while the job waits. Floor =
+    # max_queue_wait_s (fast fleets keep exactly the old behaviour);
+    # ceiling knob for operators who want a hard bound.
+
+    @staticmethod
+    def _pctl(xs: list[float], p: float) -> float:
+        xs = sorted(xs)
+        k = (len(xs) - 1) * p
+        f, c = math.floor(k), math.ceil(k)
+        return xs[f] if f == c else xs[f] + (xs[c] - xs[f]) * (k - f)
+
+    def _queue_deadline_s(self) -> float:
+        """Longest a waiter may stay in the queue, RIGHT NOW.
+
+        p90 of the observed in-system lifetimes x margin: a shed forces the
+        client to re-queue from scratch, so a waiter is never given up on
+        sooner than a typical completed job of this fleet takes end to end.
+        The deque is rolling (maxlen 64), so a regime change re-sizes the
+        deadline; cold start (no observations) is the floor - no shedding
+        regression before anything is known.
+        """
+        floor = self.max_queue_wait
+        if not self._lifetimes:
+            return floor
+        dl = self._pctl(list(self._lifetimes), 0.90) * self.queue_deadline_margin
+        if self.queue_ceiling_s > 0:
+            dl = min(dl, self.queue_ceiling_s)
+        return max(floor, dl)
+
+    def _stall_limit_s(self) -> float:
+        """How much total silence may last before waiters are shed early.
+        Derived: 2x the observed p90 lifetime, never below 90 s - a healthy
+        long prefill or a slow-but-steady drain must not read as a stall.
+        Config knob overrides."""
+        if self.stall_limit_s > 0:
+            return self.stall_limit_s
+        if not self._lifetimes:
+            return max(self.max_queue_wait, 90.0)
+        return max(2.0 * self._pctl(list(self._lifetimes), 0.90), 90.0)
+
+    def _no_progress_s(self) -> float | None:
+        """Seconds since the fleet showed ANY sign of work; None when there
+        is nothing to judge (no live handles, no completions): then only the
+        deadline governs.
+
+        A live handle counts as progress until its expected-speech moment:
+        last_tick / first_token (what happened), dispatched_at and
+        first_token_expected_at (what the engine promised by). A healthy
+        130 s prefill is silent but EXPECTED to be - it must not trip the
+        stall, and a wedge whose promise lapses ages out from there. A
+        phantom/orphan handle reads as stale exactly like a wedged one.
+        Completions are progress too: the queue is draining.
+
+        Gated on live handles: with NOTHING in flight there is no wedge to
+        judge - a queue that could dispatch is dispatched by the pump, and a
+        queue that cannot (every backend offline) is an availability problem
+        the deadline owns alone."""
+        live = False
+        best: float | None = None
+        for st in self.states.values():
+            for h in st.active:
+                if h.done:
+                    continue
+                live = True
+                cands = [c for c in (h.dispatched_at, h.first_token_expected_at,
+                                     h.last_tick, h.first_token_at)
+                         if c is not None]
+                if cands:
+                    m = max(cands)
+                    best = m if best is None else max(best, m)
+        if not live:
+            return None
+        if self._finish_ts:
+            f = self._finish_ts[-1]
+            best = f if best is None else max(best, f)
+        return None if best is None else time.time() - best
+
+    def _shed_reason(self, job: Job) -> str | None:
+        """Why this waiter should give up RIGHT NOW, if it should.
+        None = keep waiting. Called on every wake (poll tick, deadline,
+        spurious) - never from an admission-time snapshot: observations
+        that arrive later extend the deadline under the waiter's feet."""
+        stall = self._no_progress_s()
+        if stall is not None and stall > self._stall_limit_s():
+            return (f"fleet showed no progress for {stall:.0f}s "
+                    f"(stall limit {self._stall_limit_s():.0f}s)")
+        waited = time.time() - job.queued_at
+        deadline = self._queue_deadline_s()
+        if waited > deadline:
+            return (f"waited {waited:.0f}s > adaptive deadline {deadline:.0f}s "
+                    f"(floor {self.max_queue_wait:.0f}s, p90 lifetime x "
+                    f"{self.queue_deadline_margin})")
+        return None
+
+    def _retry_after_s(self) -> float:
+        """Drain-based Retry-After hint for a shed: how long the current
+        backlog needs at the observed completion rate, clamped to [5, 120] s.
+        No completions in the last minute: the backlog is not draining by
+        itself - ask for the top of the range."""
+        depth = len(self.waiting)
+        if depth <= 0:
+            return 5.0
+        now = time.time()
+        recent = [t for t in self._finish_ts if now - t <= 60.0]
+        if not recent:
+            return 120.0
+        return min(120.0, max(5.0, depth / (len(recent) / 60.0)))
+
+    def _wait_tick_s(self, job: Job) -> float:
+        """Sleep until the sooner of the poll tick (re-check the ROLLING
+        deadline as new completions arrive) and the deadline itself (shed
+        exactly at it, not a tick late)."""
+        remaining = self._queue_deadline_s() - (time.time() - job.queued_at)
+        return max(0.05, min(self._poll_tick_s, remaining))
 
     def cancel(self, job: Job) -> None:
         """Remove a job from the waiting list (proxy calls this on client disconnect)."""
@@ -444,9 +641,35 @@ class Router:
             st = self.states.get(job.backend_id)
             if st is not None:
                 st.last_busy = time.time()   # engine idle timer restarts on output
+            self._observe_completion(job, outcome)
             self.release_slot(job)
             await self._stamp_actual(job, outcome)
         await self.on_event("slot_freed")
+
+    def _observe_completion(self, job: Job, outcome: str | None = None) -> None:
+        """Feed the adaptive deadline. Every slot-freeing finish marks the
+        drain clock (Retry-After); the in-system lifetime (queue entry ->
+        done) is recorded ONLY for jobs that ran to completion: outcome
+        "done" (non-stream success, stream normal end), or a stream that
+        spoke its first token and closed with the verdict still open
+        (the defensive _PostOutputError path - it spoke, so it ran).
+        A censored sample - cancelled, upstream error, pre-output failover -
+        never ran to completion and would teach the deadline from a
+        truncated distribution. Lifetime is measured from queued_at (the
+        client-visible in-system window) or, for never-queued dispatches
+        (the alias path), from dispatch."""
+        now = time.time()
+        self._finish_ts.append(now)
+        if not job.handle:
+            return
+        completed = (outcome == "done"
+                     or (outcome is None and job.handle.first_token_at))
+        if not completed:
+            return
+        start = job.queued_at if job.queued_at > 0 else job.handle.dispatched_at
+        life = now - start
+        if life > 0:
+            self._lifetimes.append(life)
 
     async def _stamp_actual(self, job: Job, outcome: str | None = None) -> None:
         """Attach the real duration to this job's decision record so the

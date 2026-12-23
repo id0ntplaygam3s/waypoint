@@ -252,7 +252,10 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 | `probe_idle_interval_s` | `4.0` | slow pace for quiet backends (`0` = always fast) |
 | `probe_timeout_s` / `probe_fail_strikes` | `0.8` / `2` | probe timeout; consecutive failures before a backend is marked offline |
 | `discover_interval_s` | `60` | metadata poll (`/props`, `/v1/models`) cadence for auto-discovery; `0` disables it |
-| `queue_max_wait_s` | `120` | safety net: forced dispatch after this wait |
+| `queue_max_wait_s` | `120` | **floor** of the adaptive queue deadline (0.5.1): a waiter is never shed before this; fast fleets keep the old fixed-cap behaviour exactly |
+| `queue_deadline_margin` | `1.4` | the deadline may grow to this × the p90 of observed in-system job lifetimes, re-evaluated while a job waits (rolling window) |
+| `queue_ceiling_s` | `0` | hard cap on the adaptive deadline; `0` = off (the floor alone governs) |
+| `queue_stall_limit_s` | `0` | shed waiters when the fleet shows no sign of life this long; `0` = derive (2× p90 lifetime, never below 90 s). A shed is retryable: 429 + `Retry-After`, never a terminal 502 |
 | `stickiness_ttl_s` | `900` | how long a session keeps preferring its box |
 | `output_len_default` | `400` | cold-start output-length prediction, and the shrinkage target the per-backend length median falls back toward while its window is thin |
 | `request_timeout_s` | `600` | upstream request timeout |
@@ -557,11 +560,13 @@ minus = waypoint faster.
   30.0 s overall mean). The config seeds dominate; the learner earns its keep
   when reality diverges from the config.
 - **Rejections are by design and flatter the latency means.** The router
-  rejects jobs that wait past `max_queue_wait` (the proxy answers 502 and the
-  client retries): 3.4% of jobs for `waypoint`, 0% for the naive policies —
-  which instead grow their engine-side queues unboundedly (visible in their
-  tails and drain times). Latency means exclude rejected jobs for every
-  policy, so they slightly favour whichever policy rejects.
+  rejects jobs that wait past `max_queue_wait` (in this run's era: the proxy
+  answered 502 and the client retried — 0.5.1 replaced that terminal drop
+  with an adaptive deadline and a retryable 429 + `Retry-After`): 3.4% of
+  jobs for `waypoint`, 0% for the naive policies — which instead grow their
+  engine-side queues unboundedly (visible in their tails and drain times).
+  Latency means exclude rejected jobs for every policy, so they slightly
+  favour whichever policy rejects.
 - **Engines report loaded/idle, not contention.** Real servers do not expose
   slowdown episodes and the harness faithfully does not either, so in
   `noisy` cells every policy learns slowness only after the fact.

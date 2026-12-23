@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from wp.backends import InFlightHandle
 from wp.config import Backend, Config, Settings
 from wp.server import App, hash_password, verify_password
 
@@ -244,6 +245,52 @@ async def test_client_disconnect_midstream_frees_everything(fake_launcher,
     assert len(a.engine.inflight) == 0, "engine kept generating after disconnect"
     assert len(appobj.states["a"].active) == 0, "Waypoint slot leaked"
     assert a.engine.requests_served >= 1      # partial request accounted
+
+
+async def test_queue_shed_is_a_retryable_429_not_a_terminal_502(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """0.5.1 acceptance, wire level: every drop in the 2026-12-23 heavy
+    runs was a TERMINAL 502 after ~120 s of queue waiting. A waiter that
+    crosses the adaptive deadline is now shed RETRYABLY: 429 + Retry-After
+    (OpenAI rate_limit_error) with a drain-based hint, and the retry
+    succeeds once a slot frees - the shed never touched a backend, so it
+    consumed no attempt. The small floor here stands in for the adaptive
+    deadline; the hammer client counts 429 as ok=False, which is why the
+    deadline must prevent sheds under load and the 429 stays the net."""
+    a = fake_launcher(decode_tps=100)
+    cfg = make_config([H("a", a, 100)], queue_max_wait_s=0.3)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        # hold the only slot with a long-ETA handle: the next request queues
+        appobj.states["a"].active.append(
+            InFlightHandle("held", time.time(), 999.0))
+
+        t0 = time.time()
+        r = await c.post("/v1/chat/completions", json=chat_body(), headers=auth())
+        elapsed = time.time() - t0
+
+        assert r.status_code == 429
+        # shed at the deadline, not the old ~120 s zombie wait
+        assert elapsed < 10.0, f"shed took {elapsed:.1f}s"
+        retry_after = float(r.headers["retry-after"])
+        assert 5.0 <= retry_after <= 120.0
+        err = r.json()["error"]
+        assert err["type"] == "rate_limit_error"
+        assert "queue" in err["message"]
+
+        # retryable means retryable: once the slot frees, the same request
+        # succeeds. And the served job must teach the adaptive deadline
+        # (outcome="done" gate): its lifetime lands in the rolling window.
+        appobj.states["a"].active.clear()
+        r2 = await c.post("/v1/chat/completions", json=chat_body(), headers=auth())
+        assert r2.status_code == 200
+        assert r2.json()["choices"][0]["finish_reason"] == "stop"
+        for _ in range(40):
+            if appobj.router._lifetimes:
+                break
+            await asyncio.sleep(0.05)
+        assert appobj.router._lifetimes, "a completed job never fed the deadline"
 
 
 # ---------- dashboard ----------
