@@ -851,6 +851,41 @@ async def test_cached_repeat_excluded_from_prefill_learning(fake_launcher,
     await proxy.aclose()
 
 
+async def test_prompt_ratio_hint_travels_to_learner(fake_launcher, tmp_path,
+                                                    http_client, monkeypatch):
+    """Storm fix 3 (wire path): usage.prompt_tokens is the engine's real
+    tokenizer count; the proxy's chars/4 estimate is not. The ratio
+    (reported / estimate) must travel from the response body to the learner
+    - gated on a sizeable estimate, because a 3-token estimate is noise,
+    not a tokenizer signal."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a},
+    ])
+    await a.lever(http_client, prompt_report_factor=2.0)
+    seen = []
+    orig = proxy.learner.record_request
+
+    def spy(backend_id, **kw):
+        seen.append(kw)
+        return orig(backend_id, **kw)
+
+    monkeypatch.setattr(proxy.learner, "record_request", spy)
+    # tiny prompt: estimate 3 tokens < MIN_RATIO_SAMPLE_TOKENS -> withheld
+    res = await proxy.chat(chat_body(), {})
+    assert res.status_code == 200
+    assert seen[-1].get("prompt_ratio") is None
+    assert proxy.learner.get("a").token_ratio == 1.0
+    # sizeable prompt: the engine reports 2x the chars/4 estimate and the
+    # ratio hint must arrive (first observation sets the ratio outright)
+    big = chat_body(messages=[{"role": "user", "content": "remember me " * 200}])
+    res = await proxy.chat(big, {})
+    assert res.status_code == 200
+    assert seen[-1].get("prompt_ratio") == pytest.approx(2.0)
+    assert proxy.learner.get("a").token_ratio == pytest.approx(2.0)
+    await proxy.aclose()
+
+
 async def test_cancellation_mid_reasoning_releases_slot(fake_launcher, tmp_path,
                                                         http_client):
     """Client disconnect during the reasoning phase: cancel upstream, free
