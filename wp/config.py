@@ -292,7 +292,15 @@ class Settings:
     probe_timeout_s: float = 0.8
     probe_fail_strikes: int = 2                            # consecutive failures => offline
     discover_interval_s: float = 60.0                      # metadata poll (/props, /v1/models) cadence; 0 = disabled
-    queue_max_wait_s: float = 120.0                        # safety net before forced dispatch
+    # Adaptive queue admission (0.5.1): the deadline a queued request is
+    # judged against is DERIVED from the fleet - p90 of the in-system
+    # lifetimes jobs of the current regime actually take, times
+    # queue_deadline_margin - re-evaluated while the request waits. A shed
+    # is retryable (429 + Retry-After), never the old terminal 502.
+    queue_max_wait_s: float = 120.0                        # FLOOR of the deadline (fast fleets keep this exactly)
+    queue_deadline_margin: float = 1.4                     # x observed p90 lifetime = queue deadline
+    queue_ceiling_s: float = 0.0                           # hard bound on the deadline; 0 = derive freely
+    queue_stall_limit_s: float = 0.0                       # shed waiters after this much fleet silence; 0 = derive (2x p90, min 90 s)
     stickiness_ttl_s: float = 900.0
     output_len_default: int = 400                          # guess before learning
     request_timeout_s: float = 600.0
