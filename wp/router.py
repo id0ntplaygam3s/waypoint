@@ -193,9 +193,19 @@ class Router:
             # This box already prefilled this conversation's prefix, so most
             # of the prefill work is skipped: cache_discount is the seconds
             # saved (display only) and total subtracts it ONCE - see the
-            # README formula. hit_factor is the fraction of the prefill that
-            # still has to be paid (0.15 = ~85% prefix reuse assumed).
-            br.cache_discount = br.prefill * (1 - self.cache_hit_factor)
+            # README formula. 0.5.0 (workstream A): the fraction still paid
+            # comes from the engine's OWN cache telemetry (learned per
+            # backend from evidenced completions, shrunk toward the static
+            # inference while evidence is thin); with no usable evidence the
+            # static hit_factor stands (0.15 = ~85% prefix reuse assumed).
+            # br.prefill itself stays FULL: the TTFT watchdog deadline must
+            # face the undiscounted prefill - the discount only ever shrinks
+            # the routing ETA (0.4.3 invariant).
+            remainder = self.learner.cache_remainder(b.id, prior=self.cache_hit_factor,
+                                                     now=now)
+            if remainder is None:
+                remainder = self.cache_hit_factor
+            br.cache_discount = br.prefill * (1 - remainder)
 
         # decode
         decode_tps = stats.decode_tps or b.seed_decode_tps or 50.0

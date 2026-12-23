@@ -147,6 +147,80 @@ def test_sticky_cache_discount(tmp_path):
     assert br_hit.total > 0
 
 
+def _feed_cache_evidence(r, bid, n, cached):
+    """n evidenced completions on bid with the engine reporting `cached` of
+    a 4000-token prompt. Rates match the seeds (prefill 1000 tps, decode
+    1000 tps) so the ETA components other than the cache credit stay put."""
+    for _ in range(n):
+        r.learner.record_request(bid, prompt_tokens=4000, output_tokens=10,
+                                 prefill_s=4.0, decode_s=0.01,
+                                 cached_tokens=cached)
+
+
+def test_cache_evidence_reduces_sticky_eta(tmp_path):
+    """0.5.0 workstream A: confirmed HIT evidence must earn a LARGER sticky
+    credit than the static inference. 20 full-hit observations drive the
+    learned remainder to the floor (0.05 = max 95% credit) instead of the
+    static 0.15 - and the breakdown keeps pricing the FULL prefill (the
+    0.4.3 watchdog invariant: br.prefill is what the TTFT deadline faces)."""
+    st = _loaded(mk_state("a", seed_prefill_tps=1000, seed_decode_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    _feed_cache_evidence(r, "a", 20, cached=4000)
+    job = mk_job("j", out=10)
+    job.input_tokens = 4000
+    job.session_key = "s1"
+    job.sticky_preferred = "a"
+    br = r._backend_eta(st, job)
+    static_discount = 4.0 * (1 - r.cache_hit_factor)      # 3.4 s
+    # learned: w = 20/28 shrinks the 0.0 EWMA toward 0.15 -> 0.043, floored
+    # at MIN_PREFILL_REMAINDER = 0.05 -> discount 4.0 * 0.95 = 3.8 s
+    assert br.cache_discount == pytest.approx(4.0 * 0.95)
+    assert br.cache_discount > static_discount
+    assert br.prefill == pytest.approx(4.0), "breakdown must keep full prefill"
+
+
+def test_cache_evidence_misses_withhold_credit(tmp_path):
+    """0.5.0 workstream A: confirmed MISS evidence must earn LESS credit
+    than the static inference - the telemetry overrides the guess in both
+    directions. 20 misses (remainder 1.0 each) shrink toward 1.0: the
+    discount collapses but never goes negative, and the total never drops
+    below the undiscounted prefill."""
+    st = _loaded(mk_state("a", seed_prefill_tps=1000, seed_decode_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    _feed_cache_evidence(r, "a", 20, cached=0)
+    job = mk_job("j", out=10)
+    job.input_tokens = 4000
+    job.session_key = "s1"
+    job.sticky_preferred = "a"
+    br = r._backend_eta(st, job)
+    static_discount = 4.0 * (1 - r.cache_hit_factor)      # 3.4 s
+    # learned: w = 20/28 of remainder 1.0 + 8/28 of 0.15 -> 0.757
+    assert br.cache_discount == pytest.approx(4.0 * (1 - 0.757142857),
+                                              abs=0.01)
+    assert br.cache_discount < static_discount
+    assert br.cache_discount >= 0.0
+    assert br.prefill == pytest.approx(4.0)
+
+
+def test_cache_evidence_non_sticky_gets_no_discount(tmp_path):
+    """0.5.0 workstream A: stickiness is still the TRIGGER - evidence about
+    a backend earns credit only for a request the router actually expects
+    to repeat on that box. A session request landing elsewhere (or not
+    sticky-preferred) prices the full prefill no matter what the telemetry
+    says about the other backend."""
+    st = _loaded(mk_state("a", seed_prefill_tps=1000, seed_decode_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    _feed_cache_evidence(r, "a", 20, cached=4000)
+    job = mk_job("j", out=10)
+    job.input_tokens = 4000
+    job.session_key = "s1"                                # session, but...
+    br = r._backend_eta(st, job)                          # ...not sticky to a
+    assert br.cache_discount == 0.0                       # -> no credit
+    job.sticky_preferred = "other-box"                    # sticky elsewhere
+    br2 = r._backend_eta(st, job)
+    assert br2.cache_discount == 0.0
+
+
 async def test_sticky_ttft_faces_full_prefill_even_on_assumed_hit(tmp_path):
     """Regression (0.4.3 sticky stall): the sticky cache discount is a
     routing optimisation, NOT a promise. The engine may have evicted the

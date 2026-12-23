@@ -53,6 +53,24 @@ class BackendStats:
                                    # the bound - or, with nothing learned
                                    # yet, seeds the censored bound; any
                                    # completion resets)
+    # NOTE: fields appended after this point must stay last (positional SELECT)
+    n_cache_obs: int = 0           # completed requests whose engine REPORTED
+                                   # prompt-cache state (usage.
+                                   # prompt_tokens_details.cached_tokens) -
+                                   # the cache-evidence denominator. Unreported
+                                   # (None) is unknown, never evidence.
+    n_cache_hits: int = 0          # of the evidenced requests, confirmed hits
+                                   # (cached > 0): the engine's own signal
+    cache_remainder: float = 0.0   # EWMA of the uncached fraction
+                                   # (prompt - cached) / prompt over evidenced
+                                   # requests: 1.0 = every evidenced request
+                                   # missed, ~0 = full prefix reuse. The
+                                   # learned basis of the router's sticky
+                                   # prefill credit (0.5.0 workstream A).
+    cache_obs_at: float = 0.0      # wall-clock of the latest evidenced
+                                   # request: staleness gate - evidence older
+                                   # than CACHE_MAX_AGE_S must not bias the
+                                   # router's credit forever
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -110,6 +128,29 @@ MIN_PREFILL_SAMPLE_TOKENS = 128
 MIN_TOKEN_RATIO = 0.25
 MAX_TOKEN_RATIO = 8.0
 
+# Cache-evidence model (0.5.0 workstream A). The router's sticky prefill
+# credit used to be a static inference (cache_hit_factor: assume ~85%
+# prefix reuse on every session repeat, whatever the engine actually
+# did). The engine's own report (usage.prompt_tokens_details.cached_tokens)
+# is the trustworthy signal; these constants govern how fast telemetry
+# may override the inference:
+#   - CACHE_MIN_OBS: evidenced requests before the learned value is used
+#     at all (below it: static inference stands - safe cold start);
+#   - CACHE_SHRINK_K: shrinkage strength - the learned remainder carries
+#     weight w = n / (n + K) against the static prior, so thin evidence
+#     mostly keeps the inference and thick evidence converges to the
+#     telemetry;
+#   - CACHE_MAX_AGE_S: evidence older than this is stale - a box whose
+#     cache reporting stopped (or whose workload regime changed) must not
+#     keep its old credit forever;
+#   - MIN_PREFILL_REMAINDER: the discount cap - however much reuse the
+#     telemetry shows, at least this fraction of the prefill is always
+#     priced (no request is ever "free").
+CACHE_MIN_OBS = 5
+CACHE_SHRINK_K = 8.0
+CACHE_MAX_AGE_S = 6 * 3600.0
+MIN_PREFILL_REMAINDER = 0.05
+
 
 class Learner:
     def __init__(self, db_path: str, alpha: float = 0.2):
@@ -138,7 +179,11 @@ class Learner:
                             "n_len_obs INTEGER DEFAULT 0, "
                             "token_ratio REAL DEFAULT 1.0, "
                             "n_ratio_obs INTEGER DEFAULT 0, "
-                            "kill_streak INTEGER DEFAULT 0)")
+                            "kill_streak INTEGER DEFAULT 0, "
+                            "n_cache_obs INTEGER DEFAULT 0, "
+                            "n_cache_hits INTEGER DEFAULT 0, "
+                            "cache_remainder REAL DEFAULT 0, "
+                            "cache_obs_at REAL DEFAULT 0)")
             # migration: databases written before gen_mean existed keep every
             # learned value; the new column is backfilled from the visible-output
             # mean (a lower bound - total generated >= visible - so ETAs stay sane
@@ -193,6 +238,24 @@ class Learner:
             if "kill_streak" not in cols:
                 self.db.execute("ALTER TABLE stats ADD COLUMN "
                                 "kill_streak INTEGER DEFAULT 0")
+            # migration: 0.5.0 cache-evidence columns (workstream A). Legacy
+            # rows carry no evidence: n_cache_obs = 0 keeps the router on the
+            # static stickiness inference until real engine telemetry
+            # arrives, and cache_remainder = 0 is never read at that point
+            # (Learner.cache_remainder gates on n_cache_obs). ALTER ADD
+            # COLUMN with DEFAULT backfills existing rows; no UPDATE needed.
+            if "n_cache_obs" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_cache_obs INTEGER DEFAULT 0")
+            if "n_cache_hits" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_cache_hits INTEGER DEFAULT 0")
+            if "cache_remainder" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "cache_remainder REAL DEFAULT 0")
+            if "cache_obs_at" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "cache_obs_at REAL DEFAULT 0")
             self.db.execute("COMMIT")
         except BaseException:
             try:
@@ -207,7 +270,9 @@ class Learner:
                                    "out_mean, out_var, n, last_seen, total_requests, "
                                    "total_tokens_out, n_cold_obs, gen_mean, "
                                    "n_decode_obs, n_prefill_obs, n_len_obs, "
-                                   "token_ratio, n_ratio_obs, kill_streak FROM stats"):
+                                   "token_ratio, n_ratio_obs, kill_streak, "
+                                   "n_cache_obs, n_cache_hits, cache_remainder, "
+                                   "cache_obs_at FROM stats"):
             # NULL columns (hand-edited rows, partially migrated files) become
             # the dataclass defaults - not None. A single None left in the
             # stats crashes every later EWMA with TypeError and takes each
@@ -287,6 +352,26 @@ class Learner:
                     st.prefill_tps = self._ewma(st.prefill_tps, rate,
                                                 st.n_prefill_obs, seed_prefill_tps)
                     st.n_prefill_obs += 1
+        # Cache-evidence tracking (0.5.0 workstream A): the engine's own
+        # report is the only trustworthy cache signal - stickiness is an
+        # inference. Every COMPLETED evidenced request updates the
+        # uncached-fraction EWMA: a miss (cached=0) is real evidence of
+        # remainder 1.0, a hit pulls it toward the observed reuse, and
+        # UNKNOWN (cached=None) updates NOTHING - unknown is not a hit.
+        # Pure prompt-side accounting: no reasoning tokens, no decode
+        # duration, no wall-clock timing enters the ratio. Cancelled,
+        # failed and malformed requests never reach here (the proxy only
+        # records completed, well-formed bodies).
+        if cached_tokens is not None and prompt_tokens > 0:
+            cached = min(max(cached_tokens, 0), prompt_tokens)   # engine quirk:
+            st.cache_remainder = self._ewma(                     # cached may
+                st.cache_remainder,                              # exceed the
+                (prompt_tokens - cached) / prompt_tokens,        # reported
+                st.n_cache_obs)                                  # prompt
+            st.n_cache_obs += 1
+            if cached > 0:
+                st.n_cache_hits += 1
+            st.cache_obs_at = time.time()
         if prompt_ratio is not None and MIN_TOKEN_RATIO <= prompt_ratio <= MAX_TOKEN_RATIO:
             # per-metric counter: out-of-range junk keeps the slot free
             st.token_ratio = self._ewma(st.token_ratio, prompt_ratio,
@@ -403,6 +488,31 @@ class Learner:
         st.n_cold_obs += 1
         self._persist(backend_id)
 
+    def cache_remainder(self, backend_id: str, *, prior: float,
+                        now: float | None = None) -> float | None:
+        """Expected fraction of prefill work a STICKY repeat request still
+        pays on this backend, from engine-reported cache evidence only.
+
+        None = no usable evidence (never evidenced, below the confidence
+        threshold, or stale): the caller keeps its static stickiness
+        inference. Otherwise the learned uncached-fraction EWMA shrunk
+        toward `prior` (the static inference) by the evidence weight
+        w = n / (n + CACHE_SHRINK_K) - thin evidence mostly keeps the
+        inference, thick evidence converges to the telemetry - and floored
+        at MIN_PREFILL_REMAINDER so no amount of observed reuse credits
+        the prefill away entirely. Stale evidence (older than
+        CACHE_MAX_AGE_S, or never timestamped) is dropped: last week's
+        cache behaviour must not bias credit forever."""
+        st = self._cache.get(backend_id)
+        if st is None or st.n_cache_obs < CACHE_MIN_OBS:
+            return None
+        now = time.time() if now is None else now
+        if st.cache_obs_at <= 0.0 or now - st.cache_obs_at > CACHE_MAX_AGE_S:
+            return None
+        w = st.n_cache_obs / (st.n_cache_obs + CACHE_SHRINK_K)
+        r = w * st.cache_remainder + (1.0 - w) * prior
+        return max(r, MIN_PREFILL_REMAINDER)
+
     def reset(self, backend_id: str) -> bool:
         """Forget everything learned about one backend (cache + DB row).
         Config seeds take over again: the next observation sets estimates
@@ -423,14 +533,19 @@ class Learner:
 
     def _persist(self, backend_id: str) -> None:
         st = self.get(backend_id)
+        # placeholder count and value order MUST match the CREATE-TABLE
+        # column order (positional INSERT OR REPLACE); the 0.5.0 cache
+        # columns were appended last there too.
         self.db.execute(
-            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
              st.out_tokens_mean, st.out_tokens_var, st.n_samples,
              st.total_requests, st.total_tokens_out, st.last_seen,
              st.n_cold_obs, st.gen_tokens_mean, st.n_decode_obs,
              st.n_prefill_obs, st.n_len_obs, st.token_ratio,
-             st.n_ratio_obs, st.kill_streak))
+             st.n_ratio_obs, st.kill_streak,
+             st.n_cache_obs, st.n_cache_hits, st.cache_remainder,
+             st.cache_obs_at))
         self.db.commit()
 
     def snapshot(self) -> dict[str, dict]:
@@ -442,7 +557,16 @@ class Learner:
                       "token_ratio": round(s.token_ratio, 2),
                       "kill_streak": s.kill_streak,
                       "n_samples": s.n_samples,
-                      "total_requests": s.total_requests}
+                      "total_requests": s.total_requests,
+                      # cache-evidence diagnostics (0.5.0): hit probability
+                      # with its evidence count (confidence), and the learned
+                      # uncached fraction the router's sticky credit shrinks
+                      # from. None while no engine has reported cache state.
+                      "n_cache_obs": s.n_cache_obs,
+                      "cache_hit_rate": (round(s.n_cache_hits / s.n_cache_obs, 2)
+                                         if s.n_cache_obs else None),
+                      "cache_remainder": (round(s.cache_remainder, 3)
+                                          if s.n_cache_obs else None)}
                 for bid, s in self._cache.items()}
 
     def close(self) -> None:

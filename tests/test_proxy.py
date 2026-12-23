@@ -976,6 +976,58 @@ async def test_cached_repeat_excluded_from_prefill_learning(fake_launcher,
     assert seen.get("cached_tokens") == 3, "cached_tokens must reach the learner"
     # 3 of 3 prompt tokens cached: the sample taught nothing about speed
     assert proxy.learner.get("a").prefill_tps == 0.0
+    # 0.5.0 workstream A: the same report lands as cache EVIDENCE (hit,
+    # remainder 0/3) - prefill exclusion and evidence are one signal
+    st = proxy.learner.get("a")
+    assert st.n_cache_obs == 1 and st.n_cache_hits == 1
+    assert st.cache_remainder == pytest.approx(0.0)
+    await proxy.aclose()
+
+
+async def test_stream_cache_evidence_updates_learner(fake_launcher, tmp_path,
+                                                     http_client):
+    """0.5.0 workstream A (wire path): the stream path feeds the evidence
+    model too - the engine's in-stream usage report (usage_in_stream lever)
+    travels through gen()'s completion accounting into the learner's cache
+    fields, not just into the spy-level kwargs."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    await a.lever(http_client, cached_tokens=2, usage_in_stream=True)
+    res = await proxy.chat(chat_body(stream=True), {})    # "say hi please"
+    assert res.status_code == 200
+    await collect(res.stream)
+    st = proxy.learner.get("a")
+    # 3 prompt tokens, 2 served from cache: one confirmed hit, remainder
+    # 1/3 - first evidence sets the EWMA outright
+    assert st.n_cache_obs == 1 and st.n_cache_hits == 1
+    assert st.cache_remainder == pytest.approx(1 / 3)
+    assert st.cache_obs_at > 0.0
+    await proxy.aclose()
+
+
+async def test_cancelled_stream_leaves_no_cache_evidence(fake_launcher,
+                                                         tmp_path,
+                                                         http_client):
+    """0.5.0 workstream A: only COMPLETED requests carry evidence. A client
+    abandon mid-stream (the engine may have been mid-reuse, the report never
+    even arrived) must not teach the router anything - cancelled, failed and
+    malformed traffic is structurally excluded from the evidence model."""
+    a = fake_launcher(decode_tps=20)       # slow: still streaming when we bail
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 20},
+    ])
+    await a.lever(http_client, cached_tokens=3)
+    res = await proxy.chat(chat_body(stream=True, max_tokens=64), {})
+    assert res.status_code == 200
+    await res.stream.__anext__()           # first token relayed
+    await res.stream.aclose()              # client walks away
+    d = proxy.router.decisions[-1]
+    assert d["outcome"] == "cancelled", "test premise: the request was cancelled"
+    st = proxy.learner.get("a")
+    assert st.n_cache_obs == 0 and st.n_cache_hits == 0
+    assert st.cache_obs_at == 0.0
     await proxy.aclose()
 
 

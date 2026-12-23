@@ -11,7 +11,7 @@ import sqlite3
 
 import pytest
 
-from wp.stats import Learner
+from wp.stats import (CACHE_MAX_AGE_S, MIN_PREFILL_REMAINDER, Learner)
 
 
 def test_first_sample_equals_observation(tmp_path):
@@ -640,6 +640,159 @@ def test_prefill_learning_is_backend_isolated(tmp_path):
     assert l.get("b").prefill_tps == 0.0
     assert l.get("b").n_prefill_obs == 0
     l.close()
+
+
+# ---------- 0.5.0 workstream A: engine-reported cache evidence ----------
+
+def test_cache_evidence_hit_miss_unknown(tmp_path):
+    """The engine's cache report is the only trustworthy cache signal, and
+    the three states must stay distinct: cached>0 = confirmed hit, cached=0
+    = confirmed miss (real evidence of remainder 1.0), cached=None =
+    UNKNOWN - updates nothing, because unknown is not a hit."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # unknown: the engine reports no cache state at all
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32)
+    st = l.get("b")
+    assert st.n_cache_obs == 0 and st.n_cache_hits == 0
+    assert st.cache_remainder == 0.0 and st.cache_obs_at == 0.0
+    # confirmed miss: the engine reported 0 of 1000 cached
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32, cached_tokens=0)
+    st = l.get("b")
+    assert st.n_cache_obs == 1 and st.n_cache_hits == 0
+    assert st.cache_remainder == pytest.approx(1.0)   # first obs sets outright
+    assert st.cache_obs_at > 0.0
+    # confirmed hit: 800 of 1000 served from cache -> remainder 0.2
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, cached_tokens=800)
+    st = l.get("b")
+    assert st.n_cache_obs == 2 and st.n_cache_hits == 1
+    assert st.cache_remainder == pytest.approx(0.8 * 1.0 + 0.2 * 0.2)
+    l.close()
+
+
+def test_cache_remainder_shrinkage_threshold_and_floor(tmp_path):
+    """Confidence gating with shrinkage: below CACHE_MIN_OBS evidenced
+    requests the learned value is not used at all (None -> the router keeps
+    its static inference); above it the EWMA carries weight
+    w = n/(n+CACHE_SHRINK_K) against the prior, and MIN_PREFILL_REMAINDER
+    caps the discount no matter how much reuse the telemetry shows."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # four full hits: below the threshold the learned value stays unused
+    for _ in range(4):
+        l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                         prefill_s=0.02, decode_s=0.32, cached_tokens=1000)
+    assert l.cache_remainder("b", prior=0.15) is None
+    assert l.get("b").n_cache_obs == 4
+    # the fifth crosses it: the EWMA is 0.0 (every obs a full hit), shrunk
+    # toward the static prior by w = 5/13
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.02, decode_s=0.32, cached_tokens=1000)
+    assert l.get("b").cache_remainder == pytest.approx(0.0)
+    r = l.cache_remainder("b", prior=0.15)
+    assert r == pytest.approx((5 / 13) * 0.0 + (8 / 13) * 0.15)
+    # the floor binds when the prior itself is aggressive: max 95% credit
+    assert l.cache_remainder("b", prior=0.0) == pytest.approx(MIN_PREFILL_REMAINDER)
+    # a mixed workload lands between: 6 misses (remainder 1.0 each) then
+    # 4 hits at 90% reuse (remainder 0.1 each). EWMA: 1.0 held by the
+    # misses, then 4 steps of 0.8x + 0.2*0.1 -> 0.46864 at n=10.
+    l2 = Learner(str(tmp_path / "m.sqlite"))
+    for _ in range(6):
+        l2.record_request("m", prompt_tokens=1000, output_tokens=32,
+                          prefill_s=0.5, decode_s=0.32, cached_tokens=0)
+    for _ in range(4):
+        l2.record_request("m", prompt_tokens=1000, output_tokens=32,
+                          prefill_s=0.05, decode_s=0.32, cached_tokens=900)
+    assert l2.get("m").cache_remainder == pytest.approx(0.46864)
+    r = l2.cache_remainder("m", prior=0.15)
+    assert r == pytest.approx((10 * 0.46864 + 8 * 0.15) / 18)
+    # a backend that mostly misses gets LESS credit than the static
+    # inference assumed - the telemetry overrides the guess in both
+    # directions, it does not just polish it
+    assert r > 0.15
+    l.close()
+    l2.close()
+
+
+def test_cache_remainder_stale_evidence_dropped(tmp_path):
+    """Evidence older than CACHE_MAX_AGE_S must not bias credit forever: a
+    box whose cache reporting stopped (or whose workload regime changed)
+    falls back to the caller's static inference (None), and a legacy row
+    migrated without a timestamp never claims evidence either. Fixed
+    timestamps keep the test deterministic - no wall-clock dependence."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    for _ in range(6):
+        l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                         prefill_s=0.02, decode_s=0.32, cached_tokens=1000)
+    st = l.get("b")
+    assert l.cache_remainder("b", prior=0.15) is not None
+    st.cache_obs_at = 1_000_000.0
+    assert l.cache_remainder("b", prior=0.15,
+                             now=1_000_000.0 + CACHE_MAX_AGE_S) is not None
+    assert l.cache_remainder("b", prior=0.15,
+                             now=1_000_000.0 + CACHE_MAX_AGE_S + 1) is None
+    st.cache_obs_at = 0.0                       # never timestamped
+    assert l.cache_remainder("b", prior=0.15, now=1_000_000.0) is None
+    l.close()
+
+
+def test_cache_evidence_backend_isolated(tmp_path):
+    """0.5.0 workstream A: evidence never crosses backends - and querying
+    an unknown backend creates no row (the query must not materialize
+    stats)."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("a", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32, cached_tokens=0)     # miss on a
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=500)  # half hit on b
+    assert l.get("a").n_cache_obs == 1 and l.get("a").n_cache_hits == 0
+    assert l.get("a").cache_remainder == pytest.approx(1.0)
+    assert l.get("b").n_cache_obs == 1 and l.get("b").n_cache_hits == 1
+    assert l.get("b").cache_remainder == pytest.approx(0.5)
+    assert l.cache_remainder("nobody", prior=0.15) is None
+    assert "nobody" not in l.snapshot()
+    l.close()
+
+
+def test_cache_evidence_malformed_clamped(tmp_path):
+    """Junk cache reports must not produce absurd remainders: cached above
+    the reported prompt clamps to a full hit; a negative report (the
+    proxy's parser rejects it, the learner clamps defensively) reads as a
+    miss; a zero prompt carries no evidence (the ratio is undefined)."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=500)
+    st = l.get("b")
+    assert st.n_cache_obs == 1 and st.n_cache_hits == 1
+    assert st.cache_remainder == pytest.approx(0.0)
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=-7)
+    assert st.n_cache_obs == 2 and st.n_cache_hits == 1     # clamped to 0: miss
+    assert st.cache_remainder == pytest.approx(0.8 * 0.0 + 0.2 * 1.0)
+    l.record_request("b", prompt_tokens=0, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=0)
+    assert st.n_cache_obs == 2                              # no evidence
+    l.close()
+
+
+def test_cache_evidence_persists_restart(tmp_path):
+    """The cache-evidence state survives a restart like every other learned
+    value - and a below-threshold backend is still None after reload."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32, cached_tokens=0)
+    l.record_request("b", prompt_tokens=1000, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, cached_tokens=800)
+    l.close()
+    l2 = Learner(p)
+    st = l2.get("b")
+    assert st.n_cache_obs == 2 and st.n_cache_hits == 1
+    assert st.cache_remainder == pytest.approx(0.8 * 1.0 + 0.2 * 0.2)
+    assert st.cache_obs_at > 0.0
+    assert l2.cache_remainder("b", prior=0.15) is None   # below threshold
+    l2.close()
 
 
 def test_length_floor_holds_the_first_observation_slot(tmp_path):
