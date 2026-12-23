@@ -15,6 +15,7 @@
     --accent: #60a5fa; --green: #4ade80; --amber: #fbbf24;
     --red: #f87171; --gray: #7d8590;
     --radius: 8px; --radius-sm: 6px;
+    --shadow: 0 6px 20px rgba(0, 0, 0, .28);
     --mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
     --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   }
@@ -33,6 +34,16 @@
            backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
   .brand { font-size: 17px; font-weight: 700; letter-spacing: .3px; padding: 13px 0; }
   #versionline { font: 12.5px var(--mono); color: var(--muted); white-space: nowrap; }
+  /* the version line and the footer credit are links to the project on
+     GitHub; keep their existing colours in every link state - no blue/purple
+     on click or visited, no underline */
+  #versionline a, #versionline a:link, #versionline a:visited,
+  #versionline a:hover, #versionline a:active { color: var(--muted); text-decoration: none; }
+  #credits { padding: 26px 22px 34px; text-align: center; color: var(--faint);
+             font-size: 12px; letter-spacing: .02em; }
+  #credits .cred { color: var(--muted); }
+  #credits a, #credits a:link, #credits a:visited,
+  #credits a:hover, #credits a:active { color: var(--faint); text-decoration: none; }
   nav#tabs { display: flex; gap: 4px; overflow-x: auto; }
   nav#tabs button { background: none; border: none; border-bottom: 2px solid transparent;
            color: var(--muted); font-size: 14px; padding: 16px 12px 14px; cursor: pointer;
@@ -69,7 +80,16 @@
           color: var(--muted); border-bottom: 1px solid var(--border);
           margin-bottom: 4px; }
 
-  main { max-width: 1680px; margin: 0 auto; padding: 20px 22px 70px; }
+  main { max-width: 1680px; margin: 0 auto; padding: 20px 22px 26px; }
+
+  /* ---------- hover tooltips (data-tip) ---------- */
+  #tip { position: fixed; z-index: 60; display: none; max-width: 340px;
+         background: var(--raised); color: var(--text);
+         border: 1px solid var(--border2); border-radius: var(--radius-sm);
+         padding: 8px 11px; font-size: 12px; line-height: 1.5;
+         box-shadow: var(--shadow); pointer-events: none; }
+  [data-tip] { cursor: help; }
+  a[data-tip], button[data-tip] { cursor: pointer; }
   section.tab { display: none; }
   section.tab.active { display: block; }
   h2 { font-size: 16px; font-weight: 600; margin: 26px 0 12px; }
@@ -300,7 +320,7 @@
 
   @media (max-width: 760px) {
     header { padding: 0 14px; }
-    main { padding: 14px 12px 60px; }
+    main { padding: 14px 12px 18px; }
     .kpis { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
     th, td { padding: 7px 10px; }
   }
@@ -314,7 +334,7 @@
 
 <header>
   <div class="brand">Waypoint</div>
-  <div id="versionline">v— · …</div>
+  <div id="versionline"><a id="versionlink" href="https://github.com/id0ntplaygam3s/waypoint" target="_blank" rel="noopener" data-tip="The Waypoint version running. After updating the image/container this should match the new tag. Clicking it opens the project on GitHub.">v—</a> · <span id="queuestate">…</span></div>
   <nav id="tabs" role="tablist" aria-label="Dashboard sections">
     <button role="tab" data-tab="overview">Overview</button>
     <button role="tab" data-tab="routing">Routing</button>
@@ -346,7 +366,7 @@
     <h2>Recent events</h2>
     <div class="tablewrap tall" id="events-wrap">
       <table>
-        <thead><tr><th>When</th><th>Backend</th><th>Event</th></tr></thead>
+        <thead><tr><th>When</th><th>Backend</th><th data-tip="Operational events as they happen: backend state changes (sleep/wake, offline/online, enable/disable) plus config and stats changes.">Event</th></tr></thead>
         <tbody id="events-body"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
@@ -371,13 +391,13 @@
     <div class="tablewrap tall" id="routing-wrap">
       <table>
         <thead><tr>
-          <th class="sortable" data-sort="ts">When <span class="sarrow"></span></th>
+          <th class="sortable" data-sort="ts" data-tip="When the request reached the router. Hover a row for the exact timestamp.">When <span class="sarrow"></span></th>
           <th class="sortable" data-sort="backend">Backend <span class="sarrow"></span></th>
-          <th class="sortable num" data-sort="waited">Waited in queue <span class="sarrow"></span></th>
-          <th class="sortable num" data-sort="eta">Predicted run <span class="sarrow"></span></th>
-          <th class="sortable num" data-sort="actual">Actual run <span class="sarrow"></span></th>
+          <th class="sortable num" data-sort="waited" data-tip="How long the request sat in Waypoint's queue before a backend was picked — 0 means a backend was ready immediately.">Waited in queue <span class="sarrow"></span></th>
+          <th class="sortable num" data-sort="eta" data-tip="The end-to-end time Waypoint predicted at decision time: queue wait + cold load + prefill + generation. Click the row for the full breakdown.">Predicted run <span class="sarrow"></span></th>
+          <th class="sortable num" data-sort="actual" data-tip="Measured end-to-end: dispatch to last token. '—' while the request is still running.">Actual run <span class="sarrow"></span></th>
           <th>Model</th>
-          <th class="sortable" data-sort="result">Result <span class="sarrow"></span></th>
+          <th class="sortable" data-sort="result" data-tip="How the request ended. An amber badge means the actual run was more than 20% off the prediction — measured against 'Predicted run': ▲ slower, ▼ faster. Hover a badge for the exact numbers.">Result <span class="sarrow"></span></th>
         </tr></thead>
         <tbody id="routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
       </table>
@@ -394,8 +414,11 @@
       <div class="tablewrap" id="backends-wrap">
         <table>
           <thead><tr>
-            <th>ID / name</th><th>Base URL / model</th><th>State</th>
-            <th class="num">Active</th><th class="num">Failures</th><th class="num">Slots</th><th></th>
+            <th>ID / name</th><th>Base URL / model</th>
+            <th data-tip="Live state from health probes: online_loaded routes traffic, online_idle sleeps and wakes on demand, offline = not answering /health.">State</th>
+            <th class="num" data-tip="Requests in flight on this box right now.">Active</th>
+            <th class="num" data-tip="Consecutive /health probe failures — Waypoint stops routing to a backend after a few.">Failures</th>
+            <th class="num" data-tip="Concurrent requests this machine handles. Auto follows the engine's report; a manual value wins.">Slots</th><th></th>
           </tr></thead>
           <tbody id="backends-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
         </table>
@@ -414,9 +437,13 @@
       <div class="tablewrap" id="learned-wrap">
         <table>
           <thead><tr>
-            <th>Backend</th><th class="num">Decode tok/s</th><th class="num">Prefill tok/s</th>
-            <th class="num">Cold load</th><th class="num">Avg output tokens</th>
-            <th class="num">Cache miss</th><th class="num">Samples</th>
+            <th>Backend</th>
+            <th class="num" data-tip="Steady-state generation speed learned from real traffic — the config seed stands in until samples arrive.">Decode tok/s</th>
+            <th class="num" data-tip="Prompt-processing speed learned from real traffic.">Prefill tok/s</th>
+            <th class="num" data-tip="Learned time to load the model from cold. Stays at the seed until a cold request has actually been observed.">Cold load</th>
+            <th class="num" data-tip="Average output length learned from traffic — used to predict generation time. 'ETA length' underneath is the robust median the router actually prices at.">Avg output tokens</th>
+            <th class="num" data-tip="Fraction of recent completed requests whose engine reported no prompt-cache hit. Fewer than 5 observations is weak evidence — the sticky-session credit is still mostly the static assumption.">Cache miss</th>
+            <th class="num" data-tip="Requests contributing to these estimates — the dots show confidence.">Samples</th>
           </tr></thead>
           <tbody id="learned-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
         </table>
@@ -481,6 +508,7 @@
     </div>
   </section>
 </main>
+<footer id="credits"><a href="https://github.com/id0ntplaygam3s/waypoint" target="_blank" rel="noopener">waypoint · built by <span class="cred">id0ntplaygam3s</span></a></footer>
 
 <div id="overlay"><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
 <div id="toast" role="status"></div>
@@ -675,8 +703,8 @@ function renderChrome() {
   // version + queue state
   const v = status ? "v" + status.version : "v—";
   const q = view ? view.queued : null;
-  $("versionline").textContent =
-    v + " · " + (q == null ? "…" : q ? q + " queued" : "queue empty");
+  $("versionlink").textContent = v;
+  $("queuestate").textContent = q == null ? "…" : q ? q + " queued" : "queue empty";
   // user menu: sign-out only with a session, sign-in only without one;
   // in open mode the button opens the menu (sign-in stays available)
   const ub = $("userbtn");
@@ -745,6 +773,7 @@ function renderActive(keepScroll) {
     case "learned": renderLearned(keepScroll); break;
     case "settings": renderSettings(keepScroll); break;
   }
+  pruneTip();   // tables/cards rebuild every tick; drop stale tooltips
 }
 
 // sign-in prompt shown inside admin tabs for visitors
@@ -915,6 +944,40 @@ function closeModal() { $("overlay").classList.remove("open"); }
 $("overlay").addEventListener("click", e => { if (e.target === $("overlay")) closeModal(); });
 
 let toastTimer = null;
+// ---------- hover tooltips: any element carrying data-tip ----------
+const tipEl = document.createElement("div");
+tipEl.id = "tip";
+document.body.appendChild(tipEl);
+let tipTarget = null;
+function showTip(t) {
+  const txt = t.getAttribute("data-tip");
+  if (!txt) return;
+  tipTarget = t;
+  tipEl.textContent = txt;
+  tipEl.style.display = "block";
+  const r = t.getBoundingClientRect(), tr = tipEl.getBoundingClientRect();
+  let x = r.left + r.width / 2 - tr.width / 2;
+  x = Math.max(8, Math.min(x, innerWidth - tr.width - 8));
+  let y = r.top - tr.height - 8;
+  if (y < 8) y = Math.min(r.bottom + 8, innerHeight - tr.height - 8);   // flip below
+  tipEl.style.left = x + "px";
+  tipEl.style.top = y + "px";
+}
+function hideTip() { tipTarget = null; tipEl.style.display = "none"; }
+function pruneTip() { if (tipTarget && !document.contains(tipTarget)) hideTip(); }
+document.addEventListener("mouseover", e => {
+  const t = e.target.closest && e.target.closest("[data-tip]");
+  if (t) { if (t !== tipTarget) showTip(t); }
+  else if (tipTarget) hideTip();
+});
+document.addEventListener("focusin", e => {
+  const t = e.target.closest && e.target.closest("[data-tip]");
+  if (t) showTip(t);
+});
+document.addEventListener("focusout", hideTip);
+addEventListener("scroll", hideTip, true);
+addEventListener("resize", hideTip);
+
 function toast(msg, bad) {
   const t = $("toast");
   t.textContent = msg;
@@ -963,26 +1026,34 @@ function renderKpis() {
   const etaSub = eta == null ? "no completed runs yet"
     : eta <= 1.2 ? "ETA accurate" : "runs slower than predicted";
   const tiles = [
-    ["Requests / min", fmt1(k.requests_per_min), `${w} · ${k.requests ?? 0} requests`],
-    ["P50 actual", k.p50_s == null ? "—" : fmtS(k.p50_s), w + " · completed runs"],
-    ["P95 actual", k.p95_s == null ? "—" : fmtS(k.p95_s), w + " · completed runs"],
-    ["Tokens / s", fmt1(k.tokens_per_s), w + " · output speed"],
+    ["Requests / min", fmt1(k.requests_per_min), `${w} · ${k.requests ?? 0} requests`, "",
+      "Requests per minute over the last 5 minutes — how fast work is arriving at the router."],
+    ["P50 actual", k.p50_s == null ? "—" : fmtS(k.p50_s), w + " · completed runs", "",
+      "Median end-to-end time of completed requests in the window — half finished faster, half slower."],
+    ["P95 actual", k.p95_s == null ? "—" : fmtS(k.p95_s), w + " · completed runs", "",
+      "95th-percentile end-to-end time — the slow tail completed requests hit."],
+    ["Tokens / s", fmt1(k.tokens_per_s), w + " · output speed", "",
+      "Average output generation speed (tokens per second) across completed requests in the window."],
     ["Actual ÷ ETA", eta == null ? "—" : eta.toFixed(2) + "×", etaSub,
-      eta != null && eta > 1.2 ? "warn" : ""],
+      eta != null && eta > 1.2 ? "warn" : "",
+      "Actual time divided by predicted ETA over completed runs in the window. 1.00× = predictions spot on; above 1.20× (amber) = runs finish slower than predicted."],
     ["Cache hit", k.cache_hit_pct == null ? "—" : k.cache_hit_pct + "%",
-      k.cache_hit_pct == null ? "engine hasn't reported cache" : w + " · reporting engines"],
+      k.cache_hit_pct == null ? "engine hasn't reported cache" : w + " · reporting engines", "",
+      "Share of recent completed requests whose engine reported a prompt-cache hit — the sticky-session prefill credit shrinks from this evidence."],
     ["Queue", String(k.queue ? k.queue.waiting : 0),
       k.queue && k.queue.avg_wait_s != null
         ? `avg wait ${fmtS(k.queue.avg_wait_s)} · max ${fmtS(k.queue.max_wait_s)}`
-        : "no waits recorded"],
+        : "no waits recorded", "",
+      "Requests waiting for a free slot right now, plus the wait times recorded in the window."],
     ["Errors", k.error_pct == null ? "—" : k.error_pct + "%",
       `${k.errors ?? 0} of ${k.requests ?? 0} failed · ${w}`,
-      k.errors > 0 ? "bad" : ""],
+      k.errors > 0 ? "bad" : "",
+      "Share of requests in the window that failed — engine errors, timeouts or queue sheds."],
   ];
-  $("kpis").innerHTML = tiles.map(([l, v, s, cls]) =>
-    `<div class="kpi"><div class="k-l">${esc(l)}</div>
+  $("kpis").innerHTML = tiles.map(([l, v, s, cls, tip]) =>
+    `<div class="kpi" data-tip="${esc(tip)}"><div class="k-l">${esc(l)}</div>
      <div class="k-v ${cls || ""}">${esc(v)}</div>
-     <div class="k-s" title="${esc(s)}">${esc(s)}</div></div>`).join("");
+     <div class="k-s">${esc(s)}</div></div>`).join("");
 }
 
 function sparkSvg(pts) {
@@ -1017,21 +1088,27 @@ function renderCards(keepScroll) {
     const decode = learned.decode_tps;
     const cold = learned.cold_load_s;
     const facts = [
-      ["Slots", `${s.active ?? 0}/${s.slots ?? eff.slots ?? b.slots ?? "?"}`],
-      ["Decode", decode ? fmt1(decode) + " t/s" : "—"],
-      ["Latency", s.latency_ms ? fmtNum(s.latency_ms) + " ms" : "—"],
-      ["GPU temp", (s.temp_c ?? b.temp_c) != null ? fmt1(s.temp_c ?? b.temp_c) + " °C" : "—"],
-      ["Util VRAM", "—"],
-      ["Cold load", cold ? fmtS(cold) : "—"],
-      ["Last request", s.last_busy_s != null ? agoDur(s.last_busy_s) : "never"],
+      ["Slots", `${s.active ?? 0}/${s.slots ?? eff.slots ?? b.slots ?? "?"}`,
+        "Requests in flight / total slots. Auto follows the engine's report; a manual value wins."],
+      ["Decode", decode ? fmt1(decode) + " t/s" : "—",
+        "Learned steady-state generation speed — the config seed stands in until samples arrive."],
+      ["Latency", s.latency_ms ? fmtNum(s.latency_ms) + " ms" : "—",
+        "Probe round-trip latency to the engine's /health."],
+      ["GPU temp", (s.temp_c ?? b.temp_c) != null ? fmt1(s.temp_c ?? b.temp_c) + " °C" : "—",
+        "Engine-reported GPU temperature, when available."],
+      ["Util VRAM", "—", "VRAM utilisation — engines don't report it yet."],
+      ["Cold load", cold ? fmtS(cold) : "—",
+        "Learned time to (re)load the model from cold."],
+      ["Last request", s.last_busy_s != null ? agoDur(s.last_busy_s) : "never",
+        "Time since this box last served a request."],
     ];
     return `<div class="card">
       <div class="top"><div class="name">${esc(b.name || b.id)}</div>${stateChip(b, s)}</div>
-      <div class="reason" title="${esc(reasonLine(b, s))}">${esc(reasonLine(b, s))}</div>
-      <div class="facts">${facts.map(([l, v]) =>
-        `<div class="fact"><span>${esc(l)}</span><b>${esc(v)}</b></div>`).join("")}</div>
+      <div class="reason">${esc(reasonLine(b, s))}</div>
+      <div class="facts">${facts.map(([l, v, t]) =>
+        `<div class="fact"><span data-tip="${esc(t)}">${esc(l)}</span><b>${esc(v)}</b></div>`).join("")}</div>
       ${pts.length >= 2 ? sparkSvg(pts) : ""}
-      <div class="sparkcap">decode tok/s · last hour${pts.length >= 2 ? "" : " · no samples yet"}</div>
+      <div class="sparkcap" data-tip="Decode tok/s per minute over the last hour (60 one-minute buckets) — gaps are minutes without traffic.">decode tok/s · last hour${pts.length >= 2 ? "" : " · no samples yet"}</div>
     </div>`;
   }).join("");
 }
@@ -1062,7 +1139,7 @@ function renderEvents(keepScroll) {
   $("events-body").innerHTML = evs.map(e => {
     const cls = EVENT_CHIP[e.kind] || "c-gray";
     return `<tr>
-      <td class="mono muted" title="${esc(absTime(e.ts))}">${esc(ago(e.ts))}</td>
+      <td class="mono muted" data-tip="${esc(absTime(e.ts))}">${esc(ago(e.ts))}</td>
       <td class="mono">${esc(e.backend || "—")}</td>
       <td><span class="chip ${cls}">${esc(e.kind)}</span> ${esc(eventText(e))}
         ${e.kind === "state" ? `<span class="sub mono">${esc(e.from)} → ${esc(e.to)}</span>` : ""}</td>
@@ -1123,8 +1200,11 @@ function resultCell(r) {
   let badge = "";
   if (r.result === "done" && r.actual != null && r.eta_s) {
     const pct = Math.round(100 * (r.actual - r.eta_s) / r.eta_s);
-    if (pct > 20) badge = ` <span class="chip c-amber" title="actual vs predicted">▲ ${pct}% slower</span>`;
-    else if (pct < -20) badge = ` <span class="chip c-amber" title="actual vs predicted">▼ ${Math.abs(pct)}% faster</span>`;
+    // the badge states its reference: it compares Actual run against the
+    // Predicted run (the decision-time ETA) — never against another request
+    const tip = `completed in ${fmtS(r.actual)} — predicted ${fmtS(r.eta_s)} at decision time: ${Math.abs(pct)}% ${pct < 0 ? "faster" : "slower"} than predicted`;
+    if (pct > 20) badge = ` <span class="chip c-amber" data-tip="${esc(tip)}">▲ ${pct}% slower</span>`;
+    else if (pct < -20) badge = ` <span class="chip c-amber" data-tip="${esc(tip)}">▼ ${Math.abs(pct)}% faster</span>`;
   }
   const cls = r.result === "done" ? "ok"
     : r.result === "error" ? "err-t"
@@ -1177,8 +1257,8 @@ function renderRouting(keepScroll) {
   body.innerHTML = shown.length ? shown.map(r => {
     const sel = r.rid === routing.selRid;
     return `<tr class="clickable ${sel ? "sel" : ""}" tabindex="0" role="button"
-        aria-expanded="${sel}" data-rid="${esc(r.rid)}" title="click for the decision detail">
-      <td class="mono muted" title="${esc(absTime(r.ts))}">${esc(ago(r.ts))}</td>
+        aria-expanded="${sel}" data-rid="${esc(r.rid)}" data-tip="click for the decision detail">
+      <td class="mono muted" data-tip="${esc(absTime(r.ts))}">${esc(ago(r.ts))}</td>
       <td class="mono">${r.backend ? esc(r.backend) : '<span class="muted">—</span>'}</td>
       <td class="mono num">${esc(fmtS(r.waited))}</td>
       <td class="mono num">${r.shed ? '<span class="muted">—</span>' : esc(fmtS(r.eta_s))}</td>
@@ -1237,7 +1317,7 @@ function renderRoutingDetail() {
   const total = segs.reduce((a, [, v]) => a + v, 0);
   const bar = total > 0
     ? `<div class="stackbar">${segs.map(([k, v, c]) =>
-        `<div style="width:${(v / total * 100).toFixed(1)}%;background:${c}" title="${esc(k)} ${esc(fmtS(v))}"></div>`).join("")}</div>`
+        `<div style="width:${(v / total * 100).toFixed(1)}%;background:${c}" data-tip="${esc(k)} ${esc(fmtS(v))}"></div>`).join("")}</div>`
     : "";
   const cap = total > 0
     ? segs.map(([k, v]) => `${k} ${fmtS(v)}`).join(" · ") +
@@ -1263,14 +1343,25 @@ function renderRoutingDetail() {
      comparison data to show. The strategy list in Settings is stored for a future
      comparison pass.</div>`;
 
+  // the routing table's speed badge, spelled out: actual vs the decision-time
+  // prediction (the same two numbers the Predicted/Actual run columns show)
+  let cmpLine = "";
+  if (obs && obs.actual_s != null && d.eta_s) {
+    const cpct = Math.round(100 * (obs.actual_s - d.eta_s) / d.eta_s);
+    cmpLine = `<div class="dline" style="margin-top:6px">Actual ${esc(fmtS(obs.actual_s))} vs predicted ${esc(fmtS(d.eta_s))}` +
+      (Math.abs(cpct) > 20
+        ? ` — ${Math.abs(cpct)}% ${cpct < 0 ? "faster" : "slower"} than predicted`
+        : ` — within ${Math.abs(cpct)}% of predicted`) + `.</div>`;
+  }
+
   box.innerHTML =
     `<div class="dcard">
        <h3 class="mono">${esc(d.rid)}</h3>
        <div class="dsub">Total at decision ≈ ${esc(fmtS(d.eta_s))}${obs && obs.actual_s != null ? ` · actual ${esc(fmtS(obs.actual_s))} (${esc(RESULT_LABEL[obs.kind] || obs.kind)})` : ""}</div>
-       ${bar}<div class="dline">${esc(cap)}</div>
+       ${bar}<div class="dline">${esc(cap)}</div>${cmpLine}
      </div>
      <div class="dcard"><h3>Alternatives</h3>
-       <div class="dsub">predicted total</div>${altHtml}</div>
+       <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>
      <div class="dcard">${shadow}</div>`;
 }
 
@@ -1477,7 +1568,7 @@ async function openBackendForm(bid) {
      <div class="formerr" id="m-err"></div>
      <div class="actions">
        <button class="accent" id="m-save">${b ? "Save" : "Add backend"}</button>
-       <button id="m-resetauto" title="Put every auto-capable field back on auto — the engine's reports fill them in again from the next detection pass." style="display:none">Reset all to auto</button>
+       <button id="m-resetauto" data-tip="Put every auto-capable field back on auto — the engine's reports fill them in again from the next detection pass." style="display:none">Reset all to auto</button>
        <button id="m-cancel">Cancel</button>
      </div>`);
 
@@ -1632,7 +1723,7 @@ function confDots(n) {
   let s = "";
   for (let i = 0; i < 3; i++)
     s += i < filled ? "●" : "○";
-  return `<span class="mono muted" title="${n} samples"> ${s}</span>`;
+  return `<span class="mono muted" data-tip="${n} samples"> ${s}</span>`;
 }
 function seedTag(learned) { return learned ? '<span class="tag">seed</span>' : ""; }
 
@@ -1654,7 +1745,7 @@ function renderLearned(keepScroll) {
       && Math.abs(s.gen_len_median - s.out_tokens_mean) / s.out_tokens_mean > 0.1
       ? `<span class="sub">ETA length ${fmt1(s.gen_len_median)}</span>` : "";
     const cache = s.cache_hit_rate == null
-      ? `<span title="engine hasn't reported cache state">—</span>`
+      ? `<span data-tip="engine hasn't reported cache state">—</span>`
       : Math.round((1 - s.cache_hit_rate) * 100) + "%";
     return `<tr>
       <td class="mono"><b>${esc(b.id)}</b></td>
