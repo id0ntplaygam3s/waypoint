@@ -171,7 +171,16 @@ class Router:
 
         # prefill + cache discount (stickiness)
         prefill_tps = stats.prefill_tps or b.seed_prefill_tps or 1500.0
-        br.prefill = job.input_tokens / prefill_tps
+        # Token-ratio correction (storm fix 3): prefill_tps is learned in
+        # ENGINE tokens (usage.prompt_tokens) while job.input_tokens is the
+        # chars/4 estimate - on structured prompts (JSON tools/args) the
+        # estimate undercounts and the window would be priced on work the
+        # engine never sees, shortening every TTFT deadline. Scale by the
+        # learned ratio. The >0 guard: the SELECT loader turns a NULL column
+        # (hand-edited row) into 0, and a 0 ratio would zero the window and
+        # make every box look instant.
+        ratio = stats.token_ratio if stats.token_ratio > 0 else 1.0
+        br.prefill = job.input_tokens * ratio / prefill_tps
         if job.session_key and job.sticky_preferred == b.id:
             # This box already prefilled this conversation's prefix, so most
             # of the prefill work is skipped: cache_discount is the seconds

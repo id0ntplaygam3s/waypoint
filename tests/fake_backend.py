@@ -42,6 +42,12 @@ Fault levers (for tests, via REST control API on the same port):
                                               prompt_tokens_details.
                                               cached_tokens, clamped to the
                                               prompt size; Strata shape)
+  POST /_lever {"prompt_report_factor": 1.8}
+                                          -> usage.prompt_tokens scaled by
+                                              this factor (structured prompts
+                                              the real tokenizer counts above
+                                              chars/4; feeds token-ratio
+                                              learning)
   POST /_lever {"infinite_usage": true}   -> non-stream usage reports
                                               completion_tokens: Infinity
                                               (Python engines emit the bare
@@ -172,6 +178,11 @@ class FakeEngine:
         # prompt-cache reporting (Strata 0.1.79 wire shape): N prompt tokens
         # served from the engine's prefix cache, reported in usage
         self.cached_tokens = 0
+        # tokenizer-count reporting: usage.prompt_tokens scaled by this factor
+        # (default 1.0 = same chars/4 the proxy estimates with). >1 emulates
+        # structured prompts (JSON tools/args) where the real tokenizer counts
+        # more than chars/4 - the undercount the token-ratio learner fixes.
+        self.prompt_report_factor = 1.0
         # misconfigured-base_url emulation: chat answers with this 3xx +
         # redirect body instead of a completion (audit F6)
         self.redirect_status = 0
@@ -282,7 +293,8 @@ class FakeEngine:
             resp = _chat_completion(
                 body, content_tokens, reasoning=self.reasoning_tokens,
                 exhausted=self.exhausted_by_reasoning,
-                cached=self.cached_tokens)
+                cached=self.cached_tokens,
+                factor=self.prompt_report_factor)
             if self.infinite_usage:
                 # json.dumps writes the bare Infinity literal (allow_nan
                 # default) - exactly what a Python engine bug emits
@@ -347,7 +359,8 @@ class FakeEngine:
                         yield _sse(chunk_id, {}, finish="length")
                         if self.usage_in_stream:
                             yield _usage_sse(chunk_id, body, self.reasoning_tokens,
-                                             0, cached=self.cached_tokens)
+                                             0, cached=self.cached_tokens,
+                                             factor=self.prompt_report_factor)
                         if self.junk_lines:
                             yield 'data: {"truncated": true\n\n'
                         if self.done_marker:
@@ -432,7 +445,8 @@ class FakeEngine:
                     # engines that report usage in-stream send it as a final
                     # chunk with empty choices (OpenAI shape)
                     yield _usage_sse(chunk_id, body, self.reasoning_tokens,
-                                     fin.tokens, cached=self.cached_tokens)
+                                     fin.tokens, cached=self.cached_tokens,
+                                     factor=self.prompt_report_factor)
                 if self.junk_lines:
                     # an incomplete frame right before the terminator
                     yield 'data: {"truncated": true\n\n'
@@ -526,10 +540,10 @@ def _sse(chunk_id: str, delta: dict, role: str | None = None, finish: str | None
 
 
 def _usage_sse(chunk_id: str, body: dict, reasoning_tokens: int,
-               content_tokens: int, cached: int = 0) -> str:
+               content_tokens: int, cached: int = 0, factor: float = 1.0) -> str:
     """Final in-stream usage chunk (OpenAI shape: empty choices + usage).
     completion_tokens counts ALL generated tokens, reasoning included."""
-    ptok = _count_prompt_tokens(body)
+    ptok = max(int(_count_prompt_tokens(body) * factor), 1)
     total = reasoning_tokens + content_tokens
     usage = {"prompt_tokens": ptok, "completion_tokens": total,
              "total_tokens": ptok + total}
@@ -549,8 +563,9 @@ class _StreamAbort(Exception):
 
 
 def _chat_completion(body: dict, tokens: int, reasoning: int = 0,
-                     exhausted: bool = False, cached: int = 0) -> dict:
-    ptok = _count_prompt_tokens(body)
+                     exhausted: bool = False, cached: int = 0,
+                     factor: float = 1.0) -> dict:
+    ptok = max(int(_count_prompt_tokens(body) * factor), 1)
     completion = tokens + reasoning
     usage = {"prompt_tokens": ptok, "completion_tokens": completion,
              "total_tokens": ptok + completion}
