@@ -11,7 +11,8 @@ import sqlite3
 
 import pytest
 
-from wp.stats import (CACHE_MAX_AGE_S, MIN_PREFILL_REMAINDER, Learner)
+from wp.stats import (CACHE_MAX_AGE_S, LEN_WINDOW_N, MIN_LENGTH_SAMPLE_TOKENS,
+                      MIN_PREFILL_REMAINDER, Learner, _parse_len_window)
 
 
 def test_first_sample_equals_observation(tmp_path):
@@ -792,6 +793,201 @@ def test_cache_evidence_persists_restart(tmp_path):
     assert st.cache_remainder == pytest.approx(0.8 * 1.0 + 0.2 * 0.2)
     assert st.cache_obs_at > 0.0
     assert l2.cache_remainder("b", prior=0.15) is None   # below threshold
+    l2.close()
+
+
+# ---------- 0.5.0 workstream B: robust recency-aware output length ----------
+
+def _feed_lens(l, bid, n, out_tokens, decode_tps=100.0):
+    """n completions of `out_tokens` generated tokens on bid at a clean
+    decode rate (so the decode EWMA stays put while the tests focus on
+    length)."""
+    for _ in range(n):
+        l.record_request(bid, prompt_tokens=400, output_tokens=out_tokens,
+                         prefill_s=0.2, decode_s=out_tokens / decode_tps)
+
+
+def test_len_estimate_robust_to_outliers(tmp_path):
+    """The live failure this workstream fixes: gen_tokens_mean (an EWMA) is
+    not outlier-resistant - a handful of 2,300-token completions against a
+    ~770-token median dragged the learned length up ~2x and every decode
+    ETA with it. The window median ignores the outliers; the thin-window
+    shrinkage (w = n/(n+K) against the configured default) is the ONLY
+    pull away from the median, and it is bounded."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # 20 typical completions cycling 750-790 (median 770) ...
+    for i in range(20):
+        out = 750 + (i % 5) * 10
+        l.record_request("b", prompt_tokens=400, output_tokens=out,
+                         prefill_s=0.2, decode_s=out / 100.0)
+    # ... plus three 2,300+ outliers
+    for out in (2300, 2450, 2600):
+        l.record_request("b", prompt_tokens=400, output_tokens=out,
+                         prefill_s=0.2, decode_s=out / 100.0)
+    st = l.get("b")
+    # the EWMA got dragged up - that is the 0.4.x bug, kept for contrast
+    assert st.gen_tokens_mean > 1200
+    # the robust estimate stays near the workload: n=23 < LEN_WINDOW_N, so
+    # w = 23/31 of the median (770) + 8/31 of the default (400)
+    est = l.gen_len_estimate("b", fallback=400)
+    assert est == pytest.approx((23 * 770 + 8 * 400) / 31)
+    assert est < 800, "outliers dragged the estimate"
+    assert est > 600, "estimate collapsed toward the default"
+    l.close()
+
+
+def test_len_estimate_follows_regime_shifts(tmp_path):
+    """Recency awareness: the ring holds the MOST RECENT completions, so a
+    workload regime shift flushes within LEN_WINDOW_N completions - in
+    both directions - with no manual reset. A full window predicts its
+    median outright (no shrinkage bias on thick evidence)."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    _feed_lens(l, "b", LEN_WINDOW_N, 1500)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(1500.0)
+    # long -> short: 24 short completions evict the long regime past the
+    # median point (even n: the two middle samples are both short)
+    _feed_lens(l, "b", 24, 700)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(700.0)
+    # and fully flushed after a full ring of the new regime
+    _feed_lens(l, "b", LEN_WINDOW_N - 24, 700)
+    assert l.get("b").len_window == [700.0] * LEN_WINDOW_N
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(700.0)
+    # short -> long: the same in the other direction
+    _feed_lens(l, "b", LEN_WINDOW_N, 1600)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(1600.0)
+    l.close()
+
+
+def test_len_estimate_small_samples_shrink_to_default(tmp_path):
+    """Cold start and thin windows: with nothing learned at all the
+    estimate is 0.0 (the caller uses the configured default); one first
+    completion - normal or an outlier - cannot whipsaw the ETA because a
+    thin window carries weight w = n/(n+LEN_SHRINK_K) against the default;
+    and an upgraded fleet (empty window, established EWMA from before the
+    migration) degrades to that EWMA until fresh completions refill."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # nothing learned: the caller's default stands
+    assert l.gen_len_estimate("b", fallback=400) == 0.0
+    assert l.gen_len_estimate("nobody", fallback=400) == 0.0
+    # one normal first completion: heavily shrunk toward the default
+    _feed_lens(l, "b", 1, 800)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(
+        (800 + 8 * 400) / 9)
+    # one outlier first completion: bounded, NOT 2400
+    l2 = Learner(str(tmp_path / "c.sqlite"))
+    _feed_lens(l2, "c", 1, 2400)
+    est = l2.gen_len_estimate("c", fallback=400)
+    assert est == pytest.approx((2400 + 8 * 400) / 9)
+    assert est < 700, "a single outlier swung the estimate"
+    # three samples with an outlier: the median ignores it (800, not 2400)
+    l2.record_request("c", prompt_tokens=400, output_tokens=700,
+                      prefill_s=0.2, decode_s=7.0)
+    l2.record_request("c", prompt_tokens=400, output_tokens=800,
+                      prefill_s=0.2, decode_s=8.0)
+    est = l2.gen_len_estimate("c", fallback=400)
+    assert est == pytest.approx((3 * 800 + 8 * 400) / 11)
+    # upgraded fleet: window empty but the EWMA established -> continuity
+    st = l.get("b")
+    st.len_window = []
+    st.gen_tokens_mean = 1200.0
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(1200.0)
+    l.close()
+    l2.close()
+
+
+def test_len_estimate_backend_isolated(tmp_path):
+    """0.5.0 workstream B: windows never cross backends - one box's long
+    completions cannot inflate another box's length prediction, and
+    querying an unknown backend materializes nothing."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    _feed_lens(l, "a", LEN_WINDOW_N, 1500)
+    _feed_lens(l, "b", LEN_WINDOW_N, 600)
+    assert l.gen_len_estimate("a", fallback=400) == pytest.approx(1500.0)
+    assert l.gen_len_estimate("b", fallback=400) == pytest.approx(600.0)
+    assert l.gen_len_estimate("nobody", fallback=400) == 0.0
+    assert "nobody" not in l.snapshot()
+    l.close()
+
+
+def test_len_window_keeps_gen_scale_and_length_floor(tmp_path):
+    """Category discipline and exclusions: the window stores TOTAL
+    generated lengths (reasoning included - the decode_tps/ETA scale),
+    while the visible-only EWMA stays on its own scale; probe-sized
+    completions (below MIN_LENGTH_SAMPLE_TOKENS) teach nothing and never
+    enter the window, and the boundary sample does."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # reasoning-heavy completion: 2000 reasoning + 300 visible = 2300 total
+    l.record_request("b", prompt_tokens=400, output_tokens=2300,
+                     prefill_s=0.2, decode_s=23.0, visible_tokens=300)
+    st = l.get("b")
+    assert st.len_window == [2300.0], "window must carry the GEN total"
+    assert st.out_tokens_mean == pytest.approx(300.0)   # visible scale kept
+    # probe-sized completion: no window entry, no length teaching
+    l.record_request("b", prompt_tokens=400, output_tokens=10,
+                     prefill_s=0.2, decode_s=0.1)
+    assert st.len_window == [2300.0]
+    # the boundary sample (exactly MIN_LENGTH_SAMPLE_TOKENS) does enter
+    l.record_request("b", prompt_tokens=400,
+                     output_tokens=MIN_LENGTH_SAMPLE_TOKENS,
+                     prefill_s=0.2, decode_s=0.24)
+    assert st.len_window == [2300.0, float(MIN_LENGTH_SAMPLE_TOKENS)]
+    l.close()
+
+
+def test_len_window_persists_and_migrates(tmp_path):
+    """The window round-trips through a restart like every other learned
+    value; a legacy row (pre-0.5.0 schema, no len_window column) migrates
+    to an empty window with EWMA continuity; malformed CSV entries are
+    skipped, never fatal."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    _feed_lens(l, "b", 5, 780)
+    l.close()
+    l2 = Learner(p)
+    assert l2.get("b").len_window == [780.0] * 5
+    # n=5 < LEN_WINDOW_N: w = 5/13 of the median + 8/13 of the default
+    assert l2.gen_len_estimate("b", fallback=400) == pytest.approx(
+        (5 * 780 + 8 * 400) / 13)
+    l2.close()
+    # legacy schema: 12-column table, learned EWMA, no window column
+    p2 = str(tmp_path / "legacy.sqlite")
+    raw = sqlite3.connect(p2)
+    raw.execute("CREATE TABLE stats (backend_id TEXT PRIMARY KEY, "
+                "decode_tps REAL, prefill_tps REAL, cold_load_s REAL, "
+                "out_mean REAL, out_var REAL, n INTEGER, "
+                "total_requests INTEGER, total_tokens_out INTEGER, "
+                "last_seen REAL, n_cold_obs INTEGER, gen_mean REAL)")
+    raw.execute("INSERT INTO stats VALUES ('b', 80, 500, 0, 300, 0, 5, "
+                "5, 3850, 1000000, 0, 1200)")
+    raw.commit()
+    raw.close()
+    l3 = Learner(p2)
+    st = l3.get("b")
+    assert st.len_window == [] and st.gen_tokens_mean == 1200.0
+    assert l3.gen_len_estimate("b", fallback=400) == pytest.approx(1200.0)
+    # malformed CSV: junk entries skipped, valid ones kept
+    st.len_window = _parse_len_window("700,junk,,800,abc")
+    assert st.len_window == [700.0, 800.0]
+    st.len_window = _parse_len_window(None)
+    assert st.len_window == []
+    l3.close()
+
+
+def test_len_window_csv_roundtrip_trims_to_ring(tmp_path):
+    """The persisted CSV keeps at most LEN_WINDOW_N entries on load (a
+    hand-edited or oversized window cannot grow the median cost) and the
+    snapshot exposes the median + window fill as diagnostics."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    big = ",".join(str(float(i)) for i in range(LEN_WINDOW_N + 10))
+    raw_vals = _parse_len_window(big)
+    assert len(raw_vals) == LEN_WINDOW_N
+    assert raw_vals[0] == 10.0          # oldest entries trimmed
+    l.close()
+    l2 = Learner(str(tmp_path / "d.sqlite"))
+    _feed_lens(l2, "b", 3, 800)
+    snap = l2.snapshot()["b"]
+    assert snap["gen_len_median"] == pytest.approx(800.0)
+    assert snap["n_len_window"] == 3
     l2.close()
 
 

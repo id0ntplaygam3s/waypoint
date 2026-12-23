@@ -71,6 +71,13 @@ class BackendStats:
                                    # request: staleness gate - evidence older
                                    # than CACHE_MAX_AGE_S must not bias the
                                    # router's credit forever
+    len_window: list[float] = field(default_factory=list)
+                                   # most recent above-floor TOTAL generated
+                                   # lengths (reasoning included - the
+                                   # gen/decode_tps scale): the robust
+                                   # recency-aware basis of the output-length
+                                   # prediction (0.5.0 workstream B).
+                                   # Persisted as CSV, oldest first.
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -151,6 +158,55 @@ CACHE_SHRINK_K = 8.0
 CACHE_MAX_AGE_S = 6 * 3600.0
 MIN_PREFILL_REMAINDER = 0.05
 
+# Robust output-length estimator (0.5.0 workstream B). gen_tokens_mean is an
+# EWMA, and EWMAs are not outlier-resistant: a handful of 2,300-token
+# completions against a ~770-token median dragged the learned length (and
+# every decode ETA priced with it) up ~2x, and an EWMA forgets slowly
+# enough that the bias persisted for days. The replacement keeps a bounded
+# window of the most recent above-floor completions and predicts its
+# MEDIAN: robust to outliers by construction, recency-aware by window (a
+# regime shift flushes within LEN_WINDOW_N completions - self-healing from
+# traffic, no manual reset). Thin windows shrink toward the CONFIGURED
+# default - never toward the EWMA, whose contamination is the thing being
+# fixed - so one early outlier or one tiny first completion cannot whipsaw
+# the ETA; a full window speaks for itself. Category discipline: the
+# window stores TOTAL generated lengths (reasoning included) - the same
+# scale as decode_tps and the ETA; the visible-only out_tokens_mean stays
+# a display/client-expectation figure.
+LEN_WINDOW_N = 32          # bounded ring: most recent above-floor completions
+LEN_SHRINK_K = 8.0         # thin-window weight w = n/(n+K) against the default
+
+
+def median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    if n % 2:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _parse_len_window(raw) -> list[float]:
+    """CSV round-trip for the persisted length window. Junk entries (hand-
+    edited DB, truncated write) are skipped, not fatal - a malformed window
+    degrades to the anchor, it must not crash the learner like the None-float
+    era did. Only the most recent LEN_WINDOW_N entries are kept."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        vals = [float(v) for v in raw]
+    else:
+        vals = []
+        for part in str(raw).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                vals.append(float(part))
+            except ValueError:
+                continue
+    return vals[-LEN_WINDOW_N:]
+
 
 class Learner:
     def __init__(self, db_path: str, alpha: float = 0.2):
@@ -183,7 +239,8 @@ class Learner:
                             "n_cache_obs INTEGER DEFAULT 0, "
                             "n_cache_hits INTEGER DEFAULT 0, "
                             "cache_remainder REAL DEFAULT 0, "
-                            "cache_obs_at REAL DEFAULT 0)")
+                            "cache_obs_at REAL DEFAULT 0, "
+                            "len_window TEXT DEFAULT '')")
             # migration: databases written before gen_mean existed keep every
             # learned value; the new column is backfilled from the visible-output
             # mean (a lower bound - total generated >= visible - so ETAs stay sane
@@ -256,6 +313,13 @@ class Learner:
             if "cache_obs_at" not in cols:
                 self.db.execute("ALTER TABLE stats ADD COLUMN "
                                 "cache_obs_at REAL DEFAULT 0")
+            # migration: 0.5.0 robust-length window (workstream B). Legacy
+            # rows carry no window: empty keeps the prediction on its
+            # cold-start chain (EWMA anchor / configured default) until real
+            # completions refill it. TEXT DEFAULT '' needs no UPDATE.
+            if "len_window" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "len_window TEXT DEFAULT ''")
             self.db.execute("COMMIT")
         except BaseException:
             try:
@@ -272,13 +336,16 @@ class Learner:
                                    "n_decode_obs, n_prefill_obs, n_len_obs, "
                                    "token_ratio, n_ratio_obs, kill_streak, "
                                    "n_cache_obs, n_cache_hits, cache_remainder, "
-                                   "cache_obs_at FROM stats"):
+                                   "cache_obs_at, len_window FROM stats"):
             # NULL columns (hand-edited rows, partially migrated files) become
             # the dataclass defaults - not None. A single None left in the
             # stats crashes every later EWMA with TypeError and takes each
-            # proxied request down with it.
-            self._cache[row[0]] = BackendStats(*(0 if v is None else v
-                                                 for v in row[1:]))
+            # proxied request down with it. The trailing len_window is TEXT:
+            # parsed separately (None/'' -> empty window, junk entries
+            # skipped), never coerced through the 0 trick.
+            st = BackendStats(*(0 if v is None else v for v in row[1:-1]))
+            st.len_window = _parse_len_window(row[-1])
+            self._cache[row[0]] = st
 
     def get(self, backend_id: str) -> BackendStats:
         return self._cache.setdefault(backend_id, BackendStats())
@@ -407,6 +474,13 @@ class Learner:
         if length_ok and output_tokens > 0:
             st.gen_tokens_mean = self._ewma(st.gen_tokens_mean, output_tokens,
                                             st.n_len_obs)
+            # Robust window (0.5.0 workstream B): the SAME above-floor gate
+            # feeds the recency-aware median predictor. The ring cap evicts
+            # the oldest sample, so a regime shift flushes within
+            # LEN_WINDOW_N completions - no manual reset, ever.
+            st.len_window.append(float(output_tokens))
+            if len(st.len_window) > LEN_WINDOW_N:
+                del st.len_window[:len(st.len_window) - LEN_WINDOW_N]
         if length_ok and (vis > 0 or output_tokens > 0):
             st.n_len_obs += 1
         self._persist(backend_id)
@@ -513,6 +587,39 @@ class Learner:
         r = w * st.cache_remainder + (1.0 - w) * prior
         return max(r, MIN_PREFILL_REMAINDER)
 
+    def gen_len_estimate(self, backend_id: str, *, fallback: float) -> float:
+        """Predicted TOTAL generated length (reasoning included - the
+        decode_tps/ETA scale) for this backend: the MEDIAN of the recent
+        above-floor window.
+
+        Why not the EWMA mean: EWMAs are not outlier-resistant - a handful
+        of 2,300-token completions against a ~770-token median dragged the
+        learned length (and every decode ETA) up ~2x for days. A median of
+        the bounded recent window is robust by construction and recency-
+        aware by window: a regime shift flushes within LEN_WINDOW_N
+        completions.
+
+        Shrinkage (thin windows only, n < LEN_WINDOW_N): the median of a
+        few samples is noisy, so it carries weight w = n/(n+LEN_SHRINK_K)
+        against the CONFIGURED default - never against the EWMA, whose
+        contamination is the very thing being fixed. A full window predicts
+        its median outright.
+
+        0.0 = nothing known at all (empty window AND no EWMA): the caller
+        falls back to the configured default. An empty window WITH an
+        established EWMA degrades to that EWMA - an upgraded fleet keeps
+        its pre-0.5.0 behaviour until fresh completions refill the window
+        (migration safety), and the refill hands over gradually."""
+        st = self._cache.get(backend_id)
+        if st is None:
+            return 0.0
+        if not st.len_window:
+            return st.gen_tokens_mean          # 0.0 when nothing is known
+        if len(st.len_window) >= LEN_WINDOW_N:
+            return median(st.len_window)       # full ring: thick evidence
+        w = len(st.len_window) / (len(st.len_window) + LEN_SHRINK_K)
+        return w * median(st.len_window) + (1.0 - w) * fallback
+
     def reset(self, backend_id: str) -> bool:
         """Forget everything learned about one backend (cache + DB row).
         Config seeds take over again: the next observation sets estimates
@@ -537,7 +644,7 @@ class Learner:
         # column order (positional INSERT OR REPLACE); the 0.5.0 cache
         # columns were appended last there too.
         self.db.execute(
-            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
              st.out_tokens_mean, st.out_tokens_var, st.n_samples,
              st.total_requests, st.total_tokens_out, st.last_seen,
@@ -545,7 +652,8 @@ class Learner:
              st.n_prefill_obs, st.n_len_obs, st.token_ratio,
              st.n_ratio_obs, st.kill_streak,
              st.n_cache_obs, st.n_cache_hits, st.cache_remainder,
-             st.cache_obs_at))
+             st.cache_obs_at,
+             ",".join(str(v) for v in st.len_window)))
         self.db.commit()
 
     def snapshot(self) -> dict[str, dict]:
@@ -566,7 +674,13 @@ class Learner:
                       "cache_hit_rate": (round(s.n_cache_hits / s.n_cache_obs, 2)
                                          if s.n_cache_obs else None),
                       "cache_remainder": (round(s.cache_remainder, 3)
-                                          if s.n_cache_obs else None)}
+                                          if s.n_cache_obs else None),
+                      # robust length prediction (0.5.0 workstream B): the
+                      # median of the recent window (None until completions
+                      # refill it) and how full the window is.
+                      "gen_len_median": (round(median(s.len_window), 1)
+                                         if s.len_window else None),
+                      "n_len_window": len(s.len_window)}
                 for bid, s in self._cache.items()}
 
     def close(self) -> None:

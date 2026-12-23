@@ -21,7 +21,7 @@ from wp.proxy import (_cached_prompt_tokens, _generated_token_counts,
                       _sse_chunk_content, _sse_chunk_finished,
                       _sse_chunk_reasoning, _usage_counts)
 from wp.router import Router
-from wp.stats import Learner
+from wp.stats import LEN_WINDOW_N, Learner
 
 MODEL = "fake-model"
 
@@ -104,8 +104,9 @@ def test_session_key_explicit_header_wins():
 
 
 def test_predict_output_len():
-    """Learned mean beats a huge client cap; the cap still bounds smaller
-    learned means; nothing learned -> the cap, else the configured default."""
+    """Learned estimate beats a huge client cap; the cap still bounds
+    smaller learned estimates; nothing learned -> the cap, else the
+    configured default."""
     assert predict_output_len([200.0, 0.0], {"max_tokens": 32768}, 400) == 200.0
     assert predict_output_len([500.0], {"max_tokens": 32}, 400) == 32.0
     assert predict_output_len([0.0], {"max_tokens": 32768}, 400) == 32768.0
@@ -123,6 +124,19 @@ def test_predict_output_len_junk_caps():
     assert predict_output_len([0.0], {"max_tokens": float("inf")}, 400) == 400.0
     # valid caps still behave exactly as before
     assert predict_output_len([200.0], {"max_tokens": 100}, 400) == 100.0
+
+
+def test_predict_output_len_aggregates_by_median():
+    """0.5.0 workstream B: the fleet aggregation is the MEDIAN across
+    backends, not the mean - one box's contaminated or thin estimate must
+    not drag the fleet's ETA (the same outlier resistance the per-backend
+    window has, applied one layer up)."""
+    # the mean would say 1133.3; the median says 300
+    assert predict_output_len([100.0, 300.0, 3000.0], {}, 400) == 300.0
+    # zeros (nothing learned on a box) stay excluded, as before
+    assert predict_output_len([0.0, 500.0, 0.0], {}, 400) == 500.0
+    # two learned backends: the midpoint (stable, symmetric)
+    assert predict_output_len([600.0, 800.0], {}, 400) == 700.0
 
 
 def test_token_helpers_tolerate_junk_shapes():
@@ -1028,6 +1042,69 @@ async def test_cancelled_stream_leaves_no_cache_evidence(fake_launcher,
     st = proxy.learner.get("a")
     assert st.n_cache_obs == 0 and st.n_cache_hits == 0
     assert st.cache_obs_at == 0.0
+    assert st.len_window == [], "a cancelled completion teaches no length"
+    await proxy.aclose()
+
+
+async def test_completed_requests_fill_the_length_window(fake_launcher,
+                                                         tmp_path,
+                                                         http_client):
+    """0.5.0 workstream B (wire paths): completed stream AND non-stream
+    requests both feed the robust length window with their TOTAL generated
+    length (the gen/decode_tps scale) - the same completion accounting the
+    EWMA means use, on both protocol paths."""
+    a = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    res = await proxy.chat(chat_body(), {})              # non-stream: 32 tok
+    assert res.status_code == 200
+    st = proxy.learner.get("a")
+    assert st.len_window == [32.0]
+    # in-stream usage: the engine's own completion count wins over the
+    # chunk-count heuristic (one SSE chunk ~= one token - the fake's word
+    # splitting would otherwise over-count)
+    await a.lever(http_client, usage_in_stream=True)
+    res = await proxy.chat(chat_body(stream=True, max_tokens=64), {})
+    body = await collect(res.stream)
+    assert b"data:" in body
+    assert st.len_window == [32.0, 64.0]                 # stream path too
+    # the EWMA means keep being fed in parallel (display + cold-start chain)
+    assert st.gen_tokens_mean == pytest.approx(0.8 * 32.0 + 0.2 * 64.0)
+    await proxy.aclose()
+
+
+async def test_eta_prices_robust_length_not_contaminated_ewma(fake_launcher,
+                                                              tmp_path):
+    """0.5.0 workstream B (end to end): the live overpricing driver - an
+    EWMA gen mean dragged up by 2,300-token outliers (learned ~1600) while
+    the workload's real median is ~770. The ETA must price the robust
+    window estimate (~674 tok after thin-window shrinkage), not the
+    contaminated EWMA: ~6.7 s of decode at 100 tok/s, not ~16 s."""
+    # the fake runs fast (500 tok/s) so the test stays quick; the LEARNED
+    # decode rate below is 100 tok/s - that is what the ETA prices with
+    a = fake_launcher(decode_tps=500)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100,
+         "seed_prefill_tps": 2000},
+    ])
+    l = proxy.learner
+    for i in range(20):
+        out = 750 + (i % 5) * 10
+        l.record_request("a", prompt_tokens=400, output_tokens=out,
+                         prefill_s=0.2, decode_s=out / 100.0)
+    for out in (2300, 2450, 2600):
+        l.record_request("a", prompt_tokens=400, output_tokens=out,
+                         prefill_s=0.2, decode_s=out / 100.0)
+    assert l.get("a").gen_tokens_mean > 1200, "test premise: EWMA contaminated"
+    # a generous cap: the client cap must NOT be what bounds the estimate
+    res = await proxy.chat(chat_body(max_tokens=2048), {})
+    assert res.status_code == 200
+    d = proxy.router.decisions[-1]
+    # robust estimate ~674 tok at 100 tok/s -> ~6.7 s + a whisker of
+    # prefill; the contaminated EWMA would price ~16 s, the configured
+    # default only ~4 s
+    assert 5.5 < d["eta_s"] < 9.0, d
     await proxy.aclose()
 
 
@@ -1105,9 +1182,12 @@ async def test_text_only_stream_accounting_unchanged(fake_launcher, tmp_path):
 async def test_eta_predicts_total_generated_len(fake_launcher, tmp_path,
                                                 monkeypatch, http_client):
     """The ETA scale must be TOTAL generated: after a reasoning-heavy sample
-    the next job's output_pred tracks gen_tokens_mean (reasoning included),
-    not the visible-only mean - out_pred/decode_tps then prices the whole
-    generation, thinking time included."""
+    the next job's output_pred tracks the learned TOTAL length (reasoning
+    included), not the visible-only mean - out_pred/decode_tps then prices
+    the whole generation, thinking time included. 0.5.0 contract: one
+    completion is thin evidence - the window median shrinks toward the
+    configured default until the ring fills, then predicts the median
+    outright."""
     a = fake_launcher(decode_tps=100)
     proxy, _ = build(fake_launcher, tmp_path, [
         {"id": "a", "handle": a, "seed_decode_tps": 0, "seed_prefill_tps": 0},
@@ -1117,6 +1197,12 @@ async def test_eta_predicts_total_generated_len(fake_launcher, tmp_path,
     await collect(res.stream)
     # 40 reasoning + 65 content chunks (fake lorem words), timing-free
     assert proxy.learner.get("a").gen_tokens_mean == pytest.approx(105)
+    # fill the rest of the ring with the same completion (the wire
+    # accounting above is verified; record_request keeps the test fast)
+    for _ in range(LEN_WINDOW_N - 1):
+        proxy.learner.record_request("a", prompt_tokens=100,
+                                     output_tokens=105, prefill_s=0.05,
+                                     decode_s=1.05, visible_tokens=65)
     # second request (no max_tokens cap): capture the job the router sees
     seen = {}
     orig_submit = proxy.router.submit
@@ -1131,7 +1217,8 @@ async def test_eta_predicts_total_generated_len(fake_launcher, tmp_path,
     res2 = await proxy.chat(body2, {})
     assert res2.status_code == 200
     await collect(res2.stream)
-    # 105 total (the old visible-only mean would predict 65)
+    # full ring -> pure median: 105 total (the visible-only scale would
+    # predict 65)
     assert seen["out_pred"] == pytest.approx(105.0, rel=0.05), seen["out_pred"]
     await proxy.aclose()
 
