@@ -130,6 +130,11 @@ class InFlightHandle:
         self.first_token_at: float | None = None
         self.tokens_out: int = 0
         self.done: bool = False
+        # Dashboard observation extras (0.6.0): the proxy stashes the
+        # completion facts only it knows (token counts, decode window,
+        # cache report) here; router.finish() picks them up for the
+        # terminal observation row. None until a success records them.
+        self.obs: dict | None = None
         # last sign of life: the proxy ticks this on every chunk it reads.
         # The zombie reaper ages handles from here, so a stream that is still
         # producing output is never mistaken for an orphan - httpx bounds

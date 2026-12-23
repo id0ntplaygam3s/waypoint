@@ -151,6 +151,15 @@ class Router:
         self._lock = asyncio.Lock()
         self.decisions: list[dict] = []        # recent routing reasons for dashboard
         self._dec_lock = asyncio.Lock()
+        # completion observations (0.6.0 dashboard): one row per TERMINAL
+        # request outcome (done / error / cancelled) with the facts the
+        # windowed KPIs need - measured duration, output tokens, decode
+        # window, cache report. The decisions ring above keeps up to 200
+        # ROUTING rows (every attempt, with its ETA breakdown); this ring
+        # keeps up to 1500 OUTCOME rows for the Overview window maths and
+        # the per-backend decode sparkline. Runtime-only, never stored:
+        # a restart starts the window empty.
+        self.observations: deque = deque(maxlen=1500)
 
     # ---------- estimation ----------
     def _backend_eta(self, st: BackendState, job: Job, now: float | None = None) -> EtaBreakdown:
@@ -657,6 +666,7 @@ class Router:
             self._observe_completion(job, outcome)
             self.release_slot(job)
             await self._stamp_actual(job, outcome)
+            self._record_outcome(job, outcome)
         await self.on_event("slot_freed")
 
     def _observe_completion(self, job: Job, outcome: str | None = None) -> None:
@@ -706,8 +716,66 @@ class Router:
         caller is already unwinding a cancellation - this must not raise."""
         try:
             await self._stamp_actual(job, "cancelled")
+            self._record_outcome(job, "cancelled")
         except Exception:  # noqa: BLE001 - cosmetic stamp, never block teardown
             pass
+
+    def _record_outcome(self, job: Job, outcome: str | None) -> None:
+        """Append this job's TERMINAL observation to the dashboard ring
+        (0.6.0). Which outcomes earn a row:
+          "done"                        - completed, client got its 200
+          "upstream_error" / "cancelled" - stream died or client walked away
+          None WITH a first token       - died after output started (the
+                                          defensive mid-stream path)
+        Everything else is skipped on purpose: a pre-output failover
+        re-queues the same job (its terminal 502 is recorded by the proxy's
+        exhausted-retries path instead), and a 3xx/4xx relay is upstream
+        semantics, not a fleet event. Never raises: dashboard data must not
+        be able to break request teardown."""
+        try:
+            handle = job.handle
+            if outcome is None:
+                if not (handle and handle.first_token_at):
+                    return
+                outcome = "error"
+            kind = {"done": "done", "cancelled": "cancelled"}.get(outcome, "error")
+            now = time.time()
+            extra = (getattr(handle, "obs", None) or {}) if handle else {}
+            dispatch = handle.dispatched_at if handle else None
+            self.observations.append({
+                "ts": now, "rid": job.rid, "model": job.model,
+                "backend": job.backend_id, "kind": kind,
+                "actual_s": round(now - dispatch, 2) if dispatch else None,
+                "ttft_s": (round(handle.first_token_at - dispatch, 2)
+                           if handle and handle.first_token_at and dispatch
+                           else None),
+                "eta_s": round(handle.eta_total_s, 2) if handle else None,
+                "waited_s": (round(dispatch - job.queued_at, 2)
+                             if handle and dispatch and job.queued_at > 0
+                             else 0.0),
+                "tokens_out": extra.get("tokens_out"),
+                "decode_s": extra.get("decode_s"),
+                "cached_tokens": extra.get("cached_tokens"),
+            })
+        except Exception:  # noqa: BLE001 - cosmetic ring, never block teardown
+            log.debug("observation record failed", exc_info=True)
+
+    def record_outcome_error(self, rid: str, model: str,
+                             backend_id: str | None) -> None:
+        """Terminal client-visible failure finish() never sees: the retry
+        loop exhausted, so the proxy answers 502 after the last attempt's
+        finish() already ran with the job's handle detached. Append-only,
+        never raises."""
+        try:
+            self.observations.append({
+                "ts": time.time(), "rid": rid, "model": model,
+                "backend": backend_id, "kind": "error",
+                "actual_s": None, "ttft_s": None, "eta_s": None,
+                "waited_s": None, "tokens_out": None, "decode_s": None,
+                "cached_tokens": None,
+            })
+        except Exception:  # noqa: BLE001 - cosmetic ring, never block serving
+            log.debug("observation record failed", exc_info=True)
 
     def release_slot(self, job: Job) -> None:
         """Synchronously free the slot a dispatched job holds. Idempotent and
@@ -827,3 +895,79 @@ class Router:
                 "by_kind": dict(self.shed_counts),
                 "last_5m": len(recent),
                 "last_shed_ts": (self._shed_ts[-1] if self._shed_ts else None)}
+
+    # ---------- dashboard window data (0.6.0) ----------
+    def kpi_window(self, window_s: float = 300.0) -> dict:
+        """Overview KPI tiles over the trailing window: pure reads of the
+        observation ring and the live queue - nothing here feeds routing.
+        Percentiles reuse _pctl (the queue deadline's interpolating
+        percentile); empty windows yield None, never zeroes, so the
+        dashboard can tell "no data" from "measured zero"."""
+        now = time.time()
+        cutoff = now - window_s
+        obs = [o for o in self.observations if o["ts"] >= cutoff]
+        done = [o for o in obs if o["kind"] == "done"]
+        errors = [o for o in obs if o["kind"] == "error"]
+        cancelled = [o for o in obs if o["kind"] == "cancelled"]
+        durs = [o["actual_s"] for o in done if o["actual_s"] is not None]
+        toks = sum(o["tokens_out"] or 0 for o in done)
+        dec_s = sum(o["decode_s"] or 0.0 for o in done
+                    if o["tokens_out"] and o["decode_s"])
+        # actual / predicted, per completed request: the median read is the
+        # honest "how far off are the ETAs" number (a single 10x outlier
+        # must not drag the tile).
+        ratios = [o["actual_s"] / o["eta_s"] for o in done
+                  if o["actual_s"] is not None and o["eta_s"]]
+        # cache hit: share of completions whose engine REPORTED cache state
+        # and hit something. Engines that never report stay out (None would
+        # be a lie in both directions).
+        cache_obs = [o for o in done if o["cached_tokens"] is not None]
+        waits = [o["waited_s"] for o in obs if o["waited_s"] is not None]
+        return {
+            "window_s": window_s,
+            "requests": len(obs),
+            "requests_per_min": round(len(obs) * 60.0 / window_s, 1),
+            "p50_s": round(self._pctl(durs, 0.50), 2) if durs else None,
+            "p95_s": round(self._pctl(durs, 0.95), 2) if durs else None,
+            "tokens_per_s": round(toks / dec_s, 1) if dec_s > 0 else None,
+            "eta_ratio": round(self._pctl(ratios, 0.5), 2) if ratios else None,
+            "cache_hit_pct": (round(100.0 * sum(1 for o in cache_obs
+                                                if (o["cached_tokens"] or 0) > 0)
+                                    / len(cache_obs)) if cache_obs else None),
+            "errors": len(errors),
+            "error_pct": round(100.0 * len(errors) / len(obs)) if obs else None,
+            "cancelled": len(cancelled),
+            "queue": {"waiting": len(self.waiting),
+                      "avg_wait_s": (round(sum(waits) / len(waits), 2)
+                                     if waits else None),
+                      "max_wait_s": round(max(waits), 2) if waits else None},
+        }
+
+    def decode_sparks(self, window_s: float = 3600.0,
+                      buckets: int = 60) -> dict[str, list]:
+        """Per-backend decode-rate series for the Overview sparklines:
+        observed tokens/decode-second samples bucketed by time and averaged,
+        so the SVG gets at most `buckets` points no matter how busy the
+        fleet is. Buckets hold the MEAN rate of their samples (a burst of
+        fast short requests lights its bucket up); empty buckets are
+        omitted - the sparkline draws gaps, not invented zeros."""
+        now = time.time()
+        cutoff = now - window_s
+        width = window_s / buckets
+        acc: dict = {}
+        for o in self.observations:
+            if o["ts"] < cutoff or not o["backend"]:
+                continue
+            if not (o["tokens_out"] and o["decode_s"]):
+                continue
+            rate = o["tokens_out"] / o["decode_s"]
+            idx = min(int((o["ts"] - cutoff) / width), buckets - 1)
+            acc.setdefault((o["backend"], idx), []).append(rate)
+        out: dict[str, list] = {}
+        for (bid, idx), rates in sorted(acc.items()):
+            bucket_mid = cutoff + (idx + 0.5) * width
+            out.setdefault(bid, []).append(
+                [round(bucket_mid), round(sum(rates) / len(rates), 1)])
+        for series in out.values():
+            series.sort()
+        return out

@@ -154,9 +154,11 @@ fleet, completions teach real rates long before that.
   (prompt cache reuse), with a TTL and a cache discount in the ETA math.
 - **Model aliases** — one client-facing model name can reach boxes that
   advertise different upstream ids (`serves` map).
-- **Dashboard** — public live view (fleet states, speeds, decisions with ETA
-  breakdowns) plus a sign-in-only admin area (add/edit/remove backends, live
-  settings, password change). No CDN, no build step, single HTML file.
+- **Dashboard** — public live view (fleet KPI tiles, per-box telemetry
+  cards with sparklines, event log, decisions with ETA breakdowns and
+  alternatives) plus a sign-in-only admin area (add/edit/remove backends,
+  learned speeds and reset, live settings, password change). No CDN, no
+  build step, single HTML file.
 - **Single container**, non-root, ~3 dependencies (starlette, uvicorn, httpx),
   no database server, no message queue.
 

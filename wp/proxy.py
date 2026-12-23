@@ -531,6 +531,13 @@ class Proxy:
                         return ProxyResult(503, json.dumps({"error": {
                             "message": f"no capable backend for model={model}",
                             "type": "server_error"}}).encode(), note="no-capable-backend")
+                    # Terminal client-visible failure (0.6.0): the last
+                    # attempt's finish() already ran with the handle
+                    # detached, so the observation ring gets its error row
+                    # here. backend_id is bound to that last attempt -
+                    # attempt > 0 implies at least one dispatch happened.
+                    self.router.record_outcome_error(job.rid, job.model,
+                                                     backend_id)
                     return ProxyResult(502, json.dumps({"error": {
                         "message": f"all backends failed pre-output: {last_err}",
                         "type": "server_error"}}).encode(), note="exhausted-retries")
@@ -1007,6 +1014,14 @@ class Proxy:
                 cached_tokens=cached_tokens,
                 prompt_ratio=ratio_hint,
             )
+            # Dashboard observation extras (0.6.0): router.finish() picks
+            # these up off the handle for the terminal observation row -
+            # token counts, the decode window and the cache report are only
+            # known here, at the one point every success passes through.
+            if job.handle is not None:
+                job.handle.obs = {"tokens_out": completion or 0,
+                                  "decode_s": round(decode_s, 3),
+                                  "cached_tokens": cached_tokens}
         except Exception:  # noqa: BLE001 - learning must never break serving
             log.exception("learning failed")
 
