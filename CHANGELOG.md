@@ -3,6 +3,44 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.2 — 2026-12-23
+
+Engine-reported occupancy: work that bypasses the gateway is now visible
+to routing. Opt-in — `occupancy_interval_s` (default `0`) keeps the
+pre-feature behavior exactly. The `/metrics` contract was verified
+against the live fleet's Strata engines; engines that do not report
+occupancy never engage the feature.
+
+### Added
+
+- **`occupancy_interval_s` setting** — poll cadence (per backend) for
+  the engine's `/metrics` live block: `state` plus `queued`. A client
+  talking straight to an engine now holds slots in routing's picture
+  too. `0` (default) disables polling — the slot-blind picture stays.
+- **Honest full-box detection** — the dispatch gate and the divert
+  escape count `max(Waypoint in-flight, engine-reported busy)` against
+  the slot count, never the sum (the engine counts shared jobs both
+  ways): a box busy with direct traffic no longer reads as "ready
+  now", wins the sort, and takes dispatches into its queue.
+- **Residue pricing for invisible work** — slot-holding jobs nobody
+  dispatched are priced with the engine's own recent job-duration
+  median (rolling window of completed jobs, direct traffic included),
+  or the router's default job size until the engine has evidence.
+  Never 0: an unpriced queue is exactly the pile-up this fixes.
+- **Re-pump on occupancy moves** — a busy-count change re-evaluates
+  the queue: a drained engine releases waiters immediately, without
+  waiting for an unrelated event.
+
+### Safety
+
+- Every degrade path lands on the pre-feature behavior: interval `0`
+  never polls; an engine that does not report (stock llama.cpp answers
+  `/metrics` with Prometheus text) never produces a reading; 401/junk/
+  dead-box polls keep the last reading; a reading older than 3 poll
+  intervals is ignored.
+- `occ_busy` / `occ_state` / `occ_seen` / `occ_median_s` ride the
+  backend serializer and `/_status` for the admin API and dashboard.
+
 ## 0.6.1 — 2026-12-23
 
 Dashboard polish from first-contact feedback — presentation only, no
