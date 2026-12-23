@@ -138,6 +138,12 @@ class Router:
         # regime, plus completion timestamps for the drain-rate Retry-After.
         self._lifetimes: deque[float] = deque(maxlen=64)
         self._finish_ts: deque[float] = deque(maxlen=256)
+        # shed observability (0.5.2): a shed used to be visible ONLY
+        # in the 429 response body - the decision log had no shed rows and
+        # nothing counted them, so saturation was invisible after the fact.
+        # Every shed now gets a log warning, a counter and a decision row.
+        self.shed_counts: dict[str, int] = {}   # kind -> total since start
+        self._shed_ts: deque[float] = deque(maxlen=512)
         # anti-stall escape: after waiting this long behind a full best
         # machine, take the best machine that actually has a free slot now
         self.divert_wait_s = divert_wait_s
@@ -362,16 +368,19 @@ class Router:
                 # block together with event.set(), so "not in waiting" here
                 # means dispatched or cancelled: either way the event is set
                 # and the next iteration resolves it above.
-                reason = self._shed_reason(job)
-                if reason is not None:
+                shed = self._shed_reason(job)
+                if shed is not None:
                     async with self._lock:
                         if job in self.waiting:
                             self.waiting.remove(job)
                         else:
-                            reason = None
-                if reason is None:
+                            shed = None
+                if shed is None:
                     continue
-                raise QueueShed(job.rid, reason, self._retry_after_s())
+                kind, reason = shed
+                retry_after = self._retry_after_s()
+                await self._record_shed(job, kind, reason, retry_after)
+                raise QueueShed(job.rid, reason, retry_after)
         except asyncio.CancelledError:
             async with self._lock:
                 if job in self.waiting:
@@ -478,19 +487,23 @@ class Router:
             best = f if best is None else max(best, f)
         return None if best is None else time.time() - best
 
-    def _shed_reason(self, job: Job) -> str | None:
-        """Why this waiter should give up RIGHT NOW, if it should.
-        None = keep waiting. Called on every wake (poll tick, deadline,
-        spurious) - never from an admission-time snapshot: observations
-        that arrive later extend the deadline under the waiter's feet."""
+    def _shed_reason(self, job: Job) -> tuple[str, str] | None:
+        """(kind, message) for why this waiter should give up RIGHT NOW, if
+        it should. None = keep waiting. Called on every wake (poll tick,
+        deadline, spurious) - never from an admission-time snapshot:
+        observations that arrive later extend the deadline under the
+        waiter's feet. The kind ("stall" / "deadline") feeds the shed
+        counters; the message is the human-readable reason."""
         stall = self._no_progress_s()
         if stall is not None and stall > self._stall_limit_s():
-            return (f"fleet showed no progress for {stall:.0f}s "
+            return ("stall",
+                    f"fleet showed no progress for {stall:.0f}s "
                     f"(stall limit {self._stall_limit_s():.0f}s)")
         waited = time.time() - job.queued_at
         deadline = self._queue_deadline_s()
         if waited > deadline:
-            return (f"waited {waited:.0f}s > adaptive deadline {deadline:.0f}s "
+            return ("deadline",
+                    f"waited {waited:.0f}s > adaptive deadline {deadline:.0f}s "
                     f"(floor {self.max_queue_wait:.0f}s, p90 lifetime x "
                     f"{self.queue_deadline_margin})")
         return None
@@ -780,3 +793,37 @@ class Router:
             })
             if len(self.decisions) > 200:
                 self.decisions = self.decisions[-200:]
+
+    async def _record_shed(self, job: Job, kind: str, reason: str,
+                           retry_after_s: float) -> None:
+        """Make the shed visible OUTSIDE the 429 it produces (0.5.2):
+        a gateway-log warning, the kind counter, and a decision-log row the
+        dashboard renders as a shed. A shed never reached a backend, so the
+        row carries backend=None and no ETA breakdown - it is the record of
+        a request the queue REFUSED, not of one it routed."""
+        self.shed_counts[kind] = self.shed_counts.get(kind, 0) + 1
+        self._shed_ts.append(time.time())
+        waited = time.time() - job.queued_at
+        log.warning("shed %s (%s): waited %.0fs, retry after %.0fs - %s",
+                    job.rid, kind, waited, retry_after_s, reason)
+        async with self._dec_lock:
+            self.decisions.append({
+                "ts": time.time(), "rid": job.rid, "model": job.model,
+                "backend": None, "shed": True, "shed_kind": kind,
+                "eta_s": None, "reason": reason,
+                "waited_s": round(waited, 2),
+                "retry_after_s": round(retry_after_s, 1),
+                "parts": {}, "alternatives": {},
+            })
+            if len(self.decisions) > 200:
+                self.decisions = self.decisions[-200:]
+
+    def shed_summary(self) -> dict:
+        """Shed counters for /_status: totals by kind since start, plus the
+        recent rate (sheds in the last 5 min) and the last shed timestamp."""
+        now = time.time()
+        recent = [t for t in self._shed_ts if now - t <= 300.0]
+        return {"total": sum(self.shed_counts.values()),
+                "by_kind": dict(self.shed_counts),
+                "last_5m": len(recent),
+                "last_shed_ts": (self._shed_ts[-1] if self._shed_ts else None)}

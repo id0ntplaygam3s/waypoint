@@ -8,6 +8,7 @@ Auth model (approval change 8):
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -226,7 +227,56 @@ class App:
         except Exception:  # noqa: BLE001
             return JSONResponse({"error": {"message": "invalid JSON body", "type": "invalid_request_error"}},
                                 status_code=400)
-        result = await self.proxy.chat(body, request.headers)
+        # Run chat() as its own task with a client-disconnect watcher. A
+        # client that vanishes while QUEUED or pre-output is otherwise
+        # invisible to the router: its job would dispatch later and generate
+        # a full response for a dead client (zombie work - the 0.5.2
+        # finding). Watching the ASGI receive channel for http.disconnect
+        # lets us cancel chat() the moment the peer is gone, so the job is
+        # torn down promptly (queue removal / slot free / upstream close)
+        # instead of burning a slot on nobody. Once chat() returns, the
+        # watcher is cancelled and StreamingResponse's own disconnect
+        # listener takes over for the streaming phase (unchanged, tested).
+        chat_task = asyncio.create_task(self.proxy.chat(body, request.headers))
+        # `receive` is a starlette @property returning the raw ASGI receive
+        # callable - do NOT call it here (that would invoke the callable and
+        # orphan a coroutine). Calling it later inside the watcher is what
+        # yields ASGI events (http.request / http.disconnect).
+        receive = request.receive
+        client_gone = False
+
+        async def _watch_disconnect():
+            nonlocal client_gone
+            while True:
+                try:
+                    msg = await receive()
+                except Exception:  # noqa: BLE001 - a broken watch must not
+                    return            # kill a request that is still serving
+                if msg.get("type") == "http.disconnect":
+                    client_gone = True
+                    chat_task.cancel()
+                    return
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            result = await chat_task
+        except asyncio.CancelledError:
+            watcher.cancel()
+            if client_gone and chat_task.cancelled():
+                # The client abandoned us mid-flight. Its bytes go nowhere
+                # (uvicorn no-ops send() on a disconnected cycle); a
+                # placeholder keeps the ASGI cycle clean rather than leaking
+                # CancelledError into uvicorn's handler, which would log a
+                # spurious error and attempt a 500.
+                return JSONResponse({"error": {"message": "client disconnected",
+                                               "type": "server_error"}},
+                                    status_code=499)
+            # A genuine external cancel (e.g. server shutdown): cancel the
+            # child so no orphan outlives us, then restore today's
+            # propagate-up semantics.
+            chat_task.cancel()
+            raise
+        watcher.cancel()
         if result.stream is not None:
             from starlette.responses import StreamingResponse
 
@@ -273,6 +323,7 @@ class App:
                          for bid, st in self.states.items()},
             "queued": len(self.router.waiting),
             "decisions": self.router.decisions[-50:],
+            "shed": self.router.shed_summary(),
         })
 
     async def view(self, _request):
