@@ -3,6 +3,38 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.4.4 — 2026-12-23
+
+### Fixed
+
+- **The decision table no longer reads a client abandon as a prediction
+  miss.** Every streaming request that completed or died was stamped with
+  its measured duration, so a client that walked away mid-generation
+  showed a short "actual" beside the full-response ETA - which looks
+  exactly like the router over-promising, but the generation simply never
+  ran to completion. Live on 0.4.2/0.4.3: 31 of the last 48 decision rows
+  were client cancels (the app on pc1 gives up on huge-context streams
+  after long queue waits), so the ETA-vs-actual comparison read far worse
+  than the router's real accuracy. Streams now carry a verdict: rows the
+  client abandoned are marked **cancelled** (muted, with the elapsed time
+  and first-token time kept as facts), rows where the engine broke the
+  connection mid-stream are marked **error**, and completed streams are
+  unchanged - no marker, lean log. Display-only: routing, watchdogs,
+  failover and teardown are untouched, and the stamp is cosmetic - a
+  failed stamp never blocks teardown.
+- **Disconnect during prefill no longer leaves "~running" forever.** A
+  client that cancels while the request is still in prefill (before the
+  relay loop exists) freed its slot but never stamped the decision row,
+  so the dashboard kept counting up a duration for a request that was
+  long dead. That path now stamps the row cancelled too.
+
+### Known limitations (0.5.x candidates)
+
+- Unchanged from 0.4.3: cache-state-blind routing/ETA bias, and
+  overhead-dominated tiny-remainder prefill samples. The ETA accuracy
+  work (learned cache-hit discount for the displayed prediction) is
+  scoped as 0.5.0; this release only makes the comparison honest.
+
 ## 0.4.3 — 2026-12-23
 
 ### Fixed
