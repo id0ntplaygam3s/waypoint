@@ -261,6 +261,44 @@ async def test_dashboard_served_at_root(fake_launcher, waypoint_launcher, tmp_pa
     assert API_KEY not in r.text
 
 
+async def test_dashboard_html_is_no_cache(fake_launcher, waypoint_launcher,
+                                          tmp_path):
+    """0.5.0 workstream D: the dashboard is an operator tool - a stale
+    cached copy after a deploy shows old stats/decisions and wastes
+    debugging time. The HTML response must carry Cache-Control: no-cache so
+    every load revalidates (same rationale as the SSE stream header)."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.get("/")
+    assert r.status_code == 200
+    assert r.headers.get("cache-control") == "no-cache"
+
+
+async def test_api_routes_keep_their_cache_semantics(fake_launcher,
+                                                     waypoint_launcher,
+                                                     tmp_path):
+    """0.5.0 workstream D: no-cache is for the dashboard HTML ONLY. The
+    JSON API routes (/_status, /_view, /v1/models) must NOT pick up the
+    dashboard's cache header - their caching semantics (and auth) are
+    untouched by this change."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        # /_status and /_view are public; /v1/models needs the API key -
+        # the point is the cache header, not auth, so pass auth where needed
+        for path, hdrs in (("/_status", {}), ("/_view", {}),
+                           ("/v1/models", auth())):
+            r = await c.get(path, headers=hdrs)
+            assert r.status_code == 200, path
+            # no cache-control inherited from the dashboard change
+            assert r.headers.get("cache-control") is None, path
+
+
 # ---------- admin API ----------
 
 async def test_admin_login_and_csrf(fake_launcher, waypoint_launcher, tmp_path):
