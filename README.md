@@ -4,10 +4,28 @@
 
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
-![version](https://img.shields.io/badge/version-0.3.5-blue)
+![version](https://img.shields.io/badge/version-0.4.1-blue)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)
+
+## Contents
+
+- [The problem](#the-problem)
+- [How it works](#how-it-works)
+- [Features](#features)
+- [Use cases](#use-cases)
+- [How this compares](#how-this-compares)
+- [Quick start (Docker Compose)](#quick-start-docker-compose)
+- [Configuration](#configuration)
+- [API examples](#api-examples)
+- [Backend requirements](#backend-requirements)
+- [Security notes](#security-notes)
+- [Simulated benchmark](#simulated-benchmark)
+- [Limitations](#limitations)
+- [Development & testing](#development--testing)
+- [Contributing](#contributing)
+- [License](#license)
 
 ## The problem
 
@@ -103,6 +121,37 @@ duration — the dashboard shows predicted vs actual side by side.
   picks the slow box.
 - Local tooling (agents, IDE assistants, scripts) that should survive a box
   going offline without reconfiguration.
+
+## How this compares
+
+"LLM proxy" covers two different jobs, and most software in the space does
+the other one. An **API gateway** (LiteLLM, Kong AI Gateway, and similar)
+answers *"which key, budget or vendor should this call go through?"* —
+auth, rate limits, spend tracking, a large provider catalog. A **fleet
+router** answers *"of the boxes I run, which finishes this request
+soonest?"* Waypoint is the second, and deliberately does not do the first.
+
+| | Waypoint (fleet router) | API gateways (LiteLLM & co.) | plain LBs (nginx, HAProxy) |
+|---|---|---|---|
+| Routing signal | learned per-request ETA: cold load + queue residue + prefill + decode − prompt-cache discount | static strategies (shuffle, least-busy, latency averages) + configured fallback chains | connection/request counts, no LLM semantics |
+| Cold-start aware | yes — a cold load is priced into the ETA, so a warming box is skipped while a warm one idles | no — assumes backends are always up | no |
+| Learns from traffic | yes — EWMA of each box's real decode/prefill speeds and cold-load times, persisted across restarts | rolling latency averages; no physical model of the backend | no |
+| Prompt-cache stickiness | yes — the cache discount changes routing decisions and first-token predictions | not part of routing | no |
+| Keys / budgets / spend / vendor catalog | simple client keys — by design | the main strength | n/a |
+| Footprint | one container, ~3 dependencies, SQLite | heavier; typically a database (and Redis at scale) | light |
+
+Two consequences worth stating plainly:
+
+- **If you need multi-tenant billing, spend caps or a vendor catalog, use a
+  gateway** — Waypoint won't grow those. The two stack cleanly: a gateway in
+  front for auth and billing, Waypoint behind it as a single OpenAI-compatible
+  backend for the fleet.
+- **Kubernetes AI gateways** (Gateway API Inference Extension, llm-d, AIBrix)
+  are the closest relatives in spirit — prefix-cache-aware scoring — but they
+  assume a cluster, an Envoy data plane and always-warm pods. Waypoint assumes
+  a home lab: a handful of boxes, engines that unload from VRAM when idle,
+  uneven hardware. What that focus costs is listed under
+  [Limitations](#limitations) below.
 
 ## Quick start (Docker Compose)
 
