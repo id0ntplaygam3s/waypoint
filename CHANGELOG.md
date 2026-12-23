@@ -5,9 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
 
 ## 0.5.1 — 2026-12-23
 
-The 2026-12-23 heavy-load saturation benchmarks (remote-only pool, 96 long
-jobs at concurrency 24) dropped 25/96 and 38/96 requests — every single one
-a terminal 502 at `total_s ≈ 120.0`. The drop mechanism was NOT ETA
+Under sustained heavy load, the remote-only configuration (fast local
+backend disabled — e.g. a gaming PC being used for gaming) dropped up to 40%
+of requests: two recorded runs at 24 concurrent long-context requests
+completed 71/96 and 58/96, and every single failure was a terminal 502 at
+`total_s ≈ 120.0`. The drop mechanism was NOT ETA
 over-commitment (median ETA calibration ran ~1.0× of actual work on both
 runs; the tails — ~10–20% of s1 jobs predicted up to ~12× fast, cache hits
 predicted far slow — skewed routing but killed nobody): it was the fixed
@@ -38,8 +40,8 @@ environment.
   `queue_max_wait_s` (120): fast fleets keep the 0.5.0 behaviour to the
   second, and cold start (nothing observed) is the floor — no shedding
   regression before anything is known. `queue_ceiling_s` (default 0 =
-  off) caps growth for operators who want a hard bound. Replay of both
-  drop runs: p90 × 1.4 keeps 25/25 and 38/38 of the waiters the old cap
+  off) caps growth for operators who want a hard bound. Replay of the
+  recorded drop scenarios: p90 × 1.4 keeps 25/25 and 38/38 of the waiters the old cap
   killed, past the floor.
 - **A stalled fleet no longer makes waiters queue behind a corpse.**
   Stall detection sheds waiters early when the fleet shows no sign of
@@ -77,8 +79,8 @@ environment.
   anything keeps the floor (correct — there is no evidence to grow on).
 - The lifetime window is rolling (64 samples): a regime change re-sizes
   the deadline after a few completions, not instantly.
-- The saturation benchmark's client counts 429 as a non-ok response: the
-  adaptive deadline is designed to prevent sheds under benchmark load,
+- The load-test client counts 429 as a non-ok response: the
+  adaptive deadline is designed to prevent sheds under heavy load,
   with 429 + Retry-After as the honest net for pathological cases only.
 
 ## 0.5.0 — 2026-12-23
