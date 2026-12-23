@@ -185,11 +185,25 @@ class Backend:
     seed_cold_load_s: float = 0.0      # seconds to load model when unloaded
     idle_unload_s: float = 0.0         # engine unloads after this idle (0 = never)
     health_url: str = ""               # non-waking probe URL (default: base_url host + /health)
+    # GPU thermal guard (0.5.0, opt-in): poll temperature, hold this backend
+    # out of routing while hot, release when cool. The hold is runtime-only -
+    # it never touches `enabled`, so a manual disable survives a cool-down.
+    thermal_guard: bool = False
+    thermal_disable_c: float = 90.0    # hold at or above this temperature
+    thermal_resume_c: float = 70.0     # release at or below this temperature
+    temp_url: str = ""                 # explicit JSON temperature endpoint (default: engine /metrics)
     # "best" ordering is user-configured (mission rule 5): higher = better quality.
     quality: int = 0
 
     def __post_init__(self):
         _coerce_field_types(self)
+        # cross-field door rule: hysteresis needs a real gap, or the guard
+        # would oscillate engage/release on a single reading
+        if self.thermal_resume_c >= self.thermal_disable_c:
+            raise ValueError(
+                f"Backend.{self.id}: thermal_resume_c "
+                f"({self.thermal_resume_c}) must be below thermal_disable_c "
+                f"({self.thermal_disable_c})")
         # Which fields were set explicitly (present in the config file, or
         # sent through the dashboard). None = untracked (programmatic
         # construction, e.g. tests): is_manual() then falls back to "value
@@ -284,6 +298,10 @@ class Settings:
     request_timeout_s: float = 600.0
     shadow_strategies: list[str] = field(default_factory=lambda: ["round_robin", "fixed_priority"])
     best_order: list[str] = field(default_factory=list)    # backend ids, best first (rule 5)
+    # thermal guard poll cadence (0.5.0): how often each guarded backend's
+    # temperature is read. 0 disables polling (guards idle). Temperature
+    # moves in tens of seconds, so this stays far slower than /health.
+    thermal_interval_s: float = 20.0
 
     def __post_init__(self):
         _coerce_field_types(self)

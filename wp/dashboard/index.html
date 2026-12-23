@@ -391,6 +391,20 @@
           <span class="small muted" id="vision_hint"></span>
         </div>
       </fieldset>
+      <fieldset>
+        <legend>thermal guard <span class="small muted">(optional)</span></legend>
+        <div class="row">
+          <label class="switch" data-tip="On: Waypoint polls this box's GPU temperature and holds it out of routing while hot, releasing when a reading cools it. Off (default): temperature is never read. The hold is temporary — your &quot;routes traffic&quot; switch is never touched."><input type="checkbox" id="f_thermal_guard"> hold this box when its GPU is too hot</label>
+        </div>
+        <div class="fgrid">
+          <div class="field"><span data-tip="Temperature at/above which the guard holds this box out of routing.">hold at °C<span class="why">router stops dispatching here at or above this temperature</span></span>
+            <input id="f_thermal_disable_c" type="number" step="any"></div>
+          <div class="field"><span data-tip="Temperature at/below which a held box is released back into routing. Must stay below the hold threshold — the gap is the hysteresis that stops flip-flopping.">resume at °C<span class="why">routing resumes at or below this; must be below hold-at</span></span>
+            <input id="f_thermal_resume_c" type="number" step="any"></div>
+          <div class="field"><span data-tip="Where the temperature is read from. Empty = the engine's own /metrics (Strata-style JSON). Point this at any JSON endpoint exposing a temperature if your engine differs.">temp url<span class="why">JSON temperature endpoint; empty = engine /metrics</span></span>
+            <input id="f_temp_url" placeholder="default: engine /metrics" autocomplete="off"></div>
+        </div>
+      </fieldset>
       <div class="warn" id="formwarn" style="display:none"></div>
       <div class="row actions">
         <button class="primary" id="savebtn" data-tip="Validate and save — on add, Waypoint begins probing the new backend immediately.">Save</button>
@@ -607,12 +621,15 @@ function renderFleet(st) {
     } else if (b.state === "online_loaded") unload = `stays loaded`;
     card.innerHTML =
       `<div class="top"><span class="badge ${cls}" data-tip="Engine state &quot;${esc(b.state)}&quot;. ${esc(STATE_TIP[b.state] || "")}">${esc(STATE_LABEL[b.state] || b.state)}</span>` +
+      (b.thermal_hold ? `<span class="badge b-red" data-tip="Thermal guard: GPU is at/above the hold threshold — the router keeps new work off this box until a reading cools it below the resume threshold. The engine itself is healthy.">THERMAL HOLD</span>` : "") +
       `<span class="name" data-tip="Backend id — edit its settings in the Backends table under Admin.">${esc(bid)}</span></div>` +
       (b.model ? `<div class="sub" data-tip="Model the engine currently reports it serves.">${esc(b.model)}</div>` : "") +
       `<div class="kv">` +
       `<span data-tip="In-flight requests right now vs the parallel slots this machine handles.">slots <b>${b.active} / ${b.slots ?? "?"}</b></span>` +
       `<span data-tip="Learned output speed from real traffic (moving average). &quot;—&quot; until a request completes here — config seeds may be guiding routing meanwhile.">decode <b>${b.decode_tps ? fmtNum(b.decode_tps) + " tok/s" : "—"}</b></span>` +
-      `<span data-tip="Round-trip time of the last health probe. Rising numbers can mean the box is getting busy.">latency <b>${b.latency_ms == null ? "—" : b.latency_ms + " ms"}</b></span></div>` +
+      `<span data-tip="Round-trip time of the last health probe. Rising numbers can mean the box is getting busy.">latency <b>${b.latency_ms == null ? "—" : b.latency_ms + " ms"}</b></span>` +
+      (b.temp_c != null ? `<span data-tip="Last GPU temperature the thermal guard read. Routing resumes on its own once a reading cools below the resume threshold.">gpu <b>${Number(b.temp_c).toFixed(1)} °C</b></span>` : "") +
+      `</div>` +
       (unload ? `<div class="kv"><span data-tip="Idle-unload window as reported by the engine — the countdown restarts with each request. After unload the first request pays a cold load.">${unload}</span></div>` : "") +
       (b.last_error ? `<div class="err" data-tip="Last error seen from this backend.">${esc(b.last_error)}</div>` : "");
     fleet.appendChild(card);
@@ -1018,6 +1035,10 @@ function openForm(b) {
   $("f_enabled").checked = b ? b.enabled !== false : true;
   $("f_tools").checked = b ? b.tools !== false : true;
   $("f_vision").checked = b ? !!b.vision : false;
+  $("f_thermal_guard").checked = b ? !!b.thermal_guard : false;
+  $("f_thermal_disable_c").value = b ? b.thermal_disable_c : 90;
+  $("f_thermal_resume_c").value = b ? b.thermal_resume_c : 70;
+  $("f_temp_url").value = b ? (b.temp_url || "") : "";
   // auto/manual state: trust the server's explicit set; fall back to
   // "differs from the default = manual" when talking to an older server
   formDetected = (b && b.detected) || {};
@@ -1054,6 +1075,10 @@ function collectForm() {
     quality: n("f_quality"),
     enabled: $("f_enabled").checked, tools: $("f_tools").checked,
     vision: isAuto("vision") ? null : $("f_vision").checked,
+    thermal_guard: $("f_thermal_guard").checked,
+    thermal_disable_c: n("f_thermal_disable_c") || 90,
+    thermal_resume_c: n("f_thermal_resume_c") || 70,
+    temp_url: $("f_temp_url").value.trim(),
   };
   for (const line of $("f_serves").value.split("\n")) {
     const i = line.indexOf("=");

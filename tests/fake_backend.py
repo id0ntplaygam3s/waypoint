@@ -189,6 +189,10 @@ class FakeEngine:
         # buggy-engine emulation: usage.completion_tokens = Infinity, the
         # bare JSON literal Python's json.dumps writes for float("inf")
         self.infinite_usage = False
+        # GPU temperature for /metrics' hardware.gpu_temp (thermal guard
+        # tests, 0.5.0). None = the key is absent entirely, like a stock
+        # llama.cpp export the guard must simply not see a temperature in.
+        self.gpu_temp = None
         # stretch non-stream completions (mid-flight admin drills)
         self.slow_s = 0.0
         self.requests_started = 0
@@ -488,7 +492,7 @@ class FakeEngine:
     # ---------- metrics ----------
     def metrics(self) -> dict:
         loading = self.loading_until is not None and time.time() < self.loading_until
-        return {
+        m = {
             "engine": {"model": self.cfg.model, "version": "fake",
                        "max_context": self.cfg.n_ctx},
             "live": {
@@ -501,6 +505,11 @@ class FakeEngine:
             "requests_failed": self.requests_failed,
             "load_count": self.load_count,
         }
+        # Strata 0.2.x shape: nested hardware.gpu_temp, only when the lever
+        # is set (None keeps the key absent - the guard's "no reading")
+        if self.gpu_temp is not None:
+            m["hardware"] = {"gpu_temp": self.gpu_temp}
+        return m
 
 
 def _count_prompt_tokens(body: dict) -> int:
