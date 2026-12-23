@@ -50,7 +50,9 @@ class BackendStats:
     kill_streak: int = 0           # consecutive TTFT watchdog kills with no
                                    # completion between (storm-breaker: the
                                    # 2nd consecutive kill pulls fully onto
-                                   # the bound; any completion resets)
+                                   # the bound - or, with nothing learned
+                                   # yet, seeds the censored bound; any
+                                   # completion resets)
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -324,9 +326,7 @@ class Learner:
         Two guards keep the correction safe:
           - pull DOWN only, and only toward the bound: an estimate already
             below it is left alone (a kill says nothing about a machine the
-            router already believes is slow), and the bound is never allowed
-            to SEED an estimate - a backend with no learned rate keeps its
-            config prior untouched instead of believing a censored number;
+            router already believes is slow);
           - the proxy only calls this for warm dispatches (an idle backend's
             kill conflates cold load with prefill) - see wp/proxy.py.
         Storm-breaker escalation: the FIRST kill is a gentle alpha step, but
@@ -337,6 +337,20 @@ class Learner:
         streak (record_request), so a healthy machine is never punished
         twice for one bad window.
 
+        Censored seeding (storm hardening): a backend with NO learned rate
+        is priced off the config seed, so the old "bound never seeds" guard
+        made kills powerless exactly where they were needed - prefill_tps
+        == 0 failed the pull-down gate, retries reused the same too-short
+        window, and only a manual stats reset broke the loop (the live
+        0.4.1 storm). At the escalation point (2nd consecutive kill) the
+        bound now SEEDS the unlearned estimate: a censored measurement
+        beats an unused prior that real traffic has just contradicted
+        twice. The seed spends the first-observation slot (n_prefill_obs =
+        1) so the next real completion blends toward the measurement
+        instead of back toward the falsified seed. A SINGLE kill still
+        never seeds - weak evidence, one kill can be a transient
+        contention episode.
+
         prompt_tokens is the chars/4 estimate (the engine never answered, so
         its real count is unknowable); the learned token_ratio scales the
         bound into engine-token units like every other correction."""
@@ -346,12 +360,27 @@ class Learner:
         st.kill_streak += 1
         ratio = st.token_ratio if st.token_ratio > 0 else 1.0
         bound = prompt_tokens * ratio / window_s
-        if st.prefill_tps > 0 and bound < st.prefill_tps:
-            if st.kill_streak >= 2:
-                st.prefill_tps = max(bound, 1.0)
-            else:
-                st.prefill_tps = max((1 - self.alpha) * st.prefill_tps
-                                     + self.alpha * bound, 1.0)
+        if st.prefill_tps > 0:
+            if bound < st.prefill_tps:
+                if st.kill_streak >= 2:
+                    st.prefill_tps = max(bound, 1.0)
+                else:
+                    st.prefill_tps = max((1 - self.alpha) * st.prefill_tps
+                                         + self.alpha * bound, 1.0)
+        elif st.kill_streak >= 2:
+            # Censored seeding (storm hardening): nothing learned yet, so
+            # the router prices this box off the config seed - and two
+            # consecutive kills have just contradicted that seed with real
+            # traffic. The old guard left kills powerless here (the pull
+            # gate needs prefill_tps > 0): retries reused the same too-short
+            # window and only a manual stats reset broke the loop. The
+            # bound is a censored MEASUREMENT and strictly more honest than
+            # the unused prior - seed with it, at the escalation point only
+            # (a single kill is weak evidence). Spending the first-
+            # observation slot keeps the falsified seed from re-entering on
+            # the next completion (n_prefill_obs == 0 would blend with it).
+            st.prefill_tps = max(bound, 1.0)
+            st.n_prefill_obs = 1
         self._persist(backend_id)
 
     def record_load(self, backend_id: str, load_s: float,

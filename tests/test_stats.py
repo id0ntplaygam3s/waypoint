@@ -676,12 +676,14 @@ def test_record_overrun_pulls_toward_the_bound(tmp_path):
 
 
 def test_record_overrun_guards(tmp_path):
-    """The safety rails on censored learning: never seed an unlearned
-    estimate, never pull UP, ignore nonsense inputs, never sink below the
+    """The safety rails on censored learning: a SINGLE kill never seeds an
+    unlearned estimate (two consecutive kills do - the censored-seed test
+    below), never pull UP, ignore nonsense inputs, never sink below the
     1.0 tok/s floor."""
     l = Learner(str(tmp_path / "db.sqlite"))
-    # no learned rate -> the kill must not seed one (the router's seed
-    # prior stays in charge until real samples arrive)
+    # no learned rate -> a SINGLE kill must not seed one (weak evidence:
+    # the router's seed prior stays in charge; the escalation-point seed
+    # is tested in test_overrun_seeds_censored_bound_when_nothing_learned)
     l.record_overrun("fresh", prompt_tokens=600, window_s=3.4)
     assert l.get("fresh").prefill_tps == 0.0
     # bound above the estimate -> no signal (or a mislabelled cold window):
@@ -738,6 +740,67 @@ def test_kill_streak_escalates_and_resets_on_completion(tmp_path):
     l2 = Learner(str(tmp_path / "db.sqlite"))
     assert l2.get("b").kill_streak == 1
     l2.close()
+
+
+def test_overrun_seeds_censored_bound_when_nothing_learned(tmp_path):
+    """Storm hardening (residual-gap seal): the 0.4.1 pull-down gate
+    (prefill_tps > 0) meant a backend that had NEVER learned a rate could
+    not be corrected by kills at all - the router kept pricing its
+    windows off the optimistic config seed, every retry died on the same
+    window, and only a manual stats reset broke the loop (the live 0.4.1
+    storm: prefill_tps == 0 on both boxes, 502s until the owner reset).
+    At the escalation point - the 2nd consecutive kill with no completion
+    between - an unlearned backend is now SEEDED with the censored bound:
+    a measurement beats an unused prior. A single kill still must not
+    seed (weak evidence - transient contention), and the seed consumes
+    the first-observation slot so the config prior cannot re-enter on the
+    next completion."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    bound = 600 / 3.4                          # ~= 176 tok/s
+    # kill 1 on a cold box: weak evidence, the seed prior stays in charge
+    l.record_overrun("cold", prompt_tokens=600, window_s=3.4)
+    st = l.get("cold")
+    assert st.kill_streak == 1
+    assert st.prefill_tps == 0.0
+    # kill 2 (consecutive): the escalation point seeds the censored bound
+    l.record_overrun("cold", prompt_tokens=600, window_s=3.4)
+    assert st.kill_streak == 2
+    assert st.prefill_tps == pytest.approx(max(bound, 1.0))
+    assert st.n_prefill_obs == 1               # slot spent: no re-seeding
+    # the seed survives a restart like every other correction
+    l.close()
+    l2 = Learner(p)
+    assert l2.get("cold").prefill_tps == pytest.approx(bound)
+    assert l2.get("cold").n_prefill_obs == 1
+    l2.close()
+
+
+def test_seeded_bound_anchors_completions_not_the_config_seed(tmp_path):
+    """The spent first-observation slot is what makes the seal hold: with
+    n_prefill_obs left at 0, the next real completion would blend the
+    seeded bound away with the OPTIMISTIC config seed (0.8 * seed + ...)
+    and re-open the storm on the first success. Anchored on the bound,
+    completions pull the estimate toward the measured rate - the censored
+    number is a prior like any other, not a verdict."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    bound = 600 / 3.4
+    l.record_overrun("cold", prompt_tokens=600, window_s=3.4)
+    l.record_overrun("cold", prompt_tokens=600, window_s=3.4)   # seeds
+    # real completion: 1500 uncached tokens in 1.5 s -> 1000 tok/s measured
+    # (the config seed says 1500 - the blend must start from the bound)
+    l.record_request("cold", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.5, decode_s=0.32, seed_prefill_tps=1500.0)
+    st = l.get("cold")
+    assert st.kill_streak == 0                 # completion: storm-breaker backs off
+    assert st.prefill_tps == pytest.approx(0.8 * bound + 0.2 * 1000)
+    assert st.prefill_tps < 1500               # the seed did NOT re-enter
+    # further completions converge on the measured rate
+    l.record_request("cold", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.5, decode_s=0.32)
+    assert st.prefill_tps == pytest.approx(
+        0.8 * (0.8 * bound + 0.2 * 1000) + 0.2 * 1000)
+    l.close()
 
 
 def test_token_ratio_learns_and_guards(tmp_path):
