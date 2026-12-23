@@ -29,6 +29,7 @@ from .discovery import Detected, Discoverer
 from .proxy import Proxy
 from .router import Router
 from .stats import Learner
+from .thermal import ThermalGuard
 
 log = logging.getLogger("waypoint")
 
@@ -61,6 +62,11 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
         det = st.detected or {}
         d["detected"] = {k: v for k, v in det.items() if k in AUTO_FIELDS}
         d["effective"] = {f: st.eff(f) for f in AUTO_FIELDS}
+        # live thermal picture (0.4.5): last reading + guard latch. These
+        # are runtime facts, not config - they never round-trip through a
+        # PATCH (the dataclass fields above carry the user's intent only).
+        d["temp_c"] = st.temp_c
+        d["thermal_hold"] = st.thermal_hold
     return d
 
 
@@ -122,6 +128,11 @@ class App:
         self.discoverer = Discoverer(self.states, self.detected,
                                      interval=config.settings.discover_interval_s,
                                      timeout=config.settings.probe_timeout_s)
+        # optional GPU thermal guard (0.4.5): slow-cadence temp poll +
+        # hysteresis latch that holds hot boxes out of routing. Interval 0
+        # (or no backend with thermal_guard) makes it a no-op.
+        self.thermal = ThermalGuard(self.states,
+                                    interval=config.settings.thermal_interval_s)
         self.proxy = Proxy(config, self.states, self.router, self.learner,
                            prober=self.prober)
         self.sessions: dict[str, float] = {}     # token -> expiry
@@ -250,7 +261,9 @@ class App:
                                                if st.last_busy else None),
                                "failures": st.failures, "last_error": st.last_error,
                                "model": st.observed.get("model", ""),
-                               "idle_unload_s": st.eff("idle_unload_s")}
+                               "idle_unload_s": st.eff("idle_unload_s"),
+                               "temp_c": st.temp_c,
+                               "thermal_hold": st.thermal_hold}
                          for bid, st in self.states.items()},
             "queued": len(self.router.waiting),
             "decisions": self.router.decisions[-50:],
@@ -404,9 +417,19 @@ class App:
                 # validate EVERY value before applying any: a half-applied
                 # PATCH would leave memory diverged from the saved file
                 try:
+                    coerced = {}
                     for k, v in data.items():
                         if k in Backend.__dataclass_fields__ and v is not None:
-                            _coerce_field(b, k, v)
+                            coerced[k] = _coerce_field(b, k, v)
+                    # the door rule Backend.__post_init__ enforces at load
+                    # time, cross-checked here: resume at/above disable
+                    # leaves no hysteresis gap (oscillation, or a hold that
+                    # engages and releases on one reading). PATCH mutates in
+                    # place, so the constructor never re-runs.
+                    if (coerced.get("thermal_resume_c", b.thermal_resume_c)
+                            >= coerced.get("thermal_disable_c", b.thermal_disable_c)):
+                        raise ValueError(
+                            "thermal_resume_c must be below thermal_disable_c")
                 except ValueError as e:
                     return JSONResponse({"error": str(e)}, status_code=400)
                 for k, v in data.items():
@@ -516,12 +539,14 @@ class App:
         self._config_path = getattr(self, "_config_path", "config.json")
         self.prober.start()
         self.discoverer.start()
+        self.thermal.start()
         log.info("waypoint up: %d backends, port %d", len(self.config.backends),
                  self.config.settings.listen_port)
 
     async def _shutdown(self):
         await self.discoverer.stop()
         await self.prober.stop()
+        await self.thermal.stop()
         await self.proxy.aclose()
         self.detected.close()
         self.learner.close()

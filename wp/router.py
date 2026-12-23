@@ -101,6 +101,14 @@ class Router:
         if not b.enabled:
             br.reason = "disabled"
             return br
+        # thermal hold (0.4.5): the guard latched this box hot; routing
+        # skips it until a proven cool reading releases the latch. This is
+        # a runtime gate, not the user's enabled flag - a manual disable
+        # survives a cool-down and vice versa.
+        if st.thermal_hold:
+            t = f"{st.temp_c:.1f} C" if st.temp_c is not None else "temp unknown"
+            br.reason = f"thermal hold ({t})"
+            return br
         if job.needs_tools and not b.tools:
             br.reason = "no tool support"
             return br

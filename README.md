@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
-![version](https://img.shields.io/badge/version-0.4.4-blue)
+![version](https://img.shields.io/badge/version-0.4.5-blue)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)

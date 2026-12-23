@@ -72,6 +72,13 @@ class BackendState:
     # engine-reported AUTO_FIELDS values, or None when no discovery store is
     # wired (unit tests, benchmark scripts). Read by eff().
     detected: dict | None = None
+    # GPU thermal guard runtime state (wp/thermal.py, 0.4.5). Runtime-only:
+    # temp_c is the last reading (None = never/unreadable), thermal_hold is
+    # the hysteresis latch the router respects, temp_seen is when temp_c was
+    # read (wall time; the dashboard shows the age).
+    temp_c: float | None = None
+    thermal_hold: bool = False
+    temp_seen: float | None = None
 
     @property
     def id(self) -> str:

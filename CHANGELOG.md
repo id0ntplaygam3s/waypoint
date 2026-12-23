@@ -3,6 +3,38 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.4.5 — 2026-12-23
+
+### Added
+
+- **Optional per-backend GPU thermal guard.** A backend with
+  `thermal_guard: true` gets its GPU temperature polled on a slow cadence
+  (`settings.thermal_interval_s`, default 20 s; 0 disables polling). At or
+  above `thermal_disable_c` (default 90 °C) the router holds the box out of
+  dispatching; a proven cool reading at or below `thermal_resume_c`
+  (default 70 °C) releases it. Off by default — nothing is read unless you
+  opt a backend in.
+  - **Runtime-only hold.** The guard never touches `enabled`: a manual
+    disable survives a cool-down and vice versa; the dashboard keeps
+    showing your intent unchanged.
+  - **Temperature source.** `temp_url` when set (any JSON endpoint), else
+    the engine's own `/metrics` — Strata-style `hardware.gpu_temp` JSON
+    (verified on the live fleet); a stock llama.cpp's Prometheus text
+    simply parses to nothing. The poll sends the backend's configured key
+    as Bearer; a 401 there is "temp unknown", never a health strike.
+  - **Fail-safe rules.** Unknown readings never engage a hold (a
+    misconfigured source can't take boxes out of rotation); a hold releases
+    only on a real cool reading, never on silence; readings outside
+    −40…150 °C are treated as no reading at all; hysteresis between the
+    two thresholds (and a config door rule rejecting
+    resume ≥ disable) stops oscillation on a single noisy reading.
+  - **Visibility.** `/_status` backends carry `temp_c` + `thermal_hold`;
+    the dashboard fleet card shows the last reading and a THERMAL HOLD
+    badge; the backend form grows a thermal-guard section; the admin
+    backend PATCH enforces the same door rule (400, nothing applied).
+  - Polling skips manually-disabled and OFFLINE backends — the prober owns
+    their health; the guard owns only temperature.
+
 ## 0.4.4 — 2026-12-23
 
 ### Fixed
