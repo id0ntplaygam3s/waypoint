@@ -279,7 +279,7 @@
   <div class="tablewrap">
     <table id="decisions">
       <thead><tr><th data-tip="When the router made this decision. Click a row (or focus it and press Enter) for the full breakdown.">when</th><th data-tip="Model the client asked for (after alias resolution).">model</th><th data-tip="Backend this request was routed to.">→ backend</th>
-      <th class="num" data-tip="Predicted time-to-completion when the router chose: queue wait + model load if cold + prefill + generation, minus any prompt-cache saving.">ETA</th><th class="num" data-tip="Measured decision-to-completion time, next to the prediction. &quot;~&quot; means the request is still running.">actual</th><th data-tip="Why this backend won. A wait for a free slot is stated first.">reason</th><th aria-label="expand"></th></tr></thead>
+      <th class="num" data-tip="Predicted time-to-completion when the router chose: queue wait + model load if cold + prefill + generation, minus any prompt-cache saving.">ETA</th><th class="num" data-tip="Measured decision-to-completion time, next to the prediction. &quot;~&quot; means still running; streams the client abandoned early are marked &quot;cancelled&quot; - that is not a prediction miss.">actual</th><th data-tip="Why this backend won. A wait for a free slot is stated first.">reason</th><th aria-label="expand"></th></tr></thead>
       <tbody><tr><td colspan="7" class="loading">loading…</td></tr></tbody>
     </table>
   </div>
@@ -680,8 +680,13 @@ function detRow(d) {
     .join(" · ");
   const run = d.actual_s == null
     ? ` · <span class="muted">still running</span>`
-    : ` · actual <b>${fmtDur(d.actual_s)}</b>` +
-      (d.ttft_s != null ? ` · first token <b>${fmtDur(d.ttft_s)}</b>` : "");
+    : d.outcome === "cancelled"
+      ? ` · <span class="muted">cancelled after <b>${fmtDur(d.actual_s)}</b></span>` +
+        (d.ttft_s != null ? ` · first token <b>${fmtDur(d.ttft_s)}</b>` : "")
+      : d.outcome === "upstream_error"
+        ? ` · <span class="muted">upstream error after <b>${fmtDur(d.actual_s)}</b></span>`
+        : ` · actual <b>${fmtDur(d.actual_s)}</b>` +
+          (d.ttft_s != null ? ` · first token <b>${fmtDur(d.ttft_s)}</b>` : "");
   // eta_s is the prediction made at dispatch; the wait already happened
   const waitNote = queueS >= 0.05 ? `${fmtDur(queueS)} wait + ` : "";
   return `<tr class="det"><td colspan="7"><div class="det">` +
@@ -709,8 +714,19 @@ function renderDecisions(st, force) {
   for (const d of list) {
     const key = decKey(d);
     const open = expandedDec.has(key);
-    const actual = d.actual_s != null ? fmtDur(d.actual_s)
-      : `<span class="muted" data-tip="Still running — elapsed since the decision.">~${fmtDur(Math.max(0, now - d.ts))}</span>`;
+    let actual;
+    if (d.outcome === "cancelled") {
+      // the CLIENT abandoned the stream: the ETA predicted a full response
+      // that never ran to completion - showing the short elapsed time
+      // beside it reads as a prediction miss, so mark the verdict instead
+      actual = `<span class="muted" data-tip="Client closed the stream early — the ETA predicted a full response that never ran.">cancelled</span>`;
+    } else if (d.outcome === "upstream_error") {
+      actual = `<span data-tip="The engine broke mid-stream — see the waypoint log.">error</span>`;
+    } else if (d.actual_s != null) {
+      actual = fmtDur(d.actual_s);
+    } else {
+      actual = `<span class="muted" data-tip="Still running — elapsed since the decision.">~${fmtDur(Math.max(0, now - d.ts))}</span>`;
+    }
     rows.push(
       `<tr class="dec" tabindex="0" role="button" aria-expanded="${open}" data-key="${esc(key)}">` +
       `<td class="muted"><span class="chev">▶</span>${ago(d.ts)}</td>` +

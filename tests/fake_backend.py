@@ -153,6 +153,8 @@ class FakeEngine:
         self.stall = False
         self.fail_next = 0
         self.mid_stream_fail_after: int | None = None   # N chunks then abort
+        self.cut_connection = False              # with mid_stream_fail_after:
+                                                 # drop the connection, not EOF
         self.noise = False                    # emit heartbeats before content
         # thinking-model levers (standard OpenAI-compatible wire shapes;
         # the default mimics the DeepSeek/vLLM/SGLang reasoning_content
@@ -422,7 +424,10 @@ class FakeEngine:
                         if (self.mid_stream_fail_after is not None
                                 and fin.tokens_emitted >= self.mid_stream_fail_after):
                             # abort mid-stream: close without finish reason
-                            raise _StreamAbort()
+                            # (cut_connection: drop the TCP connection instead
+                            # of a clean early EOF, so the client sees a
+                            # transport error, not a short stream)
+                            raise _StreamCut() if self.cut_connection else _StreamAbort()
                         if (self.reasoning_interleave
                                 and r_done < self.reasoning_tokens):
                             # interleaved thinking: one reasoning delta
@@ -569,6 +574,11 @@ def _usage_sse(chunk_id: str, body: dict, reasoning_tokens: int,
 
 class _StreamAbort(Exception):
     """Internal: simulate upstream dying mid-stream."""
+
+
+class _StreamCut(Exception):
+    """Internal: like _StreamAbort but UNCAUGHT - the generator dies and
+    uvicorn drops the connection, so the client sees a transport error."""
 
 
 def _chat_completion(body: dict, tokens: int, reasoning: int = 0,

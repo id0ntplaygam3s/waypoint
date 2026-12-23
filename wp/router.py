@@ -417,27 +417,44 @@ class Router:
         """External trigger for re-evaluation: 'slot_freed', 'state_change', 'overrun'."""
         await self._pump()
 
-    async def finish(self, job: Job) -> None:
-        """Request finished (or cancelled after dispatch): free the slot, re-pump."""
+    async def finish(self, job: Job, outcome: str | None = None) -> None:
+        """Request finished (or cancelled after dispatch): free the slot, re-pump.
+
+        outcome: how the stream ended, when the caller knows - None or "done"
+        stamps the measured duration as before; "cancelled"/"upstream_error"
+        is recorded on the decision row too, so the dashboard can mark it."""
         if job.backend_id and job.handle:
             st = self.states.get(job.backend_id)
             if st is not None:
                 st.last_busy = time.time()   # engine idle timer restarts on output
             self.release_slot(job)
-            await self._stamp_actual(job)
+            await self._stamp_actual(job, outcome)
         await self.on_event("slot_freed")
 
-    async def _stamp_actual(self, job: Job) -> None:
+    async def _stamp_actual(self, job: Job, outcome: str | None = None) -> None:
         """Attach the real duration to this job's decision record so the
         dashboard can show 'actual' beside the predicted ETA. Newest
-        decision for the rid wins (an overrun re-queue appended a second)."""
+        decision for the rid wins (an overrun re-queue appended a second).
+        A non-"done" outcome is recorded on the row as well."""
         async with self._dec_lock:
             for d in reversed(self.decisions):
                 if d["rid"] == job.rid and "actual_s" not in d:
                     d["actual_s"] = round(time.time() - d["ts"], 2)
-                    if job.handle.first_token_at:
+                    if job.handle and job.handle.first_token_at:
                         d["ttft_s"] = round(job.handle.first_token_at - d["ts"], 2)
+                    if outcome and outcome != "done":
+                        d["outcome"] = outcome
                     break
+
+    async def stamp_cancelled(self, job: Job) -> None:
+        """Stamp a dispatched job's decision row cancelled WITHOUT touching
+        slots or the queue: the pre-output client-disconnect path frees the
+        handle synchronously, so only the dashboard record is missing. The
+        caller is already unwinding a cancellation - this must not raise."""
+        try:
+            await self._stamp_actual(job, "cancelled")
+        except Exception:  # noqa: BLE001 - cosmetic stamp, never block teardown
+            pass
 
     def release_slot(self, job: Job) -> None:
         """Synchronously free the slot a dispatched job holds. Idempotent and
