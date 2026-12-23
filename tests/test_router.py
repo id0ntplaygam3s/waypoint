@@ -200,6 +200,33 @@ def test_learned_token_ratio_scales_prefill_window(tmp_path):
     assert r._backend_eta(st, job).prefill == pytest.approx(4.0)
 
 
+def test_consecutive_kills_reprice_the_window_no_reset_needed(tmp_path):
+    """Storm hardening, priced end-to-end: a cold box (nothing learned) is
+    priced off its optimistic config seed - and the seed is exactly what
+    the kills contradict. The 0.4.1 gate blocked every correction at
+    prefill_tps == 0, so retries reused the same too-short window and the
+    fleet only recovered via a manual stats reset. Now the escalation
+    point (2nd consecutive kill) seeds the censored bound into the
+    learner and the very next dispatch prices a realistic window: the
+    router self-corrects from traffic alone."""
+    st = _loaded(mk_state("a", seed_prefill_tps=1500))
+    r = mk_router({"a": st}, tmp_path)
+    job = mk_job("j", out=10)
+    job.input_tokens = 3400
+    # optimistic seed pricing: 3400 / 1500 ~= 2.3 s - the window shape
+    # that killed healthy engines in the live storm
+    assert r._backend_eta(st, job).prefill == pytest.approx(3400 / 1500)
+    # kill 1 (streak 1): weak evidence, the seed stays in charge
+    r.learner.record_overrun("a", prompt_tokens=3400, window_s=30.0)
+    assert r._backend_eta(st, job).prefill == pytest.approx(3400 / 1500)
+    # kill 2 (escalation): 3400 tokens unprocessed in a 30 s window bound
+    # the true rate at ~113 tok/s - the window is now priced on the
+    # measurement, ~13x longer, without any human touching the stats
+    r.learner.record_overrun("a", prompt_tokens=3400, window_s=30.0)
+    assert r.learner.get("a").prefill_tps == pytest.approx(3400 / 30.0)
+    assert r._backend_eta(st, job).prefill == pytest.approx(30.0)
+
+
 # ---------- dispatch queue ----------
 
 async def test_dispatch_waits_for_free_slot(tmp_path):
