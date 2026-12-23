@@ -324,31 +324,39 @@ class FakeEngine:
                       decode_s: float) -> StreamingResponse:
         async def gen():
             chunk_id = f"chatcmpl-{fin.rid}"
-            if self.noise:
-                # heartbeats real engines send before (and between) tokens:
-                # an SSE comment line + an empty-delta chunk. Not output.
-                yield ": keep-alive\n\n"
-                await asyncio.sleep(0.01)
-                yield _sse(chunk_id, {}, finish=None)
-                await asyncio.sleep(0.01)
-            if self.junk_lines:
-                # malformed frames a buggy engine might emit before output:
-                # broken JSON and an unknown-shape payload. Not generation.
-                yield "data: {not json\n\n"
-                yield 'data: {"weird": [1, 2, 3]}\n\n'
-            # cold load was already slept in maybe_wake() before the response
-            # started — counting wake_s again here would double-charge it and
-            # blow the router's TTFT window (load_wait + prefill, counted once)
-            await asyncio.sleep(max(prefill_s, 0.001))
-            fin.first_token_at = time.time()
-            role = "assistant"
-            tool_calls = _tool_call_plan(body, fin.tokens)
-            text = "lorem ipsum " * fin.tokens
-            words = text.split(" ")
-            per_tok = decode_s / max(fin.tokens, 1)
-            per_r = 1.0 / max(self.reasoning_tps if self.reasoning_tps > 0
-                              else self.cfg.decode_tps, 0.001)
+            # Everything from the first heartbeat through the last token is
+            # inside the try below: a client disconnect can land at ANY await
+            # point - during prefill (before the first token) or mid-decode.
+            # Wherever it lands, the CancelledError handler counts the
+            # partial and the finally releases the inflight entry. (With the
+            # prefill sleep outside the try, a disconnect during prefill used
+            # to leak the entry silently - generation stopped but the
+            # accounting never caught up.)
             try:
+                if self.noise:
+                    # heartbeats real engines send before (and between) tokens:
+                    # an SSE comment line + an empty-delta chunk. Not output.
+                    yield ": keep-alive\n\n"
+                    await asyncio.sleep(0.01)
+                    yield _sse(chunk_id, {}, finish=None)
+                    await asyncio.sleep(0.01)
+                if self.junk_lines:
+                    # malformed frames a buggy engine might emit before output:
+                    # broken JSON and an unknown-shape payload. Not generation.
+                    yield "data: {not json\n\n"
+                    yield 'data: {"weird": [1, 2, 3]}\n\n'
+                # cold load was already slept in maybe_wake() before the response
+                # started — counting wake_s again here would double-charge it and
+                # blow the router's TTFT window (load_wait + prefill, counted once)
+                await asyncio.sleep(max(prefill_s, 0.001))
+                fin.first_token_at = time.time()
+                role = "assistant"
+                tool_calls = _tool_call_plan(body, fin.tokens)
+                text = "lorem ipsum " * fin.tokens
+                words = text.split(" ")
+                per_tok = decode_s / max(fin.tokens, 1)
+                per_r = 1.0 / max(self.reasoning_tps if self.reasoning_tps > 0
+                                  else self.cfg.decode_tps, 0.001)
                 if self.reasoning_tokens > 0 and not self.reasoning_interleave:
                     # thinking model: reasoning deltas BEFORE any content
                     # (field name per the reasoning_field lever)
@@ -463,7 +471,8 @@ class FakeEngine:
                     yield "data: [DONE]\n\n"
                 self._complete(fin)
             except asyncio.CancelledError:
-                # client disconnected mid-stream: stop generating, record partial
+                # client disconnected (mid-prefill or mid-stream): stop
+                # generating, record the partial request
                 self.requests_served += 1
                 raise
             except _StreamAbort:

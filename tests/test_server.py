@@ -114,6 +114,37 @@ def _client(base):
     return httpx.AsyncClient(trust_env=False, timeout=15, base_url=base)
 
 
+async def _raw_chat_socket(base, body):
+    """One chat request over a raw socket: send it, hand back the connection
+    so the test can close it WITHOUT ever reading a response - a client that
+    vanishes mid-request. uvicorn's cycle then reports http.disconnect to
+    everything watching receive() (the v1_chat disconnect watcher,
+    StreamingResponse's own listener)."""
+    import urllib.parse
+    u = urllib.parse.urlparse(base)
+    reader, writer = await asyncio.open_connection(u.hostname, u.port)
+    payload = json.dumps(body).encode()
+    head = (f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: {u.netloc}\r\n"
+            f"Authorization: Bearer {API_KEY}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            f"Connection: close\r\n\r\n").encode()
+    writer.write(head + payload)
+    await writer.drain()
+    return reader, writer
+
+
+async def _wait_until(cond, timeout, interval=0.05):
+    """Poll cond() until true; False if it never became true in time."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cond():
+            return True
+        await asyncio.sleep(interval)
+    return cond()
+
+
 async def test_serves_exposes_client_names_and_status_shows_decisions(
         fake_launcher, waypoint_launcher, tmp_path):
     """A backend with `serves` advertises client-facing names in /v1/models,
@@ -247,8 +278,93 @@ async def test_client_disconnect_midstream_frees_everything(fake_launcher,
     assert a.engine.requests_served >= 1      # partial request accounted
 
 
-async def test_queue_shed_is_a_retryable_429_not_a_terminal_502(
+async def test_client_disconnect_while_queued_never_dispatches_zombie_work(
         fake_launcher, waypoint_launcher, tmp_path):
+    """0.5.2 kill test A: a client that vanishes WHILE QUEUED must
+    not have its job dispatched later. That was zombie work - nothing in
+    the request path watched the client connection, so the vanished
+    client's job dispatched when the slot freed and generated a full
+    answer for a dead client. The disconnect watcher now cancels the
+    queued chat() the moment the peer is gone; the router tears the job
+    down; the backend never sees the request at all."""
+    a = fake_launcher(decode_tps=10)          # 32 tokens @ 10 tok/s = 3.2 s
+    cfg = make_config([H("a", a, 10)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        # occupy the only slot with a slow generation (fire-and-forget)
+        t1 = asyncio.create_task(c.post("/v1/chat/completions",
+                                        json=chat_body(), headers=auth()))
+        try:
+            assert await _wait_until(
+                lambda: (len(appobj.states["a"].active) == 1
+                         and len(a.engine.inflight) == 1), 5), \
+                "request 1 never reached the backend"
+            # a second client arrives: no slot free, so it QUEUES
+            _reader, writer = await _raw_chat_socket(base, chat_body())
+            assert await _wait_until(
+                lambda: len(appobj.router.waiting) == 1, 5), \
+                "request 2 never queued"
+            # ... and vanishes while waiting. The watcher must tear the
+            # queued job down PROMPTLY - long before request 1 finishes
+            # (3.2 s), the only moment an undispatched zombie could start.
+            writer.close()
+            assert await _wait_until(
+                lambda: len(appobj.router.waiting) == 0, 1.5), \
+                "queued job of a vanished client was not torn down"
+            # the slot holder completes normally
+            r1 = await asyncio.wait_for(t1, 8)
+            assert r1.status_code == 200
+            # THE POINT: the backend never started the vanished client's job
+            assert a.engine.requests_started == 1, \
+                "zombie work: backend generated for a client that was gone"
+            assert a.engine.requests_served == 1
+            assert len(appobj.states["a"].active) == 0, "Waypoint slot leaked"
+            assert len(appobj.router.waiting) == 0
+            assert len(a.engine.inflight) == 0, "engine kept generating"
+        finally:
+            if not t1.done():
+                t1.cancel()
+
+
+async def test_client_disconnect_during_prefill_stops_generation_and_frees_slot(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """0.5.2 kill test B: kill a STREAMING client during prefill -
+    before any token reaches the client, so the request is still inside
+    chat() (watcher territory, not the StreamingResponse phase). The
+    watcher must cancel the in-flight chat, close the upstream response
+    (the engine sees the TCP close and STOPS generating mid-prefill) and
+    free the Waypoint slot - all long before the ~3 s prefill ends."""
+    a = fake_launcher(decode_tps=10)
+    cfg = make_config([H("a", a, 10)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    # 24k chars ~ 6000 tokens ~ 3 s prefill at the 2000 tok/s seed rate;
+    # the TTFT watchdog (predicted prefill + >=30% grace) stays far away
+    big = chat_body(stream=True,
+                    messages=[{"role": "user", "content": "x" * 24000}])
+    async with _client(base) as c:
+        _reader, writer = await _raw_chat_socket(base, big)
+        assert await _wait_until(lambda: len(a.engine.inflight) == 1, 5), \
+            "generation never started"
+        # the client vanishes while the gateway still waits for the first
+        # token: nothing has been emitted, the watcher owns this request
+        writer.close()
+        assert await _wait_until(
+            lambda: (len(a.engine.inflight) == 0
+                     and len(appobj.states["a"].active) == 0
+                     and a.engine.requests_served == 1), 1.5), \
+            "disconnect during prefill did not stop generation / free slot"
+        # the dispatch-time decision row is stamped cancelled, not left
+        # "~running" forever on the dashboard
+        st = (await c.get("/_status")).json()
+        outcomes = [d.get("outcome") for d in st["decisions"]
+                    if d.get("backend") == "a"]
+        assert "cancelled" in outcomes, outcomes
+
+
+async def test_queue_shed_is_a_retryable_429_not_a_terminal_502(
+        fake_launcher, waypoint_launcher, tmp_path, caplog):
     """0.5.1 acceptance, wire level: every drop in the 2026-12-23 heavy
     runs was a TERMINAL 502 after ~120 s of queue waiting. A waiter that
     crosses the adaptive deadline is now shed RETRYABLY: 429 + Retry-After
@@ -278,6 +394,25 @@ async def test_queue_shed_is_a_retryable_429_not_a_terminal_502(
         err = r.json()["error"]
         assert err["type"] == "rate_limit_error"
         assert "queue" in err["message"]
+
+        # 0.5.2: the shed must be visible OUTSIDE the 429 body -
+        # a decision-log row, the /_status counters and a gateway log line.
+        # Before 0.5.2 the decision log had NO shed rows: saturation was
+        # invisible after the fact.
+        st = (await c.get("/_status")).json()
+        shed_rows = [d for d in st["decisions"] if d.get("shed")]
+        assert len(shed_rows) == 1, shed_rows
+        row = shed_rows[0]
+        assert row["backend"] is None          # never reached a backend
+        assert row["shed_kind"] == "deadline"  # the 0.3 s floor fired
+        assert 5.0 <= row["retry_after_s"] <= 120.0
+        assert row["waited_s"] >= 0.2
+        assert st["shed"]["total"] == 1
+        assert st["shed"]["by_kind"] == {"deadline": 1}
+        assert st["shed"]["last_5m"] == 1
+        assert st["shed"]["last_shed_ts"] is not None
+        assert any("shed" in rec.getMessage() and "deadline" in rec.getMessage()
+                   for rec in caplog.records), "shed never hit the gateway log"
 
         # retryable means retryable: once the slot frees, the same request
         # succeeds. And the served job must teach the adaptive deadline

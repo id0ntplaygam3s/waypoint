@@ -3,6 +3,75 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.5.2 — 2026-12-23
+
+Follow-up hardening after 0.5.1, driven by a retry-path proof run and a
+mass-abandonment analysis. Two changes: client disconnects now preempt
+backend work instead of leaving it running for a dead client, and queue
+sheds became visible outside the 429 response that carries them.
+
+### Fixed
+
+- **Zombie work under mass abandonment is gone.** Nothing in the request
+  path watched the client connection while a request was queued or waiting
+  for its first token: a client that vanished (hammer run killed, browser
+  tab closed, network drop) left its job queued, and the job dispatched
+  later and generated a full response for a dead client — under mass
+  abandonment, slots filled with work nobody would read while live clients
+  waited. Now every chat request runs with a disconnect watcher parked on
+  the ASGI receive channel: on `http.disconnect` the in-flight request is
+  cancelled immediately, the upstream response is closed (the backend sees
+  the TCP close and STOPS generating), the slot is freed, and the decision
+  row is stamped `cancelled` instead of showing "~running" forever. Genuine
+  external cancels (server shutdown) still propagate. The streaming phase
+  is unchanged (StreamingResponse's own disconnect listener already covered
+  it). Sub-bug fixed on the way: Starlette's `Request.receive` is a
+  property — the first watcher implementation called it at bind time,
+  orphaning a coroutine whose TypeError the watcher's bare `except`
+  swallowed, so the watcher had been inert. Bind, don't call.
+- **Test-harness accounting (fake engine):** a disconnect during prefill
+  (before the first token) used to leak the fake engine's in-flight entry
+  without counting the partial request — the prefill sleep sat outside the
+  generator's try/finally. The whole generation body is now inside the
+  try, so a cancel anywhere is accounted. (Test-only; no gateway behaviour
+  change.)
+
+### Added
+
+- **Shed observability.** A queue shed used to be visible only in the 429
+  response body — the decision log had no shed rows and nothing counted
+  them, so saturation was invisible after the fact. Every shed now also
+  produces: a gateway log warning (`shed <rid> (<kind>): waited Xs, retry
+  after Ys - <reason>`), a per-kind counter (`deadline` / `stall`) exposed
+  via `/_status` as `shed: {total, by_kind, last_5m, last_shed_ts}`, and a
+  decision-log row (`backend: null, shed: true, shed_kind, retry_after_s,
+  waited_s, reason`). The dashboard renders shed rows with an amber accent
+  and the shed kind; they are not expandable (no ETA breakdown exists for a
+  request that was refused, not routed).
+
+### Notes
+
+- **Shed fairness (documented, unchanged).** Under saturation the largest
+  prompts are shed first: dispatch priority is aging-adjusted ETA, so the
+  biggest jobs sort last, wait longest, and hit the adaptive deadline
+  first (measured: 14 of 16 sheds in a 96-request heavy run were the 24k
+  class; 4k/8k had zero). This is bounded and self-correcting — aging
+  guarantees eventual dispatch, sheds are retryable, and a retry-aware
+  client got every request served in two waves with zero re-sheds. No
+  router change; the new shed observability makes any future skew
+  quantifiable from the decision log.
+
+### Tests
+
+- Two kill tests with raw-socket clients that die mid-request (httpx
+  cannot): a client vanishing WHILE QUEUED must never have its job
+  dispatched (no zombie work), and a client vanishing DURING PREFILL must
+  stop generation, free the slot and stamp the decision. Both fail on the
+  0.5.1 baseline — they gate the fix, not the test harness. The retryable
+  shed test now also asserts the observability surface (decision row,
+  counters, log line). Suite: 282 tests, clean under
+  `-W error::RuntimeWarning`.
+
 ## 0.5.1 — 2026-12-23
 
 Under sustained heavy load, the remote-only configuration (fast local
