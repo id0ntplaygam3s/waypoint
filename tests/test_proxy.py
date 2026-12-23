@@ -251,6 +251,44 @@ async def test_nonstream_cold_dispatch_records_cold_sample(fake_launcher, tmp_pa
     await proxy.aclose()
 
 
+async def test_wake_split_prices_prefill_on_uncached_work(fake_launcher, tmp_path,
+                                                          http_client, monkeypatch):
+    """0.5.0 workstream C (wire path): a non-stream request wakes an idle
+    engine AND lands mostly on the prompt cache. The wake split must price
+    the prefill side on the UNCACHED remainder, not the full prompt: the
+    full-prompt estimate over-charges prefill time, hides the wake residue
+    and feeds the rate EWMA a window that is mostly wake (the live s2
+    under-learning, ~308 tok/s learned against ~470-506 engine truth).
+    600-token prompt, 400 cached -> prefill side ~200/2000 = 0.1 s; the
+    full-prompt estimate would say 0.3 s and the wake would leak in."""
+    a = fake_launcher(decode_tps=100, cold_load_s=1.5, start_loaded=False)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100, "seed_prefill_tps": 2000,
+         "state": State.ONLINE_IDLE},
+    ])
+    await a.lever(http_client, cached_tokens=400)
+    seen = {}
+    orig = proxy.learner.record_request
+
+    def spy(backend_id, **kw):
+        seen.update(kw)
+        return orig(backend_id, **kw)
+
+    monkeypatch.setattr(proxy.learner, "record_request", spy)
+    big = chat_body(messages=[{"role": "user", "content": "remember me " * 200}])
+    res = await proxy.chat(big, {})                    # non-stream: usage in body
+    assert res.status_code == 200
+    assert seen.get("cached_tokens") == 400
+    # the prefill side is the uncached work at the seed rate: ~0.1 s,
+    # NOT the 0.3 s the full-prompt estimate would claim
+    assert seen["prefill_s"] < 0.2, f"wake leaked into prefill: {seen['prefill_s']}"
+    # the wake residue landed on the cold sample, not on prefill/decode
+    assert proxy.learner.get("a").n_cold_obs == 1
+    assert 1.2 <= proxy.learner.get("a").cold_load_s <= 2.2, \
+        proxy.learner.get("a").cold_load_s
+    await proxy.aclose()
+
+
 async def test_learned_output_length_beats_client_cap(fake_launcher, tmp_path):
     """ETA regression: one client asking max_tokens=32768 used to make every
     ETA ~32768/decode_tps (~5 minutes) even though real responses run ~200

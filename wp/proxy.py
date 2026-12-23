@@ -892,6 +892,14 @@ class Proxy:
                     prefill_tps = est.prefill_tps or b.seed_prefill_tps or 1500.0
                     decode_tps = est.decode_tps or b.seed_decode_tps or 50.0
                     ptok = prompt or job.input_tokens
+                    # 0.5.0 (workstream C): the prefill WORK is the uncached
+                    # remainder, not the full prompt - a wake-split priced on
+                    # the full prompt over-estimates prefill time on cache
+                    # hits, under-charges the wake side and feeds the rate
+                    # EWMA a window that is mostly wake (the s2 under-
+                    # learning). cached_tokens None = unreported = full work.
+                    if cached_tokens is not None:
+                        ptok = max(ptok - cached_tokens, 0)
                     est_prefill = ptok / max(prefill_tps, 1.0)
                     est_decode = completion / max(decode_tps, 1.0)
                     cold = max(total - est_prefill - est_decode, 0.0)
@@ -906,8 +914,15 @@ class Proxy:
                 decode_s = max(now - (first_token_at or now), 0.001)
                 cold = 0.0
                 if was_idle and prefill_s > 0:
-                    # crude separation of wake time from prefill work
-                    est_prefill = job.input_tokens / max(self.learner.get(st.id).prefill_tps or 1500.0, 1.0)
+                    # crude separation of wake time from prefill work.
+                    # 0.5.0 (workstream C): price the prefill side on the
+                    # UNCACHED work (same fix as the non-stream path above) -
+                    # the full prompt on a cache hit over-estimates prefill,
+                    # hides the wake and drags the rate EWMA down.
+                    work = job.input_tokens
+                    if cached_tokens is not None:
+                        work = max(work - cached_tokens, 0)
+                    est_prefill = work / max(self.learner.get(st.id).prefill_tps or 1500.0, 1.0)
                     cold = max(prefill_s - est_prefill, 0.0)
                     prefill_s -= cold
             # Token-ratio hint (storm fix 3): the engine-reported count is

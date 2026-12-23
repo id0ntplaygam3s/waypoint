@@ -88,7 +88,19 @@ MIN_LENGTH_SAMPLE_TOKENS = 24
 # floor the sample teaches nothing (per-metric pattern: the first-
 # observation slot stays free). Engines that report nothing (cached=None)
 # keep the full-prompt behavior with the same floor.
-MIN_PREFILL_SAMPLE_TOKENS = 32
+#
+# 0.5.0 (workstream C): floor raised 32 -> 128. The measured prefill window
+# carries a fixed overhead (network, scheduling, wake residue): a sample
+# whose work is small against that overhead measures overhead, not the
+# engine - rate = work / (work/true_rate + overhead) is BIASED LOW, and
+# biased low is not neutral: the live s2 box learned ~308 tok/s of prefill
+# against an engine truth of ~470-506 because overhead-dominated tiny
+# remainders (cache-hit leftovers above the old 32 floor) dragged the EWMA
+# down sample after sample. At 128 uncached tokens the honest window on
+# this fleet is >= ~0.25 s, where the overhead bias stays inside EWMA noise.
+# Samples below the floor still count (n_samples, totals, lengths) and keep
+# the first-observation slot free.
+MIN_PREFILL_SAMPLE_TOKENS = 128
 
 # Sanity range for the token-ratio hint (engine-reported prompt_tokens /
 # chars/4 estimate). Real tokenizers run ~0.8-3x chars/4 on prose and up

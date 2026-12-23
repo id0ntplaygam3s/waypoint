@@ -125,11 +125,13 @@ def test_reasoning_split_accounting(tmp_path):
     over the generation window; out_tokens_mean stays visible-scale;
     gen_tokens_mean - the ETA scale - tracks the total."""
     l = Learner(str(tmp_path / "db.sqlite"))
-    l.record_request("b", prompt_tokens=100, output_tokens=72,
-                     prefill_s=0.05, decode_s=0.72, visible_tokens=32)
+    # 400 prompt tokens: above MIN_PREFILL_SAMPLE_TOKENS so the prefill
+    # sample teaches a rate (this test is about the visible/total split)
+    l.record_request("b", prompt_tokens=400, output_tokens=72,
+                     prefill_s=0.2, decode_s=0.72, visible_tokens=32)
     st = l.get("b")
     assert st.decode_tps == pytest.approx(100.0)       # 72 tok / 0.72 s
-    assert st.prefill_tps == pytest.approx(2000.0)     # 100 tok / 0.05 s
+    assert st.prefill_tps == pytest.approx(2000.0)     # 400 tok / 0.2 s
     assert st.out_tokens_mean == pytest.approx(32.0)   # visible scale
     assert st.gen_tokens_mean == pytest.approx(72.0)   # total scale
     assert st.total_tokens_out == 72
@@ -196,7 +198,7 @@ def test_first_sample_blends_with_seed_not_replaces(tmp_path):
     seeded 85 tok/s estimate outright, and routing then avoided s1 forever.
     With a seed, the first observation must move the estimate by alpha only."""
     l = Learner(str(tmp_path / "db.sqlite"))
-    l.record_request("s1", prompt_tokens=40, output_tokens=64,
+    l.record_request("s1", prompt_tokens=400, output_tokens=64,
                      prefill_s=0.4, decode_s=16.6,      # ~3.9 tok/s outlier
                      cold_load_s=200.0,                 # wild cold obs too
                      seed_decode_tps=85.0, seed_prefill_tps=230.0,
@@ -204,10 +206,10 @@ def test_first_sample_blends_with_seed_not_replaces(tmp_path):
     st = l.get("s1")
     # decode: 0.8*85 + 0.2*3.9 = 68.9  (must NOT be 3.9, must have moved)
     assert 60.0 < st.decode_tps < 75.0, st.decode_tps
-    # prefill: 40 tok / 0.4 s = 100 tok/s vs seed 230 -> 204
-    # (40 tokens: above MIN_PREFILL_SAMPLE_TOKENS, the size at which a
+    # prefill: 400 tok / 0.4 s = 1000 tok/s vs seed 230 -> 388
+    # (400 tokens: above MIN_PREFILL_SAMPLE_TOKENS, the size at which a
     # prefill sample may teach a rate at all)
-    assert 195.0 < st.prefill_tps < 215.0, st.prefill_tps
+    assert 370.0 < st.prefill_tps < 405.0, st.prefill_tps
     # cold: 0.8*82 + 0.2*200 = 105.6  (must NOT be 200)
     assert 100.0 < st.cold_load_s < 111.0, st.cold_load_s
 
@@ -566,28 +568,77 @@ def test_prefill_rate_learns_from_uncached_tokens_only(tmp_path):
     slot (the per-metric counter pattern)."""
     l = Learner(str(tmp_path / "db.sqlite"))
     # cold, unreported: the full prompt is the work (old behaviour kept)
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.05, decode_s=0.32)          # 2000 tok/s
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.2, decode_s=0.32)          # 2000 tok/s
     assert l.get("b").prefill_tps == pytest.approx(2000.0)
     # 30% cached - inside the old guard's blind spot: the rate comes from
-    # the 70 uncached tokens, not the full prompt
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.1, decode_s=0.32, cached_tokens=30)
+    # the 280 uncached tokens, not the full prompt
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.4, decode_s=0.32, cached_tokens=120)
     assert l.get("b").prefill_tps == pytest.approx(1740.0)  # 0.8*2000+0.2*700
-    # tiny uncached remainder (4 of 100): cache-lookup speed, not work ->
+    # tiny uncached remainder (4 of 400): cache-lookup speed, not work ->
     # skipped, observation slot preserved
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.001, decode_s=0.32, cached_tokens=96)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=396)
     assert l.get("b").prefill_tps == pytest.approx(1740.0)
     assert l.get("b").n_prefill_obs == 2
     # cached > reported prompt (engine quirk): zero work -> skipped
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.001, decode_s=0.32, cached_tokens=150)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=450)
     assert l.get("b").prefill_tps == pytest.approx(1740.0)
     # the floor boundary: exactly MIN_PREFILL_SAMPLE_TOKENS uncached teaches
-    l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.1, decode_s=0.32, cached_tokens=68)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.4, decode_s=0.32, cached_tokens=272)
     assert l.get("b").prefill_tps == pytest.approx(1456.0)  # 0.8*1740+0.2*320
+    l.close()
+
+
+def test_prefill_floor_blocks_overhead_biased_samples(tmp_path):
+    """0.5.0 workstream C: the measured prefill window carries a fixed
+    overhead (network, scheduling, wake residue), so a sample whose work is
+    small against it is BIASED LOW - rate = work / (work/true + overhead)
+    < true rate, systematically. The live s2 box learned ~308 tok/s against
+    an engine truth of ~470-506: cache-hit leftovers above the old 32-token
+    floor dragged the EWMA down one overhead-dominated sample at a time.
+    Samples below MIN_PREFILL_SAMPLE_TOKENS (128) teach nothing and keep
+    the first-observation slot free; one token below the floor is out, the
+    floor itself is in."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # one token below the floor: 127 uncached -> skipped entirely
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32, cached_tokens=273)
+    assert l.get("b").prefill_tps == 0.0
+    assert l.get("b").n_prefill_obs == 0       # slot preserved for a real one
+    # the first OBSERVATION is a valid sample: it must set/blended with the
+    # seed outright, never dilute against the 0 default (the gated-first-
+    # sample bug class - confirmed fixed on main, kept fixed here)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.8, decode_s=0.32,  # 500 tok/s
+                     seed_prefill_tps=400.0)
+    assert l.get("b").prefill_tps == pytest.approx(0.8 * 400 + 0.2 * 500)
+    assert l.get("b").n_prefill_obs == 1
+    # recovery: a later valid sample blends normally; a sub-floor sample in
+    # between changes nothing (no poisoning path remains)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.02, decode_s=0.32, cached_tokens=390)  # 10 work
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)                        # 400 tok/s
+    assert l.get("b").prefill_tps == pytest.approx(0.8 * 420 + 0.2 * 400)
+    assert l.get("b").n_prefill_obs == 2
+    l.close()
+
+
+def test_prefill_learning_is_backend_isolated(tmp_path):
+    """0.5.0 workstream C: no cross-backend inheritance - one backend's
+    tiny/valid samples never move another backend's prefill estimate."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("a", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.4, decode_s=0.32)     # 1000 tok/s on a
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=399)  # junk-ish
+    assert l.get("a").prefill_tps == pytest.approx(1000.0)
+    assert l.get("b").prefill_tps == 0.0
+    assert l.get("b").n_prefill_obs == 0
     l.close()
 
 
