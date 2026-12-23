@@ -262,6 +262,7 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 | `probe_idle_interval_s` | `4.0` | slow pace for quiet backends (`0` = always fast) |
 | `probe_timeout_s` / `probe_fail_strikes` | `0.8` / `2` | probe timeout; consecutive failures before a backend is marked offline |
 | `discover_interval_s` | `60` | metadata poll (`/props`, `/v1/models`) cadence for auto-discovery; `0` disables it |
+| `occupancy_interval_s` | `0` | engine-reported occupancy poll (`/metrics` live block) cadence: work that bypasses the gateway (direct client traffic) becomes visible to routing — a busy box stops reading as free. `0` disables it (slot-blind picture, exactly as before). Engines that do not report simply never engage it; readings older than 3 intervals are ignored |
 | `queue_max_wait_s` | `120` | **floor** of the adaptive queue deadline (0.5.1): a waiter is never shed before this; fast fleets keep the old fixed-cap behaviour exactly |
 | `queue_deadline_margin` | `1.4` | the deadline may grow to this × the p90 of observed in-system job lifetimes, re-evaluated while a job waits (rolling window) |
 | `queue_ceiling_s` | `0` | hard cap on the adaptive deadline; `0` = off (the floor alone governs) |

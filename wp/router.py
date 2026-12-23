@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 
 from .backends import BackendState, InFlightHandle, State
 from .config import Config
+from .occupancy import busy_now
 from .stats import Learner
 
 log = logging.getLogger("waypoint.router")
@@ -227,21 +228,38 @@ class Router:
 
         # queue residue: single/multi-slot engines process serially per slot.
         # Each active request has a predicted finish (dispatched_at + eta).
+        # "Full" counts the engine's OWN busy report too (occupancy poll,
+        # opt-in): a job that bypassed the gateway holds a slot just the
+        # same, and pricing that residue as 0 is how a box busy with direct
+        # traffic kept winning the sort while other machines idled.
         slots = max(st.eff("slots"), 1)
-        if len(st.active) >= slots:
+        occ = busy_now(st, self.config.settings.occupancy_interval_s)
+        wp_busy = len(st.active)
+        if max(wp_busy, occ) >= slots:
             live = [a for a in st.active if not a.done]
-            if live:
+            eff = []
+            for a in live:
                 # A handle whose predicted finish has ALREADY passed but whose
                 # job still runs is stale (the real fleet's contention episodes
                 # do exactly this: a job predicted at 85 tok/s crawls at 5).
                 # Pricing the stale residue as 0 would make a stuck machine
                 # look "ready now" and pile the whole queue up behind it while
                 # other machines idle; price the overrun so far instead.
-                eff = []
-                for a in live:
-                    pred_finish = a.dispatched_at + a.eta_total_s
-                    eff.append(pred_finish if pred_finish >= now
-                               else now + (now - pred_finish))
+                pred_finish = a.dispatched_at + a.eta_total_s
+                eff.append(pred_finish if pred_finish >= now
+                           else now + (now - pred_finish))
+            if occ > wp_busy:
+                # more engine-busy than Waypoint-in-flight: jobs nobody here
+                # dispatched hold slots too. No handle, no predicted finish -
+                # price them with the engine's own recent job durations
+                # (median), or the router's default job size while the
+                # engine has no evidence yet. Never 0: an unpriced queue
+                # reads "ready now" and invites exactly that pile-up.
+                decode_tps = stats.decode_tps or b.seed_decode_tps or 50.0
+                dur = st.occ_median_s or (
+                    self.config.settings.output_len_default / decode_tps)
+                eff.append(now + dur)
+            if eff:
                 br.queue_wait = max(0.0, min(eff) - now)
         elif st.state == State.ONLINE_IDLE:
             # the waking request (if any) will occupy the slot; our load_wait covers it
@@ -306,14 +324,24 @@ class Router:
             return None
         return min(cands, key=lambda br: br.total)
 
+    def _full(self, st: BackendState) -> bool:
+        """No slot to dispatch into: Waypoint's own in-flight count or the
+        engine's busy report (traffic that bypassed the gateway), whichever
+        is higher, has reached the slot count. max(), never the sum - the
+        engine counts a Waypoint-dispatched job too, and adding both would
+        double it. Stale or absent occupancy reads 0, so with the feature
+        off this is exactly the old len(st.active) check."""
+        return max(len(st.active),
+                   busy_now(st, self.config.settings.occupancy_interval_s)
+                   ) >= max(st.eff("slots"), 1)
+
     def _best_free_slot(self, job: Job) -> EtaBreakdown | None:
         """Best-ETA backend that has a free slot right now (divert escape)."""
         cands = []
         for br in self.score_all(job):
             if br.total == INF:
                 continue
-            st = self.states[br.backend_id]
-            if len(st.active) < max(st.eff("slots"), 1):
+            if not self._full(self.states[br.backend_id]):
                 cands.append(br)
         return min(cands, key=lambda br: br.total) if cands else None
 
@@ -587,9 +615,10 @@ class Router:
                     if br is None or br.total == INF:
                         continue        # nobody can take this job
                     st = self.states[br.backend_id]
-                    slots = max(st.eff("slots"), 1)
-                    if len(st.active) >= slots:
-                        # Best-ETA backend is full. A young job keeps its
+                    if self._full(st):
+                        # Best-ETA backend is full - by its own in-flight
+                        # count or by the engine's busy report (direct
+                        # traffic counts the same). A young job keeps its
                         # place (the queue residue is honestly priced into
                         # its ETA). An old one escapes to the best backend
                         # that actually has a free slot NOW: without this,
@@ -603,7 +632,6 @@ class Router:
                             continue    # nothing free anywhere; keep waiting
                         br = alt
                         st = self.states[br.backend_id]
-                        slots = max(st.eff("slots"), 1)
                     # dispatch
                     self.waiting.pop(idx)
                     # decision-time picture: scores of every capable backend

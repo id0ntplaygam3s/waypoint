@@ -83,6 +83,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 
 from starlette.applications import Starlette
@@ -148,6 +149,10 @@ class FakeEngine:
         self.requests_failed = 0
         self.load_count = 0
         self.health_hits = 0            # /health probe counter (pacing tests)
+        # rolling window of COMPLETED jobs, Strata /metrics shape (verified
+        # live): last ~12, each with duration_s. /metrics serves it newest
+        # first; the occupancy poller prices invisible work with the median.
+        self.recent: deque = deque(maxlen=12)
         # levers
         self.offline = False
         self.stall = False
@@ -486,6 +491,9 @@ class FakeEngine:
     def _complete(self, fin: InFlight) -> None:
         self.requests_served += 1
         self.last_activity = time.time()
+        self.recent.append({"id": fin.rid, "time": self.last_activity,
+                            "duration_s": round(self.last_activity - fin.started, 3),
+                            "finish": "stop", "output_tokens": fin.tokens})
         self._schedule_unload()
 
     def _schedule_unload(self) -> None:
@@ -519,6 +527,9 @@ class FakeEngine:
             "requests_failed": self.requests_failed,
             "load_count": self.load_count,
         }
+        # Strata shape: last ~12 COMPLETED jobs, newest first (the live
+        # engines replace entries on completion; the fake only appends)
+        m["requests"] = list(reversed(self.recent))
         # Strata 0.2.x shape: nested hardware.gpu_temp, only when the lever
         # is set (None keeps the key absent - the guard's "no reading")
         if self.gpu_temp is not None:
