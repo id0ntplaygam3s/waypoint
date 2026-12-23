@@ -21,3 +21,21 @@ jobs:
           pip install pytest pytest-asyncio
       - name: Run tests
         run: python -m pytest -q
+
+  # Build-verify the image on every push to main / PR (no push, no secrets):
+  # a Dockerfile break is caught at merge time, not at the next release.
+  # Releases (build + push + tag) live in release.yml and stay human-cut.
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image (build only)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          tags: waypoint:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
