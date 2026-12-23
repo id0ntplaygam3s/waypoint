@@ -572,7 +572,30 @@ async def test_dispatch_reason_leads_with_wait_and_carries_parts(tmp_path):
     assert d["reason"].startswith("queued") and "starts now" in d["reason"]
     assert "ready now" not in d["reason"]
     assert d["parts"]["decode_s"] > 0               # numeric breakdown present
+    assert d["parts"]["out_pred"] == 10             # 0.5.0: priced length visible
+    assert d["parts"]["cache_remainder"] is None    # no sticky session -> no credit
     assert d["alternatives"]["a"] < INF
+
+
+def test_decision_parts_expose_cache_credit_and_priced_length(tmp_path):
+    """0.5.0 observability: a sticky decision must record WHAT it paid for -
+    the robust length prediction (out_pred) and the cache remainder the
+    credit shrinks from - so a decision can be read back against its
+    actual. Learned full-hit evidence drives the remainder to the floor."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    r = mk_router({"a": a}, tmp_path)
+    _feed_cache_evidence(r, "a", 20, cached=4000)   # full-hit evidence
+    br = r._backend_eta(a, mk_job("j1", out=30, input_tokens=4000,
+                                  session_key="k", sticky_preferred="a"))
+    parts = r._parts(br)
+    assert parts["out_pred"] == 30                  # priced generation length
+    assert parts["cache_remainder"] == 0.05         # learned floor, not static
+    assert parts["cache_saves_s"] > 0
+    # non-sticky job on the same backend: no credit claimed at all
+    br2 = r._backend_eta(a, mk_job("j2", out=30, input_tokens=4000))
+    parts2 = r._parts(br2)
+    assert parts2["cache_remainder"] is None
+    assert parts2["cache_saves_s"] == 0
 
 
 def test_cache_saving_claimed_only_when_visible(tmp_path):

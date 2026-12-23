@@ -116,6 +116,15 @@ def test_snapshot_shape(tmp_path):
                  "out_tokens_mean", "gen_tokens_mean",
                  "n_samples", "total_requests"):
         assert key in row
+    # 0.5.0 observability keys: cache evidence + robust length prediction
+    for key in ("n_cache_obs", "cache_hit_rate", "cache_remainder",
+                "gen_len_median", "n_len_window"):
+        assert key in row
+    assert row["n_cache_obs"] == 0                  # no engine cache report
+    assert row["cache_hit_rate"] is None
+    assert row["cache_remainder"] is None
+    assert row["n_len_window"] == 1                 # 50 >= the 24 floor
+    assert row["gen_len_median"] == 50.0
 
 
 # ---------- reasoning-aware accounting (investigation 2026-12-22 §2.2) ----------
