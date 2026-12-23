@@ -79,6 +79,17 @@ class BackendState:
     temp_c: float | None = None
     thermal_hold: bool = False
     temp_seen: float | None = None
+    # Engine-reported occupancy runtime state (wp/occupancy.py). Runtime-only:
+    # occ_busy is the last reading's busy-slot count (processing + queued,
+    # traffic that bypassed the gateway included), occ_state the raw engine
+    # state string, occ_seen when occ_busy was read (wall time; None = never
+    # read), occ_median_s the median duration of the engine's recent
+    # completed jobs. occ_busy is only actionable through occupancy.busy_now(),
+    # which gates on reading age - a stale reading counts as no reading.
+    occ_busy: int = 0
+    occ_state: str | None = None
+    occ_seen: float | None = None
+    occ_median_s: float | None = None
 
     @property
     def id(self) -> str:
