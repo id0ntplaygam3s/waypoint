@@ -3,6 +3,29 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.1 — 2026-12-23
+
+Dashboard polish from first-contact feedback — presentation only, no
+routing/API/config changes.
+
+- **Hover tooltips where they add information**: the 0.5.x `data-tip`
+  system returns (ported into the 0.6.0 single file) and now covers the KPI
+  tiles, backend-card facts and sparkline, the events/routing/backends/
+  learned-stats column headers, row timestamps and the decision-detail
+  breakdown. Keyboard focus shows the same tips; stale tips are pruned on
+  every rebuild.
+- **The version line links to the project on GitHub**, and the credits
+  footer (`waypoint · built by id0ntplaygam3s`) returns. Both keep their
+  colour in every link state — no blue/purple on click or visited, no
+  underline.
+- **The routing speed badge states its reference**: "▼ 12% faster" carries
+  a tooltip with the exact numbers ("completed in 21.9s — predicted 32.6s
+  at decision time: 33% faster than predicted"), the Result column header
+  explains the ▲/▼ threshold (>20% off), and the decision detail spells the
+  comparison out ("Actual 21.9s vs predicted 32.6s — 33% faster than
+  predicted"). The badge compares Actual run against Predicted run — never
+  against another request.
+
 ## 0.6.0 — 2026-12-23
 
 Full UI/UX overhaul of the dashboard. Presentation layer only — routing,
