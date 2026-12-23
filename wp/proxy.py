@@ -83,6 +83,14 @@ class _PostOutputError(Exception):
     """Failure after output started: failover forbidden."""
 
 
+# Minimum chars/4 estimate size for a token-ratio hint (storm fix 3): the
+# ratio engine-reported prompt_tokens / estimate is only a tokenizer signal
+# when the estimate is sizeable - a 3-token probe prompt reads 2x or 0.5x
+# from rounding alone, and averaging that into token_ratio would steer
+# every prefill window. Below the floor the hint is withheld.
+MIN_RATIO_SAMPLE_TOKENS = 32
+
+
 def estimate_tokens(body: dict) -> int:
     """chars/4 heuristic; corrected by real usage numbers as the learner sees them.
 
@@ -877,6 +885,16 @@ class Proxy:
                     est_prefill = job.input_tokens / max(self.learner.get(st.id).prefill_tps or 1500.0, 1.0)
                     cold = max(prefill_s - est_prefill, 0.0)
                     prefill_s -= cold
+            # Token-ratio hint (storm fix 3): the engine-reported count is
+            # the real tokenizer number, job.input_tokens the chars/4
+            # estimate - the ratio is the correction the router prices
+            # prefill with. Withheld when the engine reported nothing or
+            # the estimate was too small to be a tokenizer signal (the
+            # learner range-gates the value itself).
+            ratio_hint = None
+            if (prompt is not None and prompt > 0
+                    and job.input_tokens >= MIN_RATIO_SAMPLE_TOKENS):
+                ratio_hint = prompt / job.input_tokens
             self.learner.record_request(
                 st.id,
                 prompt_tokens=prompt or job.input_tokens,
@@ -889,6 +907,7 @@ class Proxy:
                 seed_cold_load_s=st.backend.seed_cold_load_s,
                 visible_tokens=visible,
                 cached_tokens=cached_tokens,
+                prompt_ratio=ratio_hint,
             )
         except Exception:  # noqa: BLE001 - learning must never break serving
             log.exception("learning failed")

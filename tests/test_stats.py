@@ -196,15 +196,17 @@ def test_first_sample_blends_with_seed_not_replaces(tmp_path):
     seeded 85 tok/s estimate outright, and routing then avoided s1 forever.
     With a seed, the first observation must move the estimate by alpha only."""
     l = Learner(str(tmp_path / "db.sqlite"))
-    l.record_request("s1", prompt_tokens=20, output_tokens=64,
-                     prefill_s=0.2, decode_s=16.6,      # ~3.9 tok/s outlier
+    l.record_request("s1", prompt_tokens=40, output_tokens=64,
+                     prefill_s=0.4, decode_s=16.6,      # ~3.9 tok/s outlier
                      cold_load_s=200.0,                 # wild cold obs too
                      seed_decode_tps=85.0, seed_prefill_tps=230.0,
                      seed_cold_load_s=82.0)
     st = l.get("s1")
     # decode: 0.8*85 + 0.2*3.9 = 68.9  (must NOT be 3.9, must have moved)
     assert 60.0 < st.decode_tps < 75.0, st.decode_tps
-    # prefill: 20 tok / 0.2 s = 100 tok/s vs seed 230 -> 204
+    # prefill: 40 tok / 0.4 s = 100 tok/s vs seed 230 -> 204
+    # (40 tokens: above MIN_PREFILL_SAMPLE_TOKENS, the size at which a
+    # prefill sample may teach a rate at all)
     assert 195.0 < st.prefill_tps < 215.0, st.prefill_tps
     # cold: 0.8*82 + 0.2*200 = 105.6  (must NOT be 200)
     assert 100.0 < st.cold_load_s < 111.0, st.cold_load_s
@@ -553,36 +555,39 @@ def test_migration_is_atomic_on_crash_midway(tmp_path, monkeypatch):
 
 # ---------- 0.4.1: cache de-contamination, length floor, overrun learning ----------
 
-def test_cache_dominated_sample_excluded_from_prefill(tmp_path):
-    """0.4.1 fix 2: a prompt served mostly from the engine's prompt cache
-    measures cache-lookup speed, not processing speed (live finding: s2's
-    31-of-35-cached repeat read ~21x its true prefill rate and the router
-    priced every s2 dispatch at a third of reality). cached_tokens at or
-    above CACHED_PREFILL_SKIP_RATIO of the prompt excludes the sample -
-    exactly, without leaning on the plausibility cap; cold-heavy repeats
-    still teach."""
+def test_prefill_rate_learns_from_uncached_tokens_only(tmp_path):
+    """Storm fix 1: the prefill rate comes from the UNCACHED tokens only.
+    The old 0.4.1 guard skipped samples at >=50% cache reuse, but 20-49%
+    reuse still inflated the rate up to 2x (rate = full prompt / a window
+    that only processed the uncached part) - the s2 overestimate that
+    started the cancel storm. Now the work is prompt-cached exactly, and a
+    tiny uncached remainder measures cache-lookup speed rather than
+    processing, so it is skipped - without consuming the first-observation
+    slot (the per-metric counter pattern)."""
     l = Learner(str(tmp_path / "db.sqlite"))
+    # cold, unreported: the full prompt is the work (old behaviour kept)
     l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.05, decode_s=0.32)      # 2000 tok/s, cold
+                     prefill_s=0.05, decode_s=0.32)          # 2000 tok/s
     assert l.get("b").prefill_tps == pytest.approx(2000.0)
-    # cache-dominated (90%): would read 90000 tok/s - excluded by the
-    # cache signal, not by the 50k cap
+    # 30% cached - inside the old guard's blind spot: the rate comes from
+    # the 70 uncached tokens, not the full prompt
     l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.001, decode_s=0.32, cached_tokens=90)
-    assert l.get("b").prefill_tps == pytest.approx(2000.0)
-    # boundary: exactly the ratio counts as cache-dominated
+                     prefill_s=0.1, decode_s=0.32, cached_tokens=30)
+    assert l.get("b").prefill_tps == pytest.approx(1740.0)  # 0.8*2000+0.2*700
+    # tiny uncached remainder (4 of 100): cache-lookup speed, not work ->
+    # skipped, observation slot preserved
     l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.001, decode_s=0.32, cached_tokens=50)
-    assert l.get("b").prefill_tps == pytest.approx(2000.0)
-    # cold-heavy repeat (10% cached) still teaches: 1000 tok/s sample,
-    # second observation -> 0.8 * 2000 + 0.2 * 1000
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=96)
+    assert l.get("b").prefill_tps == pytest.approx(1740.0)
+    assert l.get("b").n_prefill_obs == 2
+    # cached > reported prompt (engine quirk): zero work -> skipped
     l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.1, decode_s=0.32, cached_tokens=10)
-    assert l.get("b").prefill_tps == pytest.approx(1800.0)
-    # unreported (None) keeps the old behaviour: the cap is the only guard
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=150)
+    assert l.get("b").prefill_tps == pytest.approx(1740.0)
+    # the floor boundary: exactly MIN_PREFILL_SAMPLE_TOKENS uncached teaches
     l.record_request("b", prompt_tokens=100, output_tokens=32,
-                     prefill_s=0.05, decode_s=0.32)          # another 2000
-    assert l.get("b").prefill_tps == pytest.approx(1840.0)  # 0.8 * 1800 + 0.2 * 2000
+                     prefill_s=0.1, decode_s=0.32, cached_tokens=68)
+    assert l.get("b").prefill_tps == pytest.approx(1456.0)  # 0.8*1740+0.2*320
     l.close()
 
 
@@ -653,9 +658,10 @@ def test_legacy_migration_backfills_n_len_obs(tmp_path):
 
 def test_record_overrun_pulls_toward_the_bound(tmp_path):
     """0.4.1 fix 3: a watchdog kill bounds prefill speed from above
-    (censored observation). Repeated kills on the same prompt compound -
-    each an alpha step toward the bound - which is the retry-storm escape
-    the live 0.4.0 fleet needed."""
+    (censored observation). The FIRST kill is a gentle alpha step toward
+    the bound; a consecutive kill with no completion between escalates to
+    a full pull onto the bound (see the kill-streak test below) - the
+    retry-storm escape the live 0.4.0 fleet needed."""
     l = Learner(str(tmp_path / "db.sqlite"))
     l.record_request("b", prompt_tokens=1500, output_tokens=32,
                      prefill_s=1.0, decode_s=0.32, seed_prefill_tps=1500.0)
@@ -664,18 +670,20 @@ def test_record_overrun_pulls_toward_the_bound(tmp_path):
     l.record_overrun("b", prompt_tokens=600, window_s=3.4)
     st = l.get("b")
     assert st.prefill_tps == pytest.approx(0.8 * 1500 + 0.2 * bound)
-    l.record_overrun("b", prompt_tokens=600, window_s=3.4)   # compounds
-    assert st.prefill_tps < 0.8 * 1500 + 0.2 * bound
+    l.record_overrun("b", prompt_tokens=600, window_s=3.4)   # escalates
+    assert st.prefill_tps == pytest.approx(max(bound, 1.0))  # full pull
     l.close()
 
 
 def test_record_overrun_guards(tmp_path):
-    """The safety rails on censored learning: never seed an unlearned
-    estimate, never pull UP, ignore nonsense inputs, never sink below the
+    """The safety rails on censored learning: a SINGLE kill never seeds an
+    unlearned estimate (two consecutive kills do - the censored-seed test
+    below), never pull UP, ignore nonsense inputs, never sink below the
     1.0 tok/s floor."""
     l = Learner(str(tmp_path / "db.sqlite"))
-    # no learned rate -> the kill must not seed one (the router's seed
-    # prior stays in charge until real samples arrive)
+    # no learned rate -> a SINGLE kill must not seed one (weak evidence:
+    # the router's seed prior stays in charge; the escalation-point seed
+    # is tested in test_overrun_seeds_censored_bound_when_nothing_learned)
     l.record_overrun("fresh", prompt_tokens=600, window_s=3.4)
     assert l.get("fresh").prefill_tps == 0.0
     # bound above the estimate -> no signal (or a mislabelled cold window):
@@ -694,4 +702,169 @@ def test_record_overrun_guards(tmp_path):
     for _ in range(40):
         l.record_overrun("b", prompt_tokens=10, window_s=60.0)  # bound 0.167
     assert l.get("b").prefill_tps == pytest.approx(1.0)
+    l.close()
+
+
+def test_kill_streak_escalates_and_resets_on_completion(tmp_path):
+    """Storm fix 2 (storm-breaker): the live cancel storm fed itself - each
+    watchdog kill re-dispatched the same rid onto an over-fast estimate and
+    the next attempt died the same way, 502 and all. The streak counts
+    consecutive kills with no completion between them: the FIRST kill is
+    the gentle alpha step, a consecutive kill pulls fully onto the bound,
+    and ANY completed request resets the streak - back off hard until a
+    completion proves the machine healthy again."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32, seed_prefill_tps=1500.0)
+    bound = 600 / 3.4
+    l.record_overrun("b", prompt_tokens=600, window_s=3.4)
+    st = l.get("b")
+    assert st.kill_streak == 1
+    assert st.prefill_tps == pytest.approx(0.8 * 1500 + 0.2 * bound)
+    # consecutive kill: full pull onto the bound
+    l.record_overrun("b", prompt_tokens=600, window_s=3.4)
+    assert st.kill_streak == 2
+    assert st.prefill_tps == pytest.approx(max(bound, 1.0))
+    # a completion resets the streak: the next kill is gentle again
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.05, decode_s=0.32)
+    assert st.kill_streak == 0
+    l.record_overrun("b", prompt_tokens=600, window_s=3.4)
+    assert st.kill_streak == 1
+    # nonsense kills never reach the streak logic
+    l.record_overrun("b", prompt_tokens=0, window_s=3.4)
+    l.record_overrun("b", prompt_tokens=600, window_s=0)
+    assert st.kill_streak == 1
+    # the streak survives a restart (it is persisted state, not a memory)
+    l.close()
+    l2 = Learner(str(tmp_path / "db.sqlite"))
+    assert l2.get("b").kill_streak == 1
+    l2.close()
+
+
+def test_overrun_seeds_censored_bound_when_nothing_learned(tmp_path):
+    """Storm hardening (residual-gap seal): the 0.4.1 pull-down gate
+    (prefill_tps > 0) meant a backend that had NEVER learned a rate could
+    not be corrected by kills at all - the router kept pricing its
+    windows off the optimistic config seed, every retry died on the same
+    window, and only a manual stats reset broke the loop (the live 0.4.1
+    storm: prefill_tps == 0 on both boxes, 502s until the owner reset).
+    At the escalation point - the 2nd consecutive kill with no completion
+    between - an unlearned backend is now SEEDED with the censored bound:
+    a measurement beats an unused prior. A single kill still must not
+    seed (weak evidence - transient contention), and the seed consumes
+    the first-observation slot so the config prior cannot re-enter on the
+    next completion."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    bound = 600 / 3.4                          # ~= 176 tok/s
+    # kill 1 on a cold box: weak evidence, the seed prior stays in charge
+    l.record_overrun("cold", prompt_tokens=600, window_s=3.4)
+    st = l.get("cold")
+    assert st.kill_streak == 1
+    assert st.prefill_tps == 0.0
+    # kill 2 (consecutive): the escalation point seeds the censored bound
+    l.record_overrun("cold", prompt_tokens=600, window_s=3.4)
+    assert st.kill_streak == 2
+    assert st.prefill_tps == pytest.approx(max(bound, 1.0))
+    assert st.n_prefill_obs == 1               # slot spent: no re-seeding
+    # the seed survives a restart like every other correction
+    l.close()
+    l2 = Learner(p)
+    assert l2.get("cold").prefill_tps == pytest.approx(bound)
+    assert l2.get("cold").n_prefill_obs == 1
+    l2.close()
+
+
+def test_seeded_bound_anchors_completions_not_the_config_seed(tmp_path):
+    """The spent first-observation slot is what makes the seal hold: with
+    n_prefill_obs left at 0, the next real completion would blend the
+    seeded bound away with the OPTIMISTIC config seed (0.8 * seed + ...)
+    and re-open the storm on the first success. Anchored on the bound,
+    completions pull the estimate toward the measured rate - the censored
+    number is a prior like any other, not a verdict."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    bound = 600 / 3.4
+    l.record_overrun("cold", prompt_tokens=600, window_s=3.4)
+    l.record_overrun("cold", prompt_tokens=600, window_s=3.4)   # seeds
+    # real completion: 1500 uncached tokens in 1.5 s -> 1000 tok/s measured
+    # (the config seed says 1500 - the blend must start from the bound)
+    l.record_request("cold", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.5, decode_s=0.32, seed_prefill_tps=1500.0)
+    st = l.get("cold")
+    assert st.kill_streak == 0                 # completion: storm-breaker backs off
+    assert st.prefill_tps == pytest.approx(0.8 * bound + 0.2 * 1000)
+    assert st.prefill_tps < 1500               # the seed did NOT re-enter
+    # further completions converge on the measured rate
+    l.record_request("cold", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.5, decode_s=0.32)
+    assert st.prefill_tps == pytest.approx(
+        0.8 * (0.8 * bound + 0.2 * 1000) + 0.2 * 1000)
+    l.close()
+
+
+def test_token_ratio_learns_and_guards(tmp_path):
+    """Storm fix 3: the proxy's chars/4 estimate undercounts structured
+    prompts (JSON tool args, code) against the engine's real tokenizer, so
+    the router prices the prefill window on less work than the engine sees.
+    When the engine reports usage.prompt_tokens the proxy passes the ratio
+    (reported / estimate) and the learner EWMA-tracks it; the first
+    in-range hint sets the ratio outright. Out-of-range junk is ignored
+    without consuming the observation slot."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    assert l.get("b").token_ratio == 1.0          # neutral until taught
+    l.record_request("b", prompt_tokens=150, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, prompt_ratio=1.5)
+    assert l.get("b").token_ratio == pytest.approx(1.5)
+    assert l.get("b").n_ratio_obs == 1
+    # later hints blend at alpha: 0.8 * 1.5 + 0.2 * 2.0 = 1.6
+    l.record_request("b", prompt_tokens=200, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, prompt_ratio=2.0)
+    assert l.get("b").token_ratio == pytest.approx(1.6)
+    # out-of-range junk (broken usage reporting) ignored, slot preserved
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, prompt_ratio=0.1)
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, prompt_ratio=99.0)
+    assert l.get("b").token_ratio == pytest.approx(1.6)
+    assert l.get("b").n_ratio_obs == 2
+    # boundaries teach: the range is inclusive
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, prompt_ratio=8.0)
+    assert l.get("b").n_ratio_obs == 3            # 0.8*1.6 + 0.2*8.0 = 2.88
+    assert l.get("b").token_ratio == pytest.approx(2.88)
+    l.record_request("b", prompt_tokens=100, output_tokens=32,
+                     prefill_s=0.1, decode_s=0.32, prompt_ratio=None)
+    assert l.get("b").n_ratio_obs == 3            # unreported: no hint
+    l.close()
+    l2 = Learner(p)
+    assert l2.get("b").token_ratio == pytest.approx(2.88)
+    assert l2.get("b").n_ratio_obs == 3
+    l2.close()
+
+
+def test_overrun_bound_scales_with_token_ratio(tmp_path):
+    """The kill's bound is in ENGINE tokens; the prompt_tokens argument is
+    the chars/4 estimate (the engine never answered, so its real count is
+    unknowable). With a learned ratio the bound scales by it: the engine
+    really had ratio * estimate tokens of work in the window."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32, seed_prefill_tps=1500.0)
+    l.get("b").token_ratio = 2.0
+    # 600 estimated tokens in a 3.4 s window: bound 176 raw, but the engine
+    # had 1200 real tokens in the window -> bound 353 tok/s
+    l.record_overrun("b", prompt_tokens=600, window_s=3.4)
+    bound = 600 * 2.0 / 3.4
+    st = l.get("b")
+    assert st.prefill_tps == pytest.approx(0.8 * 1500 + 0.2 * bound)
+    # a zero ratio (NULL column via the defensive loader) must not zero
+    # the bound - the neutral fallback keeps it at prompt / window
+    l.record_request("c", prompt_tokens=1500, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)       # 1500 tok/s
+    l.get("c").token_ratio = 0.0
+    l.record_overrun("c", prompt_tokens=600, window_s=3.4)
+    # bound 176.5 (NOT 0): one gentle alpha step from 1500
+    assert l.get("c").prefill_tps == pytest.approx(0.8 * 1500 + 0.2 * 600 / 3.4)
     l.close()

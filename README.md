@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
-![version](https://img.shields.io/badge/version-0.4.1-blue)
+![version](https://img.shields.io/badge/version-0.4.2-blue)
 [![license: MIT + Commons Clause](https://img.shields.io/badge/license-MIT_+_Commons_Clause-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)
@@ -13,6 +13,7 @@
 
 - [The problem](#the-problem)
 - [How it works](#how-it-works)
+- [Slow is not dead](#slow-is-not-dead)
 - [Features](#features)
 - [Use cases](#use-cases)
 - [How this compares](#how-this-compares)
@@ -85,6 +86,36 @@ Every decision is logged with its full breakdown (queue / cold load /
 prefill / generation), the alternatives considered, and the measured actual
 duration — the dashboard shows predicted vs actual side by side.
 
+## Slow is not dead
+
+A box that is thermal-throttling, overloaded, or simply slower than its
+config claims never turns into errors: it gets **priced slower**, and the
+router routes around it or waits for a faster slot. The estimates behind
+that pricing repair themselves from live traffic alone — there is no
+"reset learned stats" step anywhere in the failure path:
+
+- **Completions teach.** Every completed request updates the box's
+  measured prefill/decode speeds, computed from *uncached* work only
+  (reported prompt tokens minus prompt-cache hits, 32-token floor), so
+  cache-heavy traffic can neither inflate an estimate nor block learning.
+- **Kills correct.** A first-token watchdog kill is a censored
+  measurement — the box provably did not process the prompt within its
+  window. The first consecutive kill nudges the estimate gently toward
+  that bound; the second pulls fully onto it, and on a box that has never
+  learned a rate the bound *seeds* the estimate outright, replacing the
+  config guess the kills just contradicted. A single kill never seeds or
+  pulls hard — one bad window can be transient contention.
+- **Success resets the slate.** Any completed request clears the kill
+  streak, and the EWMA forgets old regimes in ~5 samples: a box that cools
+  down is priced faster again, with no human in the loop.
+
+The honest bound: in a cold-start storm — every box unlearned, every
+prompt big — the very first job can still exhaust failover and return a
+502, because no box has an honest price yet and re-dispatching onto the
+box that just killed the job is the retry storm itself. Each box corrects
+within two of its own kills, so the next job prices honestly; on a mixed
+fleet, completions teach real rates long before that.
+
 ## Features
 
 - **Drop-in OpenAI-compatible proxy** — `/v1/chat/completions` (streaming and
@@ -93,7 +124,9 @@ duration — the dashboard shows predicted vs actual side by side.
   (a backend that fails a request is avoided for that request).
 - **Online learning** (EWMA) of decode speed, prefill speed, cold-load time
   and output lengths; config values are priors that fade as real data arrives.
-  Persists in SQLite across restarts.
+  Persists in SQLite across restarts. Watchdog kills feed the same learner,
+  so a poisoned estimate heals from traffic alone — no manual reset needed
+  ([Slow is not dead](#slow-is-not-dead)).
 - **Health probing that doesn't wake sleeping engines** — a plain `GET
   /health` on a slow pace for quiet backends, fast pace while busy or suspect.
 - **Auto-discovery** (0.3.5) — a backend needs only id, name and base_url:
