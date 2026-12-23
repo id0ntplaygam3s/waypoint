@@ -301,7 +301,7 @@
   </div>
 
   <div class="row admin-only">
-    <span class="muted small">logged in · data refreshes itself every few seconds · you stay signed in across reloads</span>
+    <span class="muted small" id="signinrow">logged in · data refreshes itself every few seconds · you stay signed in across reloads</span>
     <span class="spacer"></span>
     <button id="signoutbtn" data-tip="Back to the public read-only view — nothing is deleted.">Sign out</button>
   </div>
@@ -468,6 +468,10 @@ let csrf = "";            // current session token; cookie carries the session
 let editingId = null;     // null = closed, "" = new backend
 let lastStatus = null;
 let adminUnlocked = false;
+// server truth on the edit policy (settings.login_required, rides along on
+// every feed). Assume "required" until the first fetch says otherwise -
+// the safe side while unknown.
+let loginRequired = true;
 let lastAdminPull = 0;    // throttle for the admin-data auto-refresh
 // settings-widget state (rebuilt from the server until the admin edits them)
 let knownModels = [];     // union of client-facing model names across backends
@@ -582,7 +586,14 @@ async function api(path, method, body) {
     opts.body = JSON.stringify(body);
   }
   const r = await fetch(path, opts);
-  if (r.status === 401 && path.startsWith("/admin/api")) { lockAdmin(); throw new Error("session expired — log in again"); }
+  if (r.status === 401 && path.startsWith("/admin/api")) {
+    // the server demands a session: our open-mode assumption is stale
+    // (operator flipped login_required and restarted) - flip it before
+    // re-chroming, or the open chrome would keep fetching the guarded feed
+    loginRequired = true;
+    lockAdmin();
+    throw new Error("session expired — log in again");
+  }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
   return data;
@@ -793,12 +804,22 @@ async function pollStatus() {
 
 // ---------- admin ----------
 
-function setLoggedIn(on) {
-  adminUnlocked = on;
-  document.body.classList.toggle("locked", !on);
-  $("adminhint").textContent = on
+function setAccess(signedIn) {
+  // open mode (login_required=false): the admin chrome shows for everyone,
+  // signed in or not - the server accepts edits without a session either way
+  adminUnlocked = signedIn || !loginRequired;
+  document.body.classList.toggle("locked", !adminUnlocked);
+  $("adminhint").textContent = signedIn
     ? "signed in — changes apply immediately"
-    : "sign in to add / edit / delete and change settings";
+    : loginRequired
+      ? "sign in to add / edit / delete and change settings"
+      : "login not required — anyone who can open this page can edit";
+  $("signinrow").textContent = signedIn
+    ? "logged in · data refreshes itself every few seconds · you stay signed in across reloads"
+    : loginRequired
+      ? ""
+      : "open mode · no password needed for edits · set WP_LOGIN_REQUIRED=true to require one";
+  $("signoutbtn").hidden = !signedIn;
 }
 
 // one backend order everywhere: config order (as /_status reports it),
@@ -812,8 +833,9 @@ function orderedEntries(obj) {
 }
 
 function lockAdmin() {
-  setLoggedIn(false); csrf = "";
+  csrf = "";
   try { localStorage.removeItem(CSRF_KEY); } catch (e) {}
+  setAccess(false);
   refreshData().catch(() => {});   // repaint read-only from the public feed
 }
 
@@ -868,6 +890,13 @@ function renderOverview(ov) {
 
   // settings widgets: never clobber what the admin is editing
   const s = ov.settings || {};
+  // server truth on the edit policy: adapt the chrome when it differs from
+  // what this page assumed (first fetch, or an operator restart with a
+  // flipped flag). setAccess re-derives locked/unlocked + hints.
+  if (s.login_required !== undefined && !!s.login_required !== loginRequired) {
+    loginRequired = !!s.login_required;
+    setAccess(!!csrf);
+  }
   // read-only summary for visitors (the editable widgets stay hidden)
   $("settings_view").innerHTML =
     "default model <b>" + esc(s.default_model || "(unset)") + "</b> · " +
@@ -890,6 +919,7 @@ function renderOverview(ov) {
     ["listen port", s.listen_port ?? "?"],
     ["client keys", (s.api_keys || []).join(", ") || "(none)"],
     ["admin password", s.admin_password_hash || "(unset)"],
+    ["admin login", s.login_required === false ? "not required (open)" : "required"],
     ["queue deadline floor", fmtDur(s.queue_max_wait_s)],
     ["stickiness ttl", fmtDur(s.stickiness_ttl_s)],
     ["probe pace", (s.probe_interval_s ?? "?") + " s / " + (s.probe_idle_interval_s ?? "?") + " s idle"],
@@ -899,6 +929,7 @@ function renderOverview(ov) {
     "listen port": "Port Waypoint listens on — set by your deployment (compose file / app config); change it there, then restart.",
     "client keys": "API keys clients present to Waypoint — values are hidden here; set them in the app config (api_keys), then restart.",
     "admin password": "Hash of the admin password (never the plaintext) — change it in the panel below without restarting.",
+    "admin login": "Whether dashboard edits need that password — settings.login_required in config, or WP_LOGIN_REQUIRED in the environment (env wins). Not required (the default) = anyone who can open this page can edit.",
     "queue deadline floor": "Shortest a request may wait before the adaptive deadline sheds it (retryable 429 + Retry-After, 0.5.1) — the deadline may grow with the fleet's observed job times; app config, restart to change.",
     "stickiness ttl": "Once a conversation starts on a backend it tends to stay there this long — keeps engine prompt caches warm.",
     "probe pace": "Health probe cadence: relaxed while everything is well, quick when a backend is busy/suspect/unknown.",
@@ -1212,7 +1243,7 @@ async function login() {
     csrf = data.csrf;
     try { localStorage.setItem(CSRF_KEY, csrf); } catch (e) {}
     $("pw").value = "";
-    setLoggedIn(true);
+    setAccess(true);
     lastAdminPull = Date.now();
     await refreshData();
     toast("logged in");
@@ -1323,7 +1354,7 @@ async function tryRestoreSession() {
   } catch (e) {
     return;
   }
-  setLoggedIn(true);
+  setAccess(true);
   lastAdminPull = Date.now();
   await refreshData().catch(() => {});
 }

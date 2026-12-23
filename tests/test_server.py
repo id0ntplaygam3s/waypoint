@@ -350,7 +350,9 @@ async def test_api_routes_keep_their_cache_semantics(fake_launcher,
 
 async def test_admin_login_and_csrf(fake_launcher, waypoint_launcher, tmp_path):
     a = fake_launcher()
-    cfg = make_config([H("a", a, 100)])
+    # login_required=True: this test is about the locked-mode flow (session
+    # + CSRF). The default (open) mode gets its own test below.
+    cfg = make_config([H("a", a, 100)], login_required=True)
     cfg_path = str(tmp_path / "config.json")
     cfg.save(cfg_path)
     base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
@@ -405,6 +407,64 @@ async def test_admin_login_and_csrf(fake_launcher, waypoint_launcher, tmp_path):
         assert r.status_code == 400
         r = await c.get("/admin/api/backends")
         assert any(b["id"] == "a" for b in r.json()), "backend a must keep its id"
+
+
+async def test_admin_open_mode_allows_anonymous_edits(fake_launcher,
+                                                      waypoint_launcher, tmp_path):
+    """login_required=false is the DEFAULT: the admin API is open - anyone
+    who can reach the page reads AND edits without a session or CSRF token,
+    and the change persists like any admin write. The password panel keeps
+    its own current-password guard, signing in still works, and a
+    signed-in browser keeps the CSRF guarantee."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])              # default: not required
+    assert cfg.settings.login_required is False
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        # anonymous reads
+        assert (await c.get("/admin/api/overview")).status_code == 200
+        # anonymous writes: no session cookie, no CSRF header at all
+        new_b = {"id": "s9", "name": "Server 9", "base_url": "http://192.0.2.99:3070/v1",
+                 "models": [MODEL], "slots": 1}
+        r = await c.post("/admin/api/backends", json=new_b)
+        assert r.status_code == 200
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert any(b["id"] == "s9" for b in on_disk["backends"])
+        r = await c.patch("/admin/api/settings", json={"best_order": ["a"]})
+        assert r.status_code == 200
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["best_order"] == ["a"]
+        r = await c.delete("/admin/api/backends/s9")
+        assert r.status_code == 200
+
+        # the password panel keeps its own guard even anonymously: a stored
+        # hash + missing/wrong current_password is still a 400
+        r = await c.post("/admin/api/password",
+                         json={"new_password": "another-secret-1"})
+        assert r.status_code == 400
+        r = await c.post("/admin/api/password",
+                         json={"new_password": "another-secret-1",
+                               "current_password": ADMIN_PW})
+        assert r.status_code == 200
+
+        # /_view carries the mode so the dashboard chrome can adapt
+        v = (await c.get("/_view")).json()
+        assert v["settings"]["login_required"] is False
+
+        # signing in still works in open mode ...
+        r = await c.post("/admin/login", json={"password": "another-secret-1"})
+        assert r.status_code == 200
+        csrf = r.json()["csrf"]
+        # ... and a SIGNED-IN browser keeps the CSRF rule: mutation without
+        # the header is refused even though anonymous callers bypass it
+        r = await c.post("/admin/api/backends", json=new_b)
+        assert r.status_code == 403
+        r = await c.post("/admin/api/backends", json=new_b,
+                         headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
 
 
 async def test_admin_backends_auto_manual_semantics(fake_launcher,
@@ -591,7 +651,7 @@ async def test_admin_session_persists_slides_and_logout_kills(
     slides the server-side expiry forward, and logout ends the session for
     real (session dropped, cookie cleared)."""
     a = fake_launcher()
-    cfg = make_config([H("a", a, 100)])
+    cfg = make_config([H("a", a, 100)], login_required=True)
     base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
                                      str(tmp_path / "config.json"))
     async with _client(base) as c:
@@ -623,7 +683,7 @@ async def test_public_view_is_readable_and_redacted(fake_launcher, waypoint_laun
     """/_view feeds the logged-out dashboard: no session needed, but every
     scrap of key material must stay server-side."""
     a = fake_launcher()
-    cfg = make_config([H("a", a, 100)])
+    cfg = make_config([H("a", a, 100)], login_required=True)
     cfg.backends[0].api_key = "sk-upstream-secret"
     cfg_path = str(tmp_path / "config.json")
     cfg.save(cfg_path)
@@ -697,7 +757,9 @@ async def test_admin_change_password(fake_launcher, waypoint_launcher, tmp_path)
     refused, persisted to config.json, old password stops working, and every
     OTHER session is signed out while the changer stays logged in."""
     a = fake_launcher()
-    cfg = make_config([H("a", a, 100)])
+    # locked mode: the session-revocation assertions below only mean
+    # something when anonymous access is refused
+    cfg = make_config([H("a", a, 100)], login_required=True)
     cfg_path = str(tmp_path / "config.json")
     cfg.save(cfg_path)
     base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)

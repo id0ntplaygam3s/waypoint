@@ -6,6 +6,8 @@
     "listen_port": 4010,
     "api_keys": ["change-me-client-key"],
     "admin_password_hash": "",
+    "_login_comment": "Dashboard edit policy: false (default) = anyone who can open the dashboard may add/edit/delete; true = edits require the admin password. The WP_LOGIN_REQUIRED env var (compose) overrides this.",
+    "login_required": false,
     "default_model": "my-model",
     "best_order": [],
     "probe_interval_s": 0.5,

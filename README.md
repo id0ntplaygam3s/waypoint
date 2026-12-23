@@ -213,7 +213,8 @@ cp config.example.json config.json
 $EDITOR config.json          # each backend needs only id/name/base_url (auto-discovery
                              # fills in models, context, vision, slots); client api_keys
 
-# 2. admin password (login is disabled until this is set)
+# 2. admin password (OPTIONAL - dashboard edits are open by default;
+#    set WP_LOGIN_REQUIRED=true in .env to require the password)
 docker compose run --rm waypoint python -m wp.passwd
 # type the password at the hidden prompts (asked twice); nothing lands in
 # shell history. Paste the printed pbkdf2$... string into config.json as
@@ -230,8 +231,10 @@ $EDITOR .env
 docker compose up -d
 ```
 
-Dashboard: <http://localhost:4010/> — the live view is public on your LAN;
-the Admin area needs the password from step 2.
+Dashboard: <http://localhost:4010/> — the live view is public on your LAN.
+Admin edits are **open by default** (no password needed); set
+`WP_LOGIN_REQUIRED=true` in `.env` (or `login_required: true` in config) to
+require the password from step 2 — see "Admin login" under Security notes.
 
 No Docker? Run it directly: `pip install -r requirements.txt` then
 `python -m wp config.json`.
@@ -248,6 +251,7 @@ No Docker? Run it directly: `pip install -r requirements.txt` then
 | `api_keys` | `[]` | client Bearer keys for `/v1/*`; a request without one of these keys is rejected — set at least one |
 | `default_model` | `""` | what the `auto`/`fast`/`best` aliases resolve to (single-model fleets infer it) |
 | `admin_password_hash` | `""` | `pbkdf2$salt$hex` from `python -m wp.passwd` (hidden prompt; no shell history); login disabled while empty |
+| `login_required` | `false` | dashboard edit policy: `false` = anyone who can open the dashboard may add/edit/delete; `true` = edits require the admin password. Env `WP_LOGIN_REQUIRED` (compose) overrides this |
 | `probe_interval_s` | `0.5` | fast `/health` pace (busy/suspect backends) |
 | `probe_idle_interval_s` | `4.0` | slow pace for quiet backends (`0` = always fast) |
 | `probe_timeout_s` / `probe_fail_strikes` | `0.8` / `2` | probe timeout; consecutive failures before a backend is marked offline |
@@ -452,9 +456,14 @@ Verified empirically, not just by code reading:
 - Client keys are plain Bearer tokens in config; upstream engine keys are
   referenced by env-var name and never appear in logs, API responses or the
   dashboard (the admin form shows them blank; blank = keep existing).
-- Admin password is stored as PBKDF2-SHA256 (200k iterations) and login is
-  disabled until you set one. Admin sessions are httponly cookies with a
-  sliding TTL.
+- **Admin login** (`login_required` / `WP_LOGIN_REQUIRED`): dashboard edits
+  are **open by default** — anyone who can reach the page on your LAN may
+  add/edit/delete. Set `WP_LOGIN_REQUIRED=true` (env, wins over config) or
+  `"login_required": true` in config to require the password. Client `/v1/*`
+  API keys are unaffected either way. The password is stored as
+  PBKDF2-SHA256 (200k iterations) and login stays disabled until you set
+  one; admin sessions are httponly cookies with a sliding TTL, and CSRF
+  still guards every signed-in browser in both modes.
 - The container runs as a non-root user (uid 10001); config, keys and the
   learned-stats DB live on a mounted volume, never in the image.
 

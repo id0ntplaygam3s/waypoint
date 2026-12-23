@@ -5,6 +5,11 @@ Auth model (approval change 8):
   /admin/*     - dashboard session (password login -> HttpOnly cookie + CSRF header)
   /_status     - unauthenticated minimal liveness (no secrets)
   /_view       - unauthenticated read-only dashboard data (all key material redacted)
+
+settings.login_required (default false, WP_LOGIN_REQUIRED env): when false the
+/admin/* API is open - anyone who can reach the page may edit. Signed-in
+sessions keep the CSRF guarantee in either mode; client /v1/* keys are
+unaffected.
 """
 from __future__ import annotations
 
@@ -278,7 +283,8 @@ class App:
     async def view(self, _request):
         """Public read-only dashboard data: everything the page shows before
         anyone signs in. All key material is stripped; every mutation stays
-        behind /admin/api (session + CSRF)."""
+        behind /admin/api (session + CSRF when login_required, open when
+        not - settings.login_required rides along so the page can adapt)."""
         cfg = self.config
         return JSONResponse({
             "settings": self._settings_public(),
@@ -344,9 +350,16 @@ class App:
         return True
 
     async def admin_api(self, request):
-        if not self._admin_authed(request):
+        authed = self._admin_authed(request)
+        # login_required (default off): false = the admin API is open, so an
+        # unauthenticated caller may read AND edit. true = the pre-existing
+        # rule: a session is required, and CSRF guards every mutation.
+        # Without a session there is no cookie for a CSRF token to prove -
+        # in open mode there is no auth to cross-site-request either, so the
+        # check only applies to signed-in browsers (both modes).
+        if not authed and self.config.settings.login_required:
             return JSONResponse({"error": "auth required"}, status_code=401)
-        if request.method in ("POST", "PATCH", "DELETE"):
+        if authed and request.method in ("POST", "PATCH", "DELETE"):
             csrf = request.headers.get("x-csrf-token", "")
             # bytes on both sides: a non-ASCII header would otherwise raise
             # TypeError (500) instead of the intended 403 - same bug class
@@ -573,6 +586,11 @@ def create_app(config: Config, db_path: str = "waypoint.db", config_path: str = 
 def run(config_path: str, db_path: str = "waypoint.db", host: str | None = None, port: int | None = None):
     import uvicorn
     cfg = Config.load(config_path)
+    # deployment surface (compose) wins over the file for the login policy;
+    # a typo'd WP_LOGIN_REQUIRED refuses to start rather than guess
+    note = cfg.apply_env_overrides()
+    if note:
+        log.info(note)
     app = create_app(cfg, db_path, config_path)
     uvicorn.run(app, host=host or cfg.settings.listen_host,
                 port=port or cfg.settings.listen_port, log_level="info")
