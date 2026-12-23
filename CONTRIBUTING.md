@@ -46,27 +46,5 @@ Both are self-contained and need no real backends.
 2. Keep changes focused; one concern per PR.
 3. `python -m pytest -q` must pass.
 4. Describe what and why in the PR; link any issue.
-
-## Cutting a release
-
-The version number is a human decision; everything after it is automated.
-Merges to `main` only build-verify the image (the `docker-build` CI job) —
-they never publish. To ship:
-
-1. Land the release on `main` the usual way (version bump + CHANGELOG
-   section, e.g. the `release 0.5.0: ...` commit).
-2. **Actions → release → Run workflow**, leaving `version` empty picks up
-   the newest CHANGELOG heading (or type one explicitly, e.g. `0.5.0`;
-   a leading `v` is fine). Optionally add a `summary` one-liner for the
-   release title. Pushing a `v*` tag does the same thing for git-tag
-   purists.
-3. The workflow then: refuses to re-tag an existing version, creates
-   `vX.Y.Z` on the current `main`, extracts that version's CHANGELOG
-   section as the release notes, builds the amd64 image, pushes
-   `<user>/waypoint:X.Y.Z` (plus `:latest` for non-pre-releases) to Docker
-   Hub, and creates the GitHub Release.
-
-One-time repo setup (maintainers): add the `DOCKERHUB_USERNAME` and
-`DOCKERHUB_TOKEN` repository secrets (Settings → Secrets and variables →
-Actions). The token comes from hub.docker.com → Account Settings →
-Personal access tokens with Read/Write permission on the image repo.
+5. The maintainer reviews and merges — `main` is protected, so every change
+   lands through a pull request.
