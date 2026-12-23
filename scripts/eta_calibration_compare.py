@@ -48,6 +48,7 @@ Run from each tree; merge with --merge to build the comparison table.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -166,7 +167,11 @@ def run_side(seed: int, n_per_workload: int) -> dict:
     (priced eta, ground-truth actual) for each workload."""
     out: dict[str, list] = {}
     for wl in WORKLOADS:
-        rng = random.Random(seed + hash(wl) % 10000)
+        # Stable per-workload seed: Python's hash() on str is salted per
+        # process (PYTHONHASHSEED), so it would make the workload differ
+        # run-to-run. A content digest is reproducible across processes.
+        wl_seed = int(hashlib.sha256(wl.encode()).hexdigest()[:8], 16)
+        rng = random.Random(seed + wl_seed % 10000)
         jobs = _gen_workload(wl, rng, n_per_workload)
 
         backend = Backend(id="b1", name="b1", base_url="http://b1.invalid/v1",

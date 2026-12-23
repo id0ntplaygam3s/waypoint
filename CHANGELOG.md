@@ -72,10 +72,14 @@ divert/failover and zombie handling are untouched.
 - **`scripts/eta_calibration_compare.py`** — deterministic, seeded,
   version-adaptive harness that runs the real Router/Learner/pricing of
   whichever tree it lives in against known simulated ground truth, and
-  renders the old-vs-new comparison table (`--merge`). Evidence for this
-  release: overall median eta/actual ratio 1.285× (0.4.x) → 1.009×
-  (0.5.0) on chat/reasoning/mixed workloads (seed 20261223, 120
-  jobs/workload).
+  renders the old-vs-new comparison table (`--merge`). Workload seeds are
+  content digests (not Python's per-process-salted `hash()`), so the
+  evidence is byte-reproducible across processes. Evidence for this
+  release (seed 20261223, 120 jobs/workload): overall median eta/actual
+  ratio 1.28× (0.4.x) → 0.994× (0.5.0); reasoning 1.251× → 0.956×,
+  mixed 1.555× → 0.967× (the old code exceeds the 1.5× target on
+  mixed; the new code is accurate on reasoning/mixed and mildly
+  conservative on chat at 1.131×).
 
 ### Migration / rollback
 
@@ -102,9 +106,9 @@ divert/failover and zombie handling are untouched.
 ### Known limitations
 
 - A single per-backend length estimate cannot capture per-job variance
-  within one box: a 111-token job on a backend whose traffic medians at
+  within one box: a 120-token job on a backend whose traffic medians at
   ~600 tokens is still priced at ~600 (the calibrated replay shows one
-  such row at ~4×). The median window bounds the damage; it does not
+  such row at ~3.8×). The median window bounds the damage; it does not
   eliminate it.
 - The chat workload stays mildly conservative in the replay (median
   1.13×) — short outputs on a cold window pay the configured default,
