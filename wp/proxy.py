@@ -598,6 +598,15 @@ class Proxy:
                         st.active.remove(job.handle)
                     except ValueError:
                         pass
+                # The dispatch already recorded a decision row: unstamped it
+                # would show "~running" forever on the dashboard for a
+                # request the client abandoned (disconnect during prefill,
+                # before gen() ever ran). The slot is already free; a failed
+                # stamp is cosmetic and must not block the teardown.
+                try:
+                    await self.router.stamp_cancelled(job)
+                except Exception:  # noqa: BLE001 - teardown must not raise
+                    pass
             raise
         return ProxyResult(502, json.dumps({"error": {
             "message": f"all backends failed pre-output: {last_err}",
@@ -779,6 +788,13 @@ class Proxy:
 
         async def gen():
             nonlocal content_chunks, reasoning_chunks, stream_usage, started
+            # Why the stream ended: None/"done" = completed normally,
+            # "cancelled" = the client walked away, "upstream_error" = the
+            # engine broke mid-stream. Recorded on the decision row so the
+            # dashboard can mark abandoned requests instead of showing a
+            # short "actual" beside a full-response ETA - which reads as a
+            # prediction miss but never was one: the request just stopped.
+            outcome = None
             try:
                 # relay what phase 1 consumed (heartbeats) then the first token
                 for ln in pending:
@@ -809,8 +825,17 @@ class Proxy:
                                       first_token_at=first_token_at,
                                       cached_tokens=_cached_prompt_tokens(stream_usage))
                 self.remember_session(skey, b.id)
+                outcome = "done"
             except (httpx.HTTPError, OSError) as e:
+                outcome = "upstream_error"
                 log.error("stream error from %s after output started: %s", b.id, e)
+            except (asyncio.CancelledError, GeneratorExit):
+                # client disconnect: cancellation lands here when the task
+                # was suspended in __anext__, or as GeneratorExit when the
+                # generator's finalizer closes it at a yield. Verdict set,
+                # exception propagated - teardown below is unchanged.
+                outcome = "cancelled"
+                raise
             finally:
                 # Teardown order is load-bearing (zombie-slot deadlock fix):
                 # release_slot() is synchronous - a client-disconnect
@@ -822,7 +847,7 @@ class Proxy:
                 # the release.
                 self.router.release_slot(job)
                 try:
-                    await self.router.finish(job)
+                    await self.router.finish(job, outcome=outcome)
                 except Exception as e:  # noqa: BLE001 - teardown must not raise
                     log.warning("stream teardown bookkeeping failed for %s: %s",
                                 job.rid, e)

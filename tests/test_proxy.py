@@ -508,12 +508,102 @@ async def test_stream_teardown_releases_slot_even_if_finish_fails(
     await res.stream.__anext__()           # first token relayed: slot is held
     assert states["a"].active, "dispatched stream must hold its slot"
 
-    async def broken_finish(job):
+    async def broken_finish(job, outcome=None):
         raise RuntimeError("bookkeeping exploded")
     monkeypatch.setattr(proxy.router, "finish", broken_finish)
 
     await res.stream.aclose()              # client walks away; must not raise
     assert states["a"].active == [], "slot leaked: teardown lost the release"
+    await proxy.aclose()
+
+
+# ---------- decision-row verdicts (cancel vs complete) ----------
+
+async def test_client_cancel_midstream_marks_decision_cancelled(fake_launcher,
+                                                                tmp_path):
+    """The dashboard must not read a client abandon as a prediction miss:
+    gen() records the verdict, the decision row is marked "cancelled" (the
+    ETA stays as made) and the slot release is unchanged."""
+    a = fake_launcher(decode_tps=20)       # slow stream: still running when we bail
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 20},
+    ])
+    res = await proxy.chat(chat_body(stream=True, max_tokens=64), {})
+    assert res.status_code == 200
+    await res.stream.__anext__()           # first token relayed: slot is held
+    assert proxy.router.decisions[-1].get("actual_s") is None, \
+        "running streams must not be stamped yet"
+    await res.stream.aclose()              # client walks away
+    d = proxy.router.decisions[-1]
+    assert d["outcome"] == "cancelled"
+    assert d["actual_s"] is not None
+    assert d["ttft_s"] is not None
+    assert states["a"].active == [], "slot must be freed by the cancelled teardown"
+    await proxy.aclose()
+
+
+async def test_completed_stream_decision_carries_no_verdict(fake_launcher,
+                                                            tmp_path):
+    """The guard on the marking: a stream that runs to completion keeps the
+    plain 'actual' rendering - no outcome field on the row (lean log)."""
+    a = fake_launcher(decode_tps=200)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 200},
+    ])
+    res = await proxy.chat(chat_body(stream=True), {})
+    body = await collect(res.stream)
+    assert b"data:" in body
+    d = proxy.router.decisions[-1]
+    assert "outcome" not in d, "completed streams must not carry a verdict marker"
+    assert d["actual_s"] is not None
+    await proxy.aclose()
+
+
+async def test_upstream_error_after_output_marks_decision(fake_launcher, tmp_path,
+                                                          http_client):
+    """An engine that drops the connection mid-stream is an ERROR verdict,
+    not a cancel: the row is marked upstream_error (the log line still
+    fires, teardown unchanged). cut_connection makes the fake drop the TCP
+    connection - mid_stream_fail_after alone ends the stream CLEANLY (short
+    EOF), which is not an error the proxy can see."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    await a.lever(http_client, mid_stream_fail_after=5, cut_connection=True)
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    body = await collect(res.stream)      # gen() swallows the cut: short body
+    assert b"data:" in body
+    d = proxy.router.decisions[-1]
+    assert d["outcome"] == "upstream_error"
+    assert d["actual_s"] is not None
+    assert states["a"].active == []
+    await proxy.aclose()
+
+
+async def test_preoutput_client_cancel_stamps_decision_cancelled(fake_launcher,
+                                                                 tmp_path,
+                                                                 http_client):
+    """Client disconnect during prefill (before gen() ever runs): the dispatch
+    already recorded a decision row - the cancel path must stamp it cancelled
+    instead of leaving '~running' on the dashboard forever, and free the
+    slot."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    await a.lever(http_client, stall=True)   # accepted, never answers: pre-output wait
+    task = asyncio.create_task(proxy.chat(chat_body(stream=True), {}))
+    await asyncio.sleep(0.3)                 # let it dispatch and enter the wait
+    assert proxy.router.decisions, "request must be dispatched before the cancel"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    d = proxy.router.decisions[-1]
+    assert d["outcome"] == "cancelled"
+    assert d["actual_s"] is not None
+    assert states["a"].active == [], "cancel path must free the slot"
     await proxy.aclose()
 
 
