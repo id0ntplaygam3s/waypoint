@@ -147,21 +147,44 @@ def test_sticky_cache_discount(tmp_path):
     assert br_hit.total > 0
 
 
-async def test_sticky_ttft_charges_post_cache_prefill(tmp_path):
-    """A sticky hit skips most of the prefill work, so the predicted first
-    token must arrive after the post-cache prefill (4 s - 3.4 s = 0.6 s),
-    not after the full one."""
-    a = _loaded(mk_state("a", slots=1, seed_prefill_tps=1000,
+async def test_sticky_ttft_faces_full_prefill_even_on_assumed_hit(tmp_path):
+    """Regression (0.4.3 sticky stall): the sticky cache discount is a
+    routing optimisation, NOT a promise. The engine may have evicted the
+    prefix, the next prompt may share nothing with the last one, or a
+    killed partial prefill may never have been cached - every one of those
+    turns an ASSUMED hit into a real miss. Pricing the watchdog on the
+    assumed hit (the old post-cache 0.6 s window for a 4 s prefill) killed
+    healthy long prefills whenever the cache let us down, and the retry
+    storm never healed because the killed prefill never got cached either.
+    A cache hit can only bring the first token EARLIER, never later, so
+    the deadline must face the FULL prefill - with or without stickiness."""
+    a = _loaded(mk_state("a", slots=2, seed_prefill_tps=1000,
                          seed_decode_tps=1000))
     r = mk_router({"a": a}, tmp_path)
-    job = mk_job("j", out=10)
-    job.input_tokens = 4000
-    job.session_key = "s"
-    job.sticky_preferred = "a"
-    bid, _, h, _ = await r.submit(job)
+
+    def job(sticky: bool):
+        j = mk_job("js" if sticky else "jn", out=10)
+        j.input_tokens = 4000                     # 4 s of prefill at 1000 tps
+        j.session_key = "s"
+        if sticky:
+            j.sticky_preferred = "a"
+        return j
+
+    # assumed cache hit: the window still faces the full 4 s prefill
+    bid, _, h_hit, _ = await r.submit(job(True))
     assert bid == "a"
-    assert h.first_token_expected_at - h.dispatched_at == pytest.approx(0.6,
-                                                                        abs=0.1)
+    assert h_hit.first_token_expected_at - h_hit.dispatched_at == pytest.approx(
+        4.0, abs=0.1)
+    # ...but the routing ETA keeps the discount: an honest estimate of what
+    # a hit is expected to save, never a kill threshold
+    assert h_hit.eta_total_s == pytest.approx(4.0 + 0.01 - 4.0 * 0.85, abs=0.05)
+
+    # non-sticky dispatch: unchanged - the window always faced the full
+    # prefill, hit or not (this is the invariant the fix restores)
+    bid, _, h_plain, _ = await r.submit(job(False))
+    assert bid == "a"
+    assert h_plain.first_token_expected_at - h_plain.dispatched_at == \
+        pytest.approx(4.0, abs=0.1)
 
 
 def test_learned_speeds_override_seeds(tmp_path):

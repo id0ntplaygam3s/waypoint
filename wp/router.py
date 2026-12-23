@@ -377,10 +377,22 @@ class Router:
                     handle = InFlightHandle(
                         rid=job.rid, dispatched_at=time.time(),
                         eta_total_s=br.prefill + br.decode - br.cache_discount + br.load_wait,
-                        # TTFT faces the post-cache prefill: a sticky hit skips
-                        # most of the prefill work before the first token
+                        # TTFT faces the FULL prefill, NOT the cache-discounted
+                        # one. The sticky cache discount is an optimisation that
+                        # cannot be promised at dispatch: the engine may have
+                        # evicted the prefix, the prompt may share nothing with
+                        # the last one, or a killed partial prefill may never
+                        # have been cached. Pricing the watchdog on an assumed
+                        # hit (the old 85%-reuse guess) turned every cache MISS
+                        # into a false kill - the live sticky stall, where a
+                        # 100k+ token prefill needing ~130 s was cut at a ~26 s
+                        # window and retried forever. A cache hit can only bring
+                        # the first token EARLIER than this deadline, never
+                        # later, so the honest worst case (full prefill) is the
+                        # safe deadline. eta_total_s keeps the discount: it is a
+                        # routing estimate, not a kill threshold.
                         first_token_expected_at=time.time() + br.load_wait
-                        + br.prefill - br.cache_discount,
+                        + br.prefill,
                     )
                     st.active.append(handle)
                     st.last_busy = time.time()
