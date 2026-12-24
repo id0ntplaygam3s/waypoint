@@ -601,6 +601,13 @@ const STATE_CHIP = {
 function stateChip(b, st) {
   if (b && b.enabled === false) return '<span class="chip c-gray">Disabled</span>';
   const s = (st && st.state) || "unknown";
+  // a thermal hold keeps the box out of routing: show that instead of the
+  // probe state - a green "Ready" on a held box would be a lie. Offline
+  // still wins (a dead box is the stronger fact; a stale hold must not
+  // mask it), and the chip returns to the probe state as soon as the
+  // guard releases the hold.
+  if (st && st.thermal_hold && s !== "offline")
+    return '<span class="chip c-amber">Held</span>';
   const [cls, label] = STATE_CHIP[s] || STATE_CHIP.unknown;
   return `<span class="chip ${cls}">${label}</span>`;
 }

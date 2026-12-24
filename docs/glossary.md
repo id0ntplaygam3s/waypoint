@@ -45,9 +45,10 @@ Applies to v0.6.5.
   to routing.
 - **Thermal guard** - opt-in temperature hold: a hot backend is kept out of
   routing until it cools below the resume threshold; runtime-only, never
-  flips `enabled`. GPU temperatures are polled and displayed for every
-  backend; the guard is what acts on them, and switching it off releases
-  an existing hold at once.
+  flips `enabled`. While a box is held its state badge reads "Held" (amber)
+  instead of the probe state. GPU temperatures are polled and displayed for
+  every backend; the guard is what acts on them, and switching it off
+  releases an existing hold at once.
 - **Hardware facts** - the engine-reported CPU %, host RAM, VRAM and
   per-GPU temp/util/power read from the same slow `/metrics` poll as the
   thermal guard; display-only, routing never acts on them. On multi-GPU
