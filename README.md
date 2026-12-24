@@ -6,7 +6,7 @@ expected to finish it soonest.**
 [![tests](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml/badge.svg)](https://github.com/id0ntplaygam3s/waypoint/actions/workflows/ci.yml)
 [![Docker Pulls](https://img.shields.io/docker/pulls/id0ntplaygam3s/waypoint)](https://hub.docker.com/r/id0ntplaygam3s/waypoint)
 ![version](https://img.shields.io/github/v/release/id0ntplaygam3s/waypoint?label=version)
-[![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![license: MIT + Commons Clause](https://img.shields.io/badge/license-MIT_+_Commons_Clause-green)](LICENSE)
 
 ![Waypoint dashboard](docs/screenshot-dashboard.png)
 
@@ -91,4 +91,10 @@ House rules and the contribution flow: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE)
+Waypoint is source-available under the [MIT License](LICENSE) plus the
+[Commons Clause](https://commonsclause.com/) License Condition v1.0 (see
+[LICENSE](LICENSE)): use, modify, fork and redistribute it for any purpose,
+including commercial and internal business use - but you may not Sell it,
+which includes charging for Waypoint or access to it, and selling a product
+or service whose value derives substantially from it. Redistributions must
+carry both notices.
