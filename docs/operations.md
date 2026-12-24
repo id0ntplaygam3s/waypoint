@@ -1,0 +1,108 @@
+# Operations
+
+Running Waypoint in anger: what persists where, how to upgrade, back up and
+monitor it, and how to move an older install onto the current layout.
+
+Applies to v0.6.3.
+
+## What lives where
+
+| Thing | Location | Survives `up -d --force-recreate`? |
+| --- | --- | --- |
+| Config (backends, settings) | `config/config.json` on the host (directory mount) | Yes |
+| Learned stats (EWMAs, discovery cache) | `wp-data` Docker volume -> `/data/waypoint.db` (SQLite) | Yes |
+| Engine keys | `.env` on the host | Yes |
+
+The image itself is stateless: `python:3.12-slim` plus three pinned packages
+(starlette, uvicorn, httpx). Deleting the volume throws away learned speeds
+only - the gateway comes back with seeds and re-learns.
+
+## Upgrading
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+Recreates the container with the new image; config and learned stats are
+untouched. Pin a version by editing `image:` in `compose.yaml` (for example
+`id0ntplaygam3s/waypoint:v0.6.3`) instead of `:latest`.
+
+Releases are produced by the repo's release workflow: a human version number
+via `workflow_dispatch`, or pushing a `v*` tag; the workflow builds, pushes
+and publishes the GitHub Release. Tags ending in `-rc` publish but do not
+move `:latest`.
+
+## Backing up
+
+Config is a plain file; the database is one SQLite file in the volume:
+
+```bash
+# learned stats
+docker run --rm -v <project>_wp-data:/data -v "$PWD":/backup alpine \
+  cp /data/waypoint.db /backup/waypoint.db.bak
+```
+
+(`<project>` is the compose directory name, e.g. `waypoint_wp-data`.)
+Restore by copying the file back the same way, or just let the learner
+rebuild from scratch - losing it costs a few minutes of prediction quality,
+not correctness.
+
+## Monitoring
+
+- `GET /_status` is the health endpoint (the container healthcheck uses
+  it): per-backend state, latency, failures, queue depth, shed counters.
+  A simple cron probe:
+
+  ```bash
+  */1 * * * * curl -fsS http://localhost:4010/_status || echo "waypoint down"
+  ```
+
+- The dashboard **Overview** tab shows the same data for humans, including
+  the actual-vs-predicted ratio over the last five minutes.
+- Shed events appear in recent events and in `/_status` shed counters -
+  repeated sheds mean the fleet is smaller than its traffic.
+
+## Exposure and login
+
+Keep the gateway on a private network when `login_required` is false
+(default): anyone who can reach the page can edit the fleet. For anything
+exposed, set `WP_LOGIN_REQUIRED=true` plus an `admin_password_hash` (see
+[dashboard.md](dashboard.md#admin-login)). Client API keys still gate the
+`/v1/*` surface either way.
+
+## Migrating an older install (single-file config mount)
+
+Installs created before the directory-mount compose bind a single file
+(`./config.json:/data/config.json`). That layout cannot persist dashboard
+saves (the atomic rename hits a mount point and fails with EBUSY). Move to
+the current layout:
+
+```bash
+# on the gateway host, next to the old config
+mkdir -p config
+mv config.json config/config.json
+# in compose.yaml:
+#   volumes:  - ./config:/data/config      (replace the single-file line)
+#   command:  ["python", "-m", "wp", "/data/config/config.json",
+#              "--db", "/data/waypoint.db"]
+docker compose up -d --force-recreate
+```
+
+Verified behavior after the move: dashboard add/edit/delete and settings
+saves all land in `config/config.json` and survive restarts. Keep a backup
+habit anyway - Waypoint rewrites the whole file on every save.
+
+## File permissions
+
+The container runs as uid 10001. If the gateway host denies dashboard saves
+with a permission error:
+
+```bash
+sudo chown -R 10001:10001 config/
+```
+
+## Next steps
+
+- Failure playbook: [troubleshooting.md](troubleshooting.md)
+- Internal layout and contributing: [architecture.md](architecture.md)
