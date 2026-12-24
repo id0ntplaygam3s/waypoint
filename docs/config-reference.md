@@ -46,7 +46,7 @@ Applies to v0.6.5.
 | `request_timeout_s` | float | `600.0` | Upstream request timeout (frozen at 600 s by project policy) |
 | `shadow_strategies` | list | `["round_robin", "fixed_priority"]` | Policies simulated beside the real router (dashboard only) |
 | `best_order` | list | `[]` | Backend ids, best quality first; used by the `best` alias |
-| `thermal_interval_s` | float | `20.0` | Temperature poll cadence for guarded backends |
+| `thermal_interval_s` | float | `20.0` | Temperature poll cadence for every backend (display); the hold is opt-in per backend |
 
 ## Backend keys
 
@@ -69,7 +69,7 @@ Applies to v0.6.5.
 | `seed_cold_load_s` | float | `0.0` | Prior seconds to load an unloaded model |
 | `idle_unload_s` | float | `0.0` | Auto field: engine unloads the model after this idle time; `0` = never |
 | `health_url` | string | `""` | Non-waking probe URL; default derives `<base host>/health` |
-| `thermal_guard` | bool | `false` | Opt-in GPU temperature guard (hold out while hot) |
+| `thermal_guard` | bool | `false` | Opt-in GPU temperature guard: hold out while hot (temperature display covers every backend; this gates enforcement only) |
 | `thermal_disable_c` | float | `90.0` | Hold traffic at or above this temperature |
 | `thermal_resume_c` | float | `70.0` | Release traffic at or below this temperature |
 | `temp_url` | string | `""` | Explicit JSON temperature endpoint; default engine `/metrics` |

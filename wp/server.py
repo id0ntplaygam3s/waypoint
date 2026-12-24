@@ -152,9 +152,11 @@ class App:
         self.discoverer = Discoverer(self.states, self.detected,
                                      interval=config.settings.discover_interval_s,
                                      timeout=config.settings.probe_timeout_s)
-        # optional GPU thermal guard (0.4.5): slow-cadence temp poll +
-        # hysteresis latch that holds hot boxes out of routing. Interval 0
-        # (or no backend with thermal_guard) makes it a no-op.
+        # GPU temperature poll + optional thermal guard (0.4.5, widened
+        # 0.6.8): every enabled backend is polled for its temp on the slow
+        # cadence (fleet-wide display on the overview); the hysteresis
+        # latch that holds hot boxes out of routing is opt-in per backend
+        # (thermal_guard). Interval 0 makes it a no-op.
         self.thermal = ThermalGuard(self.states,
                                     interval=config.settings.thermal_interval_s)
         # engine-reported occupancy poll (opt-in): reads each backend's
@@ -606,6 +608,13 @@ class App:
                         b.set_manual(k, v)   # manual-only field: remember the pin
                     if k in Backend.__dataclass_fields__ and k != "id":
                         changed_fields.add(k)
+                # guard off => nothing is enforced (0.6.8): release a hold
+                # from an earlier guard-on period instead of stranding the
+                # box out of routing until someone re-enables the guard
+                st = self.states.get(bid)
+                if st is not None and not b.thermal_guard and st.thermal_hold:
+                    st.thermal_hold = False
+                    log.info("thermal hold released on '%s': guard switched off", bid)
             cfg.save(self._config_path)
             self.discoverer.wake()
             # events table feed (0.6.0): FIELD NAMES only - a value could

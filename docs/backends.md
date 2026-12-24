@@ -103,11 +103,13 @@ beats detection forever, until you remove it. Typical pins:
 - `enabled: false` (or the dashboard toggle): no traffic, state shows
   `disabled`, and re-enabling never fights you (the thermal hold is a
   separate runtime-only mechanism).
-- Thermal guard (opt-in): `thermal_guard: true` polls the engine temperature
-  (`temp_url`, else `/metrics`) every `thermal_interval_s`; at or above
-  `thermal_disable_c` (default 90) the box is held out of routing, and
-  returns at or below `thermal_resume_c` (default 70). The hold never flips
-  `enabled`.
+- Temperature display + thermal guard: every backend's temperature is
+  polled (`temp_url`, else `/metrics`) every `thermal_interval_s` so the
+  overview shows temps fleet-wide; `thermal_guard: true` is what turns a
+  reading into enforcement: at or above `thermal_disable_c` (default 90)
+  the box is held out of routing, and returns at or below
+  `thermal_resume_c` (default 70). The hold never flips `enabled`, and
+  switching the guard off releases an existing hold at once.
 
 ## Quality order and the `best` alias
 
