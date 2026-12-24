@@ -417,7 +417,7 @@
             <th>ID / name</th><th>Base URL / model</th>
             <th data-tip="Live state from health probes: online_loaded routes traffic, online_idle sleeps and wakes on demand, offline = not answering /health.">State</th>
             <th class="num" data-tip="Requests in flight on this box right now.">Active</th>
-            <th class="num" data-tip="Consecutive /health probe failures — Waypoint stops routing to a backend after a few.">Failures</th>
+            <th class="num" data-tip="Consecutive /health probe failures — Waypoint stops routing to a backend after a few. Counts up to 99, then shows 99+: a long outage keeps saying 'dead', not a bigger number. Resets the moment the box answers again.">Failures</th>
             <th class="num" data-tip="Concurrent requests this machine handles. Auto follows the engine's report; a manual value wins.">Slots</th><th></th>
           </tr></thead>
           <tbody id="backends-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
@@ -597,6 +597,14 @@ function stateChip(b, st) {
   const [cls, label] = STATE_CHIP[s] || STATE_CHIP.unknown;
   return `<span class="chip ${cls}">${label}</span>`;
 }
+// the prober caps its strike counter (see Prober.fail_cap); at the cap the
+// exact number stops meaning anything, so show "99+" instead
+const FAIL_CAP = 99;
+function failText(n) {
+  n = n || 0;
+  return n >= FAIL_CAP ? FAIL_CAP + "+" : String(n);
+}
+
 function reasonLine(b, st) {
   if (!b) return "";
   if (b.enabled === false) return "disabled — routes traffic is off";
@@ -616,7 +624,7 @@ function reasonLine(b, st) {
       break;
     }
     case "online_loading": base = "loading model…"; break;
-    case "offline": base = `no response · ${s.failures || 0} strike${s.failures === 1 ? "" : "s"}`; break;
+    case "offline": base = `no response · ${failText(s.failures)} strike${s.failures === 1 ? "" : "s"}`; break;
     default: base = "not probed yet";
   }
   if (s.thermal_hold) base += " · held: GPU too hot";
@@ -1421,7 +1429,7 @@ function renderBackends(keepScroll) {
         <span class="sub">${esc(model || "no model reported")}</span></td>
       <td>${stateChip(b, s)}</td>
       <td class="num mono">${s.active ?? 0}</td>
-      <td class="num mono">${s.failures ?? 0}</td>
+      <td class="num mono">${failText(s.failures)}</td>
       <td class="num mono">${s.slots ?? (b.effective && b.effective.slots) ?? b.slots ?? "?"}</td>
       <td style="white-space:nowrap">
         <button class="accent small" data-edit="${esc(b.id)}">Edit</button>
