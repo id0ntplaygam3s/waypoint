@@ -1682,12 +1682,27 @@ async function openBackendForm(bid) {
     out.textContent = "testing…"; out.className = "muted";
     $("f-test").disabled = true;
     try {
-      const r = await adminApi("/admin/api/test-connection", "POST",
-        { base_url: base, health_url: $("f_health_url").value.trim() });
-      out.textContent = r.ok
-        ? `● reachable — HTTP ${r.status_code} · ${r.latency_ms} ms`
-        : `● unreachable — ${r.detail}`;
-      out.className = r.ok ? "ok" : "err-t";
+      const body = { base_url: base, health_url: $("f_health_url").value.trim() };
+      const key = $("f_api_key").value;
+      if (key) body.api_key = key;      // typed key wins; blank = test the stored one
+      if (bid) body.backend_id = bid;   // ...resolved server-side (direct or env var)
+      const r = await adminApi("/admin/api/test-connection", "POST", body);
+      if (!r.ok) {
+        out.textContent = `● unreachable — ${r.detail}`;
+        out.className = "err-t";
+      } else {
+        // /health staying open says nothing about the key: keyed engines
+        // 401 every routed request with a wrong one (0.6.12)
+        const a = r.auth || {};
+        let tag = "";
+        if (a.checked && a.ok === false)
+          tag = ` — API key rejected (HTTP ${a.status_code}); routed requests would fail`;
+        else if (a.checked && a.ok === true && a.key_sent) tag = " — key OK";
+        else if (a.checked && a.ok === true) tag = " — no key required";
+        else if (a.checked) tag = ` — key not verified${a.status_code ? ` (HTTP ${a.status_code})` : ""}`;
+        out.textContent = `● reachable — HTTP ${r.status_code} · ${r.latency_ms} ms${tag}`;
+        out.className = (a.checked && a.ok === false) ? "amber-t" : "ok";
+      }
     } catch (e) { out.textContent = e.message; out.className = "err-t"; }
     $("f-test").disabled = false;
   });
