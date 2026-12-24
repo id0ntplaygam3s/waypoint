@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.13 — 2026-12-24
+
+The overview tab tells the fleet story end to end: backend cards, then the
+newest routing decisions, then recent events - and events no longer push
+the fleet off the screen.
+
+- **Routing preview.** A new box between the backend cards and recent
+  events shows the five newest routing decisions in the same columns as
+  the Routing tab (when, backend, queue wait, predicted and actual run,
+  model, result). It is deliberately inert - no sorting, filters or
+  expansion; a "Show more" button opens the full Routing tab.
+- **Recent events, halved.** The events table collapsed to the four
+  newest rows; "Show all N events" expands it in place (and back), the
+  expanded list scrolling inside the old bounded height.
+
 ## 0.6.12 — 2026-12-24
 
 "Test connection" now checks the API key, not just reachability.
