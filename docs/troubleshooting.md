@@ -3,7 +3,7 @@
 Symptom-first fixes for the failures people actually hit. Each entry was
 reproduced or exercised against a live gateway.
 
-Applies to v0.6.3.
+Applies to v0.6.4.
 
 ## Container crash-loops on start
 

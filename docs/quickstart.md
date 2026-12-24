@@ -4,7 +4,7 @@ Get a Waypoint gateway running in front of two engines with Docker Compose,
 send one request through it, and open the dashboard. Total time: about five
 minutes.
 
-Applies to v0.6.3.
+Applies to v0.6.4.
 
 ## Before you start
 
@@ -77,7 +77,7 @@ Expect one entry per backend with a state such as `online_loaded` or
 `online_idle`, a probed latency and the model it reports:
 
 ```json
-{"ok": true, "version": "0.6.3", "backends": {
+{"ok": true, "version": "0.6.4", "backends": {
   "gpu-box-1": {"state": "online_idle", "latency_ms": 6.2, "slots": 2, ...},
   "gpu-box-2": {"state": "online_loaded", "latency_ms": 3.1, "slots": 1, ...}
 }, "queued": 0, ...}

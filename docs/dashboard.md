@@ -5,7 +5,7 @@ Open `http://localhost:4010/` (or your `WP_PORT`) after
 The live view is public by default; admin edits are open too unless you set
 `WP_LOGIN_REQUIRED=true` - see [admin login](#admin-login).
 
-Applies to v0.6.3.
+Applies to v0.6.4.
 
 ![Dashboard overview tab: KPI cards, backend cards and recent events](screenshot-dashboard.png)
 
