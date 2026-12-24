@@ -70,6 +70,48 @@ def test_filter_model_and_context(tmp_path):
     assert r.best_backend(mk_job("j", model="m2")) is None
 
 
+def test_context_gate_scales_by_learned_ratio(tmp_path):
+    """0.6.9: the window gate compares the prompt against the engine's
+    window - and the chars/4 estimate undercounts on structured prompts,
+    so the learned token_ratio (the correction the prefill ETA uses) now
+    guards the window too. A 600-token estimate at ratio 2.0 is 1200 real
+    tokens: it does not fit a 1000-token window."""
+    st = _loaded(mk_state("a", max_context=1000))
+    r = mk_router({"a": st}, tmp_path)
+    job = mk_job("j", input_tokens=600)
+    assert r._backend_eta(st, job).total < INF        # neutral ratio: fits
+    r.learner.get("a").token_ratio = 2.0
+    br = r._backend_eta(st, job)
+    assert br.total == INF and br.reason == "context too large"
+    # a zero ratio (NULL column via the defensive loader) falls back to
+    # neutral, exactly like the prefill scaling
+    r.learner.get("a").token_ratio = 0.0
+    assert r._backend_eta(st, job).total < INF
+
+
+def test_context_gate_honours_client_cap(tmp_path):
+    """0.6.9: an explicit client max_tokens BELOW the window is a hard
+    promise (the engine counts reasoning tokens against it): prompt + cap
+    must fit. A cap at or above the window is ignored - generation stops
+    at the limit anyway (finish_reason=length) and gating on it would 503
+    requests that are physically fine. No cap: the learned prediction is
+    a typical, not a bound, so it never excludes a box."""
+    st = _loaded(mk_state("a", max_context=1000))
+    r = mk_router({"a": st}, tmp_path)
+    # 900 + 200 > 1000: the client asked for more than the window leaves
+    assert r._backend_eta(st, mk_job("j", input_tokens=900,
+                                     gen_cap=200)).total == INF
+    # 900 + 100 fits
+    assert r._backend_eta(st, mk_job("j2", input_tokens=900,
+                                     gen_cap=100)).total < INF
+    # cap >= window: ignored, the prompt alone decides
+    assert r._backend_eta(st, mk_job("j3", input_tokens=900,
+                                     gen_cap=5000)).total < INF
+    # no cap: a long prediction does not exclude the box
+    assert r._backend_eta(st, mk_job("j4", input_tokens=900,
+                                     out=5000)).total < INF
+
+
 def test_filter_offline_disabled_avoided(tmp_path):
     st = mk_state("a")
     st.state = State.OFFLINE

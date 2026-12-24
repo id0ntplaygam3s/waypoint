@@ -52,9 +52,22 @@ nobody has.
 ## 3. Candidate filtering
 
 A backend is a candidate only if it is enabled, not offline, serves the
-model, and matches the request's capabilities (tools, vision). Disabled or
-thermally-held backends drop out here; the thermal hold is runtime-only and
-never flips your `enabled` flag.
+model, fits the request's context window, and matches the request's
+capabilities (tools, vision). Disabled or thermally-held backends drop out
+here; the thermal hold is runtime-only and never flips your `enabled` flag.
+
+The window gate applies on every path - `auto` and the `fast`/`best` aliases
+alike: on a mixed fleet a request that cannot fit the small window must
+never land there. Engines that context-shift instead of erroring answer 200
+with the oldest tokens silently dropped - no error anywhere - so the only
+defense is not routing it there. A request fits when the prompt estimate
+(chars/4, scaled by the learned `token_ratio` because structured prompts
+undercount) fits the window, and an explicit client `max_tokens` below the
+window fits alongside the prompt. Generation with no explicit cap is not
+gated - the learned output prediction is a typical, not a bound - and a
+backend reporting no window is never excluded. A request that fits nowhere
+fails fast `503` `no capable backend for model=...` instead of queueing
+until it sheds.
 
 ## 4. ETA scoring
 
