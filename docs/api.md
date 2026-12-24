@@ -1,0 +1,119 @@
+# API reference
+
+The HTTP surface of a running gateway. Clients talk to `/v1/*` (the `/v1`
+prefix is optional - bare `/models` and `/chat/completions` are the same
+handlers). Everything below was exercised against a live gateway.
+
+Applies to v0.6.3.
+
+## Authentication
+
+- **Client API** (`/v1/*`, bare paths): `Authorization: Bearer <client key>`
+  with a key from `settings.api_keys`. Missing or unknown key: `401`.
+- **Admin API** (`/admin/*`): open when `login_required` is false; when
+  true, mutations require the `wp_session` cookie from login plus the
+  `x-csrf-token` header (see [dashboard.md](dashboard.md#admin-login)).
+
+## Client API
+
+### `GET /v1/models`
+
+Union of the models every enabled, online backend serves, plus the aliases
+`auto`, `fast` and `best`.
+
+```bash
+curl -s -H 'Authorization: Bearer YOUR_CLIENT_KEY' http://localhost:4010/v1/models
+```
+
+```json
+{"object": "list", "data": [
+  {"id": "your-model", "object": "model", ...},
+  {"id": "auto", ...}, {"id": "fast", ...}, {"id": "best", ...}
+]}
+```
+
+### `POST /v1/chat/completions`
+
+OpenAI chat shape. `model` may be a served model or an alias:
+
+- `auto` - full ETA routing across capable backends.
+- `fast` - fastest learned decode speed among capable backends.
+- `best` - first capable backend in `best_order`, else highest `quality`.
+
+All three resolve the model name through `default_model`. With
+`"stream": true` the response is server-sent events, chunk by chunk, exactly
+like the engines.
+
+```bash
+curl -s -D - -o /dev/null \
+  -H 'Authorization: Bearer YOUR_CLIENT_KEY' -H 'Content-Type: application/json' \
+  -d '{"model": "auto", "messages": [{"role": "user", "content": "hello"}]}' \
+  http://localhost:4010/v1/chat/completions
+```
+
+Headers and statuses you can rely on:
+
+| What | Where |
+| --- | --- |
+| Backend that served the request | response header `x-waypoint-backend` |
+| Session stickiness | request header `x-waypoint-session` (any string; kept for `stickiness_ttl_s`) |
+| No backend serves the model | `503` `{"error": {"message": "no capable backend for model=...", "type": "server_error"}}` |
+| Fleet saturated past the queue deadline | `429` with `Retry-After` (retryable by design) |
+| Bad client key / bad body | `401` / `4xx` at the door |
+
+Upstream timeouts are frozen at `request_timeout_s` = 600 s.
+
+## Status and live view (public)
+
+### `GET /_status`
+
+Compact machine-readable health: version, per-backend state, latency, slots,
+learned decode, failures, last error, queue depth, shed counters. Used by
+the Docker healthcheck.
+
+```bash
+curl -s http://localhost:4010/_status
+```
+
+### `GET /_view`
+
+The dashboard's data in one JSON object: `backend_list`, `decisions`,
+`events`, `kpis`, `queued`, `settings`, `sparks`, `stats`. Public - no keys
+or secrets are included.
+
+## Admin API
+
+All under `/admin/api/`. When `login_required` is false these are open to
+anyone who can reach the host; when true, every mutation needs the session
+cookie and `x-csrf-token`.
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/admin/login` | POST | `{"password": "..."}` -> `{"ok": true, "csrf": "..."}` + `wp_session` cookie |
+| `/admin/logout` | POST | Invalidate the session |
+| `/admin/api/backends` | GET / POST | List backends / add one |
+| `/admin/api/backends/{id}` | PATCH / DELETE | Edit pins or fields / remove |
+| `/admin/api/settings` | PATCH | Whitelisted live keys only: `default_model`, `best_order`, `shadow_strategies` |
+| `/admin/api/password` | POST | Change the admin password hash |
+
+Add a backend:
+
+```bash
+curl -s -X POST http://localhost:4010/admin/api/backends \
+  -H 'Content-Type: application/json' \
+  -d '{"id": "gpu-box-3", "name": "GPU box 3",
+       "base_url": "http://192.0.2.12:8080/v1", "api_key_env": "WP_KEY_BOX3"}'
+```
+
+```json
+{"ok": true, "id": "gpu-box-3"}
+```
+
+The edit lands in `config/config.json` immediately (directory-mount
+compose) - see [troubleshooting.md](troubleshooting.md#dashboard-edits-dont-persist)
+if your gateway runs an older single-file mount.
+
+## Next steps
+
+- What the dashboard shows on top of these endpoints: [dashboard.md](dashboard.md)
+- Backend fields you can pin: [config-reference.md](config-reference.md)

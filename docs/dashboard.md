@@ -1,0 +1,94 @@
+# Dashboard guide
+
+Open `http://localhost:4010/` (or your `WP_PORT`) after
+[quickstart](quickstart.md). The dashboard is a single page with five tabs.
+The live view is public by default; admin edits are open too unless you set
+`WP_LOGIN_REQUIRED=true` - see [admin login](#admin-login).
+
+Applies to v0.6.3.
+
+![Dashboard overview tab: KPI cards, backend cards and recent events](screenshot-dashboard.png)
+
+## Overview tab
+
+Eight KPI cards over the last five minutes: requests per minute, p50 and p95
+actual run time, output tokens per second, the ratio of actual to predicted
+time (read "runs slower than predicted" as the ETA underestimating, below 1
+as beating it), cache hit (engine-reported only), queue depth and error
+rate. Below them, one card per backend: state badge, slots in use, learned
+decode speed, probe latency, GPU temperature and VRAM when the engine
+reports them, last request age, and an hourly decode-speed sparkline. Recent
+events list state changes, config edits and sheds.
+
+## Routing tab
+
+Every routing decision as a row: when, backend, time waited in queue,
+predicted run, actual run, model and result chips (`OK`, `cancelled`, shed
+markers, and an amber "slower than ETA" chip when the actual exceeded the
+prediction). Filter by backend, model or outcome, or search a request id.
+Use this tab to answer "why did it pick that box" after the fact.
+
+![Routing tab: decision rows with predicted vs actual run times](screenshot-decision.png)
+
+## Backends tab
+
+The fleet table: id, name, base URL, reported models, state, active count,
+failures, enabled flag and slots. With edit rights you can add a backend
+(id, name, base URL, key env name), edit pins, or delete one. Edits write
+straight to `config/config.json` on the host and apply immediately - no
+restart.
+
+## Learned stats tab
+
+What the learner has observed per backend: decode and prefill tokens per
+second, cold-load seconds, average output tokens, sample counts and total
+requests. Seeded values from the config are priors; these are the EWMAs
+that routing actually uses. Values persist across restarts in the `wp-data`
+volume.
+
+## Settings tab
+
+The tab is split into two groups, deliberately:
+
+- **Live settings** - editable now, applied without restart: `default_model`,
+  `best_order` and `shadow_strategies`. Saved through a whitelist; other
+  keys sent to the same endpoint are ignored.
+- **Startup settings** - shown read-only with a "restart required" hint:
+  listen port, probe and discovery cadences, queue policy, timeouts. These
+  come from `config/config.json` and the environment; change them there and
+  recreate the container.
+
+## Admin login
+
+By default (`login_required: false`, `WP_LOGIN_REQUIRED` unset) anyone who
+can reach the dashboard may edit - fine on a private network, not on an
+exposed one. To require the password:
+
+1. Hash a password from a checkout of the repo (Python 3.12+):
+
+   ```bash
+   python -m wp.passwd
+   # type the password, press Ctrl-D; prints: pbkdf2$...
+   ```
+
+2. Put the printed string in `config/config.json` as
+   `settings.admin_password_hash` and set `login_required: true` (or
+   `WP_LOGIN_REQUIRED=true` in `.env`), then recreate the container.
+
+When login is required, the dashboard shows a password box. The browser
+gets an HttpOnly `wp_session` cookie (7 days); every mutating request must
+also send the `x-csrf-token` header with the token returned by login. The
+API equivalents are in [api.md](api.md#admin-api).
+
+## Persistence
+
+Dashboard edits are saved atomically to `config/config.json`. This requires
+the config **directory** mount from the default `compose.yaml`; older
+single-file mounts cannot persist saves. If edits vanish or return 500, see
+[troubleshooting.md](troubleshooting.md#dashboard-edits-dont-persist).
+
+## Next steps
+
+- The same edits over HTTP: [api.md](api.md#admin-api)
+- Fleet topology and pins: [backends.md](backends.md)
+- Keeping the gateway healthy: [operations.md](operations.md)
