@@ -73,8 +73,11 @@ end, and picks the lowest:
   cache discount reduces the work term only - the floor is paid on
   every request.
 - **Generation** - expected output tokens divided by the learned decode
-  speed (`seed_decode_tps` prior). Output length is guessed from
-  `output_len_default` until traffic teaches better.
+  speed (`seed_decode_tps` prior). Expected length is each box's robust
+  recent-window median of real completions (`output_len_default` until
+  traffic teaches better). A session sticky to a box is priced on THAT
+  box's median - it is the box that will generate the reply - with the
+  fleet median across boxes as the fallback for new sessions.
 
 Stickiness applies first: a client that sends the same
 `x-waypoint-session` value (any string you choose; Waypoint never issues one)

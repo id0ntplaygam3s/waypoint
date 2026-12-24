@@ -16,7 +16,7 @@ from conftest import mk_job, mk_proxy, mk_state
 from wp.backends import InFlightHandle, Prober, State
 from wp.config import Config, Settings
 from wp.proxy import (_cached_prompt_tokens, _generated_token_counts,
-                      _ttft_deadline, estimate_tokens,
+                      _ttft_deadline, estimate_tokens, fleet_out_pred,
                       needs_vision, predict_output_len, session_key,
                       _sse_chunk_content, _sse_chunk_finished,
                       _sse_chunk_reasoning, _usage_counts)
@@ -137,6 +137,61 @@ def test_predict_output_len_aggregates_by_median():
     assert predict_output_len([0.0, 500.0, 0.0], {}, 400) == 500.0
     # two learned backends: the midpoint (stable, symmetric)
     assert predict_output_len([600.0, 800.0], {}, 400) == 700.0
+
+
+class _LenLearner:
+    """Stub: gen_len_estimate lookups from a fixed table (missing = 0)."""
+
+    def __init__(self, ests):
+        self.ests = ests
+
+    def gen_len_estimate(self, backend_id, *, fallback):
+        return self.ests.get(backend_id, 0.0)
+
+
+class _LenState:
+    def __init__(self, bid):
+        self.id = bid
+
+
+def _len_states(*ids):
+    return {i: _LenState(i) for i in ids}
+
+
+def test_fleet_out_pred_sticky_priced_on_sticky_box():
+    """0.6.6: a sticky session is priced on ITS backend's learned length,
+    not the fleet median - the median only reflects boxes receiving
+    traffic, and stale quiet boxes drag it toward short generations (the
+    live eta_ratio 2.4-3.2 diagnosis)."""
+    learner = _LenLearner({"a": 900.0, "b": 256.0, "c": 256.0})
+    states = _len_states("a", "b", "c")
+    assert fleet_out_pred(learner, states, "a", {}, 400) == 900.0
+    # non-sticky: unchanged fleet-median behaviour
+    assert fleet_out_pred(learner, states, "", {}, 400) == 256.0
+
+
+def test_fleet_out_pred_sticky_without_evidence_falls_back():
+    """A sticky box with no length estimate (empty window, or a box the
+    learner never saw) must not zero the ETA: fall back to the fleet
+    median exactly as before."""
+    learner = _LenLearner({"a": 0.0, "b": 256.0, "c": 256.0})
+    states = _len_states("a", "b", "c")
+    # sticky "a" learned nothing -> fleet median [0, 256, 256] -> 256
+    # (had the 0 been used, predict_output_len would return the default)
+    assert fleet_out_pred(learner, states, "a", {}, 400) == 256.0
+    # sticky box the learner never saw at all -> same fallback
+    assert fleet_out_pred(learner, states, "zzz", {}, 400) == 256.0
+
+
+def test_fleet_out_pred_sticky_cap_and_default():
+    """The client's max_tokens still caps the sticky estimate, and an
+    entirely unlearned fleet still falls to the configured default."""
+    learner = _LenLearner({"a": 900.0, "b": 256.0})
+    states = _len_states("a", "b")
+    assert fleet_out_pred(learner, states, "a", {"max_tokens": 300},
+                          400) == 300.0
+    empty = _LenLearner({})
+    assert fleet_out_pred(empty, states, "a", {}, 400) == 400.0
 
 
 def test_token_helpers_tolerate_junk_shapes():
@@ -1645,6 +1700,55 @@ async def test_explicit_session_header_routes_to_same_backend(fake_launcher, tmp
                           {"x-waypoint-session": "chat-7"})
     assert r2.backend_id == r1.backend_id
     await proxy.aclose()
+
+
+async def test_sticky_session_prices_decode_on_sticky_box_length(fake_launcher,
+                                                                 tmp_path):
+    """0.6.6 end-to-end: one session, two requests. After the learner
+    knows the sticky box runs 900-token generations and the other boxes
+    256, the second request must be priced on 900 (the box that WILL
+    generate the reply), not the fleet median 256."""
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": bid, "handle": fake_launcher(decode_tps=100),
+         "seed_decode_tps": 100, "seed_prefill_tps": 100}
+        for bid in ("a", "b", "c")
+    ])
+    hdr = {"x-waypoint-session": "chat-len"}
+    r1 = await proxy.chat(chat_body(max_tokens=4096), hdr)
+    assert r1.status_code == 200
+    sticky = r1.backend_id
+    others = [s for s in ("a", "b", "c") if s != sticky]
+    # teach the learner: the sticky box runs 900-token generations, the
+    # other boxes 256 (full windows -> medians outright, no shrinkage)
+    for _ in range(LEN_WINDOW_N):
+        proxy.learner.record_request(sticky, prompt_tokens=100,
+                                     output_tokens=900, prefill_s=1.0,
+                                     decode_s=9.0)
+        for oid in others:
+            proxy.learner.record_request(oid, prompt_tokens=100,
+                                         output_tokens=256, prefill_s=1.0,
+                                         decode_s=2.56)
+    # spy on dispatch to read the job's output_pred
+    seen = {}
+    orig_submit = proxy.router.submit
+
+    async def spy(job):
+        seen["out_pred"] = job.output_pred
+        return await orig_submit(job)
+
+    proxy.router.submit = spy
+    try:
+        r2 = await proxy.chat(chat_body(max_tokens=4096,
+                                        messages=[{"role": "user",
+                                                   "content": "again please"}]),
+                              hdr)
+        assert r2.status_code == 200
+    finally:
+        proxy.router.submit = orig_submit
+        await proxy.aclose()
+    assert sticky, "first request never resolved a backend"
+    assert seen.get("out_pred") == 900.0, \
+        f"sticky session not priced on its box's length: {seen}"
 
 
 async def test_sticky_session_slow_prefill_is_not_killed(fake_launcher, tmp_path):
