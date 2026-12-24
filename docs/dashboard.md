@@ -5,7 +5,7 @@ Open `http://localhost:4010/` (or your `WP_PORT`) after
 The live view is public by default; admin edits are open too unless you set
 `WP_LOGIN_REQUIRED=true` - see [admin login](#admin-login).
 
-![Dashboard overview tab: KPI cards, backend cards and recent events](screenshot-dashboard.png)
+![Dashboard overview tab: KPI cards, backend cards, routing preview and recent events](screenshot-dashboard.png)
 
 ## Overview tab
 
@@ -21,8 +21,14 @@ reports one - the hottest card on multi-GPU boxes, with each card's own
 reading in the tooltip - the temperature at which a configured thermal
 guard holds the box out of routing (a dash when no guard is set), VRAM
 used/total, system-wide CPU utilisation, host RAM used/total, last request
-age, and an hourly decode-speed sparkline. Recent
-events list state changes, config edits and sheds.
+age, and an hourly decode-speed sparkline.
+
+Below the cards, a routing preview: the five newest routing decisions in
+the same columns as the Routing tab, with a **Show more** button that
+opens the full list there - the box itself never expands. After it, recent
+events: state changes, config edits and sheds, collapsed to the four
+newest rows with a **Show all** button that expands and collapses the list
+in place.
 
 ## Routing tab
 
