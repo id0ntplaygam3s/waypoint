@@ -6,8 +6,6 @@ it picks the backend most likely to finish your request soonest - accounting
 for queue wait, model cold loads, prompt size and each box's learned decode
 speed - instead of round-robining blindly.
 
-Applies to v0.6.5.
-
 ## What it does
 
 - **Predictive routing.** Every request is scored against every capable
