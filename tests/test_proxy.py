@@ -303,6 +303,49 @@ async def test_wake_split_prices_prefill_on_uncached_work(fake_launcher, tmp_pat
     await proxy.aclose()
 
 
+async def test_stream_wake_split_uses_engine_scale_prompt(fake_launcher, tmp_path,
+                                                          http_client, monkeypatch):
+    """0.6.5 unit fix (stream wake-split): cached_tokens is ENGINE-scale, so
+    the work must be netted from the ENGINE-reported prompt count. The old
+    code subtracted it from the raw chars/4 estimate, which underflows the
+    work to 0 whenever the tokenizer ratio exceeds ~1 - and the whole TTFT
+    then folds into cold_load_s (a live 92.7 s "cold load"). Engine
+    reports 540 (factor 1.8 over the 300-token estimate), 400 cached: old
+    code 300 - 400 -> 0 work -> prefill priced at ~0; new code works on
+    540 - 400 = 140 and prices the real prefill window."""
+    a = fake_launcher(decode_tps=100, cold_load_s=1.5, start_loaded=False)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100, "seed_prefill_tps": 2000,
+         "state": State.ONLINE_IDLE},
+    ])
+    await a.lever(http_client, usage_in_stream=True, prompt_report_factor=1.8,
+                  cached_tokens=400)
+    seen = {}
+    orig = proxy.learner.record_request
+
+    def spy(backend_id, **kw):
+        seen.update(kw)
+        return orig(backend_id, **kw)
+
+    monkeypatch.setattr(proxy.learner, "record_request", spy)
+    big = chat_body(stream=True,
+                    messages=[{"role": "user", "content": "remember me " * 100}])
+    res = await proxy.chat(big, {})
+    assert res.status_code == 200
+    await collect(res.stream)
+    # engine-scale prompt count travels through, and the work SURVIVES the
+    # cache subtraction: the prefill side is priced on real work, NOT ~0
+    assert seen["prompt_tokens"] == 540            # int(300 * 1.8) report
+    assert seen["cached_tokens"] == 400
+    assert seen["prefill_s"] > 0.05, f"work underflowed: {seen['prefill_s']}"
+    # the wake still lands on the cold sample (TTFT ~1.5 s wake + ~0.15 s
+    # engine prefill), not smeared across prefill
+    assert proxy.learner.get("a").n_cold_obs == 1
+    assert 1.2 <= proxy.learner.get("a").cold_load_s <= 2.2, \
+        proxy.learner.get("a").cold_load_s
+    await proxy.aclose()
+
+
 async def test_learned_output_length_beats_client_cap(fake_launcher, tmp_path):
     """ETA regression: one client asking max_tokens=32768 used to make every
     ETA ~32768/decode_tps (~5 minutes) even though real responses run ~200

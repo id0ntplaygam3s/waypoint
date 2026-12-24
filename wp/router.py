@@ -276,10 +276,22 @@ class Router:
         # (hand-edited row) into 0, and a 0 ratio would zero the window and
         # make every box look instant.
         ratio = stats.token_ratio if stats.token_ratio > 0 else 1.0
-        br.prefill = job.input_tokens * ratio / prefill_tps
+        # 0.6.5: prefill_tps is learned NET of the fixed per-request floor
+        # (residual attribution in wp/stats.py), so the floor is re-added
+        # here: br.prefill stays the FULL undiscounted prefill (the 0.4.3
+        # watchdog invariant - the TTFT deadline faces floor + work) and the
+        # sticky discount applies to the WORK term only: a cache hit saves
+        # re-processing tokens, never the fixed cost the engine pays on
+        # every request. Discounting the floor too would double-credit it
+        # (the rate already prices it) - the exact steady-state overpricing
+        # 0.6.5 removes. floor = 0 (unlearned / legacy row) reproduces the
+        # pre-0.6.5 formula exactly.
+        floor_s = stats.prefill_floor_s
+        work_s = job.input_tokens * ratio / prefill_tps
+        br.prefill = floor_s + work_s
         if job.session_key and job.sticky_preferred == b.id:
             # This box already prefilled this conversation's prefix, so most
-            # of the prefill work is skipped: cache_discount is the seconds
+            # of the prefill WORK is skipped: cache_discount is the seconds
             # saved (display only) and total subtracts it ONCE - see the
             # README formula. 0.5.0 (workstream A): the fraction still paid
             # comes from the engine's OWN cache telemetry (learned per
@@ -293,7 +305,7 @@ class Router:
                                                      now=now)
             if remainder is None:
                 remainder = self.cache_hit_factor
-            br.cache_discount = br.prefill * (1 - remainder)
+            br.cache_discount = work_s * (1 - remainder)
             br.cache_remainder = remainder
 
         # decode

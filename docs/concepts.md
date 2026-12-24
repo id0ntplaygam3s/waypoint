@@ -5,7 +5,7 @@ how it keeps getting better at predicting finish times. Read this page before
 tuning anything: every setting in
 [config-reference.md](config-reference.md) maps to a stage below.
 
-Applies to v0.6.4.
+Applies to v0.6.5.
 
 ## Request lifecycle
 
@@ -67,8 +67,11 @@ end, and picks the lowest:
   load time (EWMA from real wakes, seeded by `seed_cold_load_s`) is added.
   A cold box that answers `503 model is loading` mid-dispatch is put on the
   avoid list and the request fails over to the next candidate.
-- **Prefill** - prompt tokens divided by the learned prefill speed
-  (`seed_prefill_tps` prior).
+- **Prefill** - prompt work divided by the learned prefill speed
+  (`seed_prefill_tps` prior) plus a learned fixed per-request floor
+  (scheduling, cache lookup) that the speed is net of. The stickiness
+  cache discount reduces the work term only - the floor is paid on
+  every request.
 - **Generation** - expected output tokens divided by the learned decode
   speed (`seed_decode_tps` prior). Output length is guessed from
   `output_len_default` until traffic teaches better.
@@ -92,7 +95,12 @@ design, never a terminal 502.
 
 Real completions feed the learner: observed decode and prefill speeds and
 cold-load durations become per-backend EWMAs in the state database
-(`wp-data` volume), surviving restarts. Config seeds are priors only; a
+(`wp-data` volume), surviving restarts. Prefill speed is learned net of a
+fixed per-request floor: each sample is attributed by its predicted work
+share - floor-dominated samples teach the floor, work-dominated samples
+teach the rate, and the ambiguous middle teaches nothing rather than
+contaminating either. Residuals larger than a plausible fixed cost are
+contention, not floor, and are dropped. Config seeds are priors only; a
 manual pin in the config still wins over detection, but *learned* speeds
 replace learned quantities. The dashboard's **Learned stats** tab shows the
 current picture.

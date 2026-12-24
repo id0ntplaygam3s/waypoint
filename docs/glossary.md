@@ -2,7 +2,7 @@
 
 Terms used across the docs, in rough order of first importance.
 
-Applies to v0.6.4.
+Applies to v0.6.5.
 
 - **Alias** - the pseudo-model names `auto`, `fast` and `best`. All three
   resolve the model name through `default_model`, then dispatch differently:
@@ -16,7 +16,11 @@ Applies to v0.6.4.
 - **Decode (tps)** - generated tokens per second, measured from real
   completions and smoothed per backend.
 - **Prefill (tps)** - prompt-processing tokens per second; the first stage
-  of a completion, costed by prompt length.
+  of a completion, costed by prompt length. Learned net of the fixed
+  per-request floor.
+- **Prefill floor** - the fixed per-request cost inside a prefill window
+  (scheduling, cache lookup, wake residue). Pricing re-adds it on top of
+  the work term and the stickiness discount never removes it.
 - **ETA** - predicted end-to-end completion time for a request on a given
   backend: queue residue + cold load + prefill + generation. The router
   picks the lowest; the dashboard shows actual vs predicted.

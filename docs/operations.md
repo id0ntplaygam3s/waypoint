@@ -3,7 +3,7 @@
 Running Waypoint in anger: what persists where, how to upgrade, back up and
 monitor it, and how to move an older install onto the current layout.
 
-Applies to v0.6.4.
+Applies to v0.6.5.
 
 ## What lives where
 
@@ -26,7 +26,7 @@ docker compose up -d
 
 Recreates the container with the new image; config and learned stats are
 untouched. Pin a version by editing `image:` in `compose.yaml` (for example
-`id0ntplaygam3s/waypoint:v0.6.4`) instead of `:latest`.
+`id0ntplaygam3s/waypoint:v0.6.5`) instead of `:latest`.
 
 Releases are produced by the repo's release workflow: a human version number
 via `workflow_dispatch`, or pushing a `v*` tag; the workflow builds, pushes
