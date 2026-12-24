@@ -1,0 +1,8 @@
+# pymarkdown (markdownlint-compatible) configuration.
+# MD013 (line length) is off: pymarkdown compares table rows against
+# line_length regardless of table_line_length (upstream limitation), and
+# reference tables cannot be wrapped. Prose in docs/ is hand-wrapped near
+# 80 columns; code samples stay under 100.
+plugins:
+  MD013:
+    enabled: false
