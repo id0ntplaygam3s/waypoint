@@ -956,7 +956,15 @@ class Proxy:
                     b = st.backend
                     prefill_tps = est.prefill_tps or b.seed_prefill_tps or 1500.0
                     decode_tps = est.decode_tps or b.seed_decode_tps or 50.0
-                    ptok = prompt or job.input_tokens
+                    # engine-scale prompt count: the engine report when
+                    # available, else the chars/4 estimate scaled by the
+                    # learned token_ratio. 0.6.5 unit fix: cached_tokens is
+                    # ENGINE-scale - subtracting it from a raw chars/4
+                    # estimate underflows the work to 0 whenever the
+                    # tokenizer ratio exceeds ~1 (a live 92.7 s "cold
+                    # load": the whole TTFT folded into the cold sample).
+                    ratio = est.token_ratio if est.token_ratio > 0 else 1.0
+                    ptok = prompt if prompt else job.input_tokens * ratio
                     # 0.5.0 (workstream C): the prefill WORK is the uncached
                     # remainder, not the full prompt - a wake-split priced on
                     # the full prompt over-estimates prefill time on cache
@@ -965,7 +973,11 @@ class Proxy:
                     # learning). cached_tokens None = unreported = full work.
                     if cached_tokens is not None:
                         ptok = max(ptok - cached_tokens, 0)
-                    est_prefill = ptok / max(prefill_tps, 1.0)
+                    # 0.6.5: the estimate must predict the FULL prefill
+                    # window (floor + work/rate) - the same decomposition
+                    # the router prices with - or the learned floor leaks
+                    # into every cold sample.
+                    est_prefill = est.prefill_floor_s + ptok / max(prefill_tps, 1.0)
                     est_decode = completion / max(decode_tps, 1.0)
                     cold = max(total - est_prefill - est_decode, 0.0)
                     prefill_s = max(min(est_prefill, total - cold), 0.001)
@@ -984,10 +996,23 @@ class Proxy:
                     # UNCACHED work (same fix as the non-stream path above) -
                     # the full prompt on a cache hit over-estimates prefill,
                     # hides the wake and drags the rate EWMA down.
-                    work = job.input_tokens
+                    # 0.6.5 unit fix: this path used the chars/4 estimate
+                    # even when the engine REPORTED its prompt count, so
+                    # cached_tokens (engine scale) subtracted from it
+                    # underflowed the work to 0 whenever the tokenizer
+                    # ratio exceeded ~1 - the whole TTFT then folded into
+                    # cold_load_s (a live 92.7 s "cold load"). Use the
+                    # engine-reported count when available, else scale the
+                    # estimate by the learned ratio; predict the FULL
+                    # prefill (floor + work/rate) so the learned floor does
+                    # not leak into cold samples.
+                    est = self.learner.get(st.id)
+                    ratio = est.token_ratio if est.token_ratio > 0 else 1.0
+                    work = prompt if prompt else job.input_tokens * ratio
                     if cached_tokens is not None:
                         work = max(work - cached_tokens, 0)
-                    est_prefill = work / max(self.learner.get(st.id).prefill_tps or 1500.0, 1.0)
+                    est_prefill = (est.prefill_floor_s
+                                   + work / max(est.prefill_tps or 1500.0, 1.0))
                     cold = max(prefill_s - est_prefill, 0.0)
                     prefill_s -= cold
             # Token-ratio hint (storm fix 3): the engine-reported count is

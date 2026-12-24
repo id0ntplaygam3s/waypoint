@@ -3,7 +3,7 @@
 What is inside the container, how the pieces talk, and how to change the
 code without breaking the rules of the house.
 
-Applies to v0.6.4.
+Applies to v0.6.5.
 
 ## Process model
 

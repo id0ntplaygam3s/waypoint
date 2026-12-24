@@ -16,7 +16,10 @@ from dataclasses import dataclass, field
 class BackendStats:
     decode_tps: float = 0.0        # EWMA tokens/sec generation (ALL generated
                                    # tokens, reasoning included)
-    prefill_tps: float = 0.0       # EWMA tokens/sec prompt processing
+    prefill_tps: float = 0.0       # EWMA tokens/sec prompt processing (NET
+                                   # of the fixed per-request prefill floor
+                                   # since 0.6.5 - the floor lives in
+                                   # prefill_floor_s, appended last)
     cold_load_s: float = 0.0       # EWMA seconds to load when cold
     out_tokens_mean: float = 0.0   # EWMA predicted VISIBLE output length
                                    # (reasoning excluded - client-facing scale)
@@ -78,6 +81,19 @@ class BackendStats:
                                    # recency-aware basis of the output-length
                                    # prediction (0.5.0 workstream B).
                                    # Persisted as CSV, oldest first.
+    # NOTE: fields appended after this point must stay last (positional SELECT)
+    prefill_floor_s: float = 0.0   # EWMA seconds of FIXED per-request prefill
+                                   # cost (cache lookup + scheduling + first
+                                   # sample), independent of prompt size -
+                                   # 0.6.5 residual attribution: prefill_tps
+                                   # is learned NET of this floor and the
+                                   # router re-adds it (br.prefill stays the
+                                   # FULL undiscounted prefill). 0.0 = not
+                                   # yet learned (legacy row / no floor-
+                                   # dominated sample yet): the router prices
+                                   # exactly as before 0.6.5.
+    n_floor_obs: int = 0           # samples that taught prefill_floor_s
+                                   # (same per-metric pattern as n_cold_obs)
 
 
 # A prompt-processing rate beyond this is not a measurement: it means the
@@ -126,6 +142,29 @@ MIN_LENGTH_SAMPLE_TOKENS = 24
 # Samples below the floor still count (n_samples, totals, lengths) and keep
 # the first-observation slot free.
 MIN_PREFILL_SAMPLE_TOKENS = 128
+
+# 0.6.5 residual attribution: a prefill window is floor + work/rate, but the
+# learner only ever saw rate = work/window - a rate contaminated by however
+# much of the window was fixed cost. The fix attributes each sample to the
+# one belief it can safely inform, judged by the predicted work share of
+# the window (work / belief_rate, over window): below FLOOR_SHARE_THRESHOLD
+# the sample is FLOOR evidence (teach prefill_floor_s, leave the rate
+# alone); above WORK_SHARE_THRESHOLD it is WORK evidence (teach the rate
+# net of the learned floor); in between it constrains neither parameter
+# strongly enough to be safe and teaches NOTHING - teaching the rate there
+# is exactly the pre-0.6.5 contamination path. 0.5 / 0.75 are the generic
+# "mostly fixed cost" / "mostly work" lines - no per-setup constant, no
+# fleet assumption. Both boundaries are silent: a sample exactly at either
+# threshold teaches nothing.
+FLOOR_SHARE_THRESHOLD = 0.5
+WORK_SHARE_THRESHOLD = 0.75
+
+# Plausibility cap on floor evidence: a residual above this is contention
+# (a busy engine, an OS hiccup, a preempted batch), not fixed cost - fixed
+# per-request overhead does not run seconds on this class of hardware. Such
+# samples teach NOTHING (neither floor nor rate) and keep their slots free,
+# the same drop-don't-average discipline as MAX_PLAUSIBLE_PREFILL_TPS.
+MAX_PLAUSIBLE_FLOOR_S = 5.0
 
 # Sanity range for the token-ratio hint (engine-reported prompt_tokens /
 # chars/4 estimate). Real tokenizers run ~0.8-3x chars/4 on prose and up
@@ -240,7 +279,9 @@ class Learner:
                             "n_cache_hits INTEGER DEFAULT 0, "
                             "cache_remainder REAL DEFAULT 0, "
                             "cache_obs_at REAL DEFAULT 0, "
-                            "len_window TEXT DEFAULT '')")
+                            "len_window TEXT DEFAULT '', "
+                            "prefill_floor_s REAL DEFAULT 0, "
+                            "n_floor_obs INTEGER DEFAULT 0)")
             # migration: databases written before gen_mean existed keep every
             # learned value; the new column is backfilled from the visible-output
             # mean (a lower bound - total generated >= visible - so ETAs stay sane
@@ -320,6 +361,22 @@ class Learner:
             if "len_window" not in cols:
                 self.db.execute("ALTER TABLE stats ADD COLUMN "
                                 "len_window TEXT DEFAULT ''")
+            # migration: 0.6.5 prefill-floor columns. Legacy rows keep
+            # prefill_floor_s = 0 - the router's floor term vanishes and
+            # pricing is exactly the pre-0.6.5 formula - and n_floor_obs = 0,
+            # so the first residual-attributed sample after the upgrade is
+            # treated as first. No backfill and NO reset of the legacy rate:
+            # a contaminated prefill_tps re-converges through the EWMA as
+            # fresh samples arrive (the residual path attributes their
+            # fixed-cost share to the floor instead of the rate), and
+            # throwing away real history would punish every upgraded box.
+            # ALTER ADD COLUMN with DEFAULT needs no UPDATE.
+            if "prefill_floor_s" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "prefill_floor_s REAL DEFAULT 0")
+            if "n_floor_obs" not in cols:
+                self.db.execute("ALTER TABLE stats ADD COLUMN "
+                                "n_floor_obs INTEGER DEFAULT 0")
             self.db.execute("COMMIT")
         except BaseException:
             try:
@@ -336,15 +393,19 @@ class Learner:
                                    "n_decode_obs, n_prefill_obs, n_len_obs, "
                                    "token_ratio, n_ratio_obs, kill_streak, "
                                    "n_cache_obs, n_cache_hits, cache_remainder, "
-                                   "cache_obs_at, len_window FROM stats"):
+                                   "cache_obs_at, len_window, prefill_floor_s, "
+                                   "n_floor_obs FROM stats"):
             # NULL columns (hand-edited rows, partially migrated files) become
             # the dataclass defaults - not None. A single None left in the
             # stats crashes every later EWMA with TypeError and takes each
             # proxied request down with it. The trailing len_window is TEXT:
             # parsed separately (None/'' -> empty window, junk entries
-            # skipped), never coerced through the 0 trick.
-            st = BackendStats(*(0 if v is None else v for v in row[1:-1]))
-            st.len_window = _parse_len_window(row[-1])
+            # skipped), never coerced through the 0 trick. The two 0.6.5
+            # columns trail it and get the same NULL->default coercion.
+            st = BackendStats(*(0 if v is None else v for v in row[1:-3]))
+            st.len_window = _parse_len_window(row[-3])
+            st.prefill_floor_s = 0.0 if row[-2] is None else row[-2]
+            st.n_floor_obs = 0 if row[-1] is None else row[-1]
             self._cache[row[0]] = st
 
     def get(self, backend_id: str) -> BackendStats:
@@ -388,6 +449,9 @@ class Learner:
         processed prompt-cached of work, so the full-prompt rate overstates
         the engine by up to the reuse factor (the s2 cancel storm). A tiny
         uncached remainder measures cache-lookup speed and teaches nothing.
+        Since 0.6.5 the window also carries a FIXED per-request floor: a
+        sample whose window is mostly floor teaches prefill_floor_s instead
+        of dragging the rate down (_attribute_prefill).
 
         prompt_ratio is the proxy-computed tokenizer correction (engine-
         reported prompt_tokens / chars/4 estimate; None when unreported or
@@ -416,9 +480,21 @@ class Learner:
                     # against the 0 default and skip the seed prior: a
                     # seeded box read 6x slower on prefill and the router
                     # avoided it.
-                    st.prefill_tps = self._ewma(st.prefill_tps, rate,
-                                                st.n_prefill_obs, seed_prefill_tps)
-                    st.n_prefill_obs += 1
+                    if st.n_prefill_obs == 0 or st.prefill_tps <= 0:
+                        # FIRST observation: face value, seed-blended
+                        # exactly as before 0.6.5. Residual attribution
+                        # needs a rate to attribute against and the first
+                        # sample has none - the legacy behavior IS the
+                        # cold-start behavior (the <=0 guard also covers a
+                        # hand-edited row with a spent counter and no rate).
+                        st.prefill_tps = self._ewma(st.prefill_tps, rate,
+                                                    st.n_prefill_obs, seed_prefill_tps)
+                        st.n_prefill_obs += 1
+                    else:
+                        # 0.6.5: the window is floor + work/rate - teach the
+                        # floor and the rate from their own shares instead of
+                        # charging the whole window to the rate.
+                        self._attribute_prefill(st, work, prefill_s)
         # Cache-evidence tracking (0.5.0 workstream A): the engine's own
         # report is the only trustworthy cache signal - stickiness is an
         # inference. Every COMPLETED evidenced request updates the
@@ -484,6 +560,70 @@ class Learner:
         if length_ok and (vis > 0 or output_tokens > 0):
             st.n_len_obs += 1
         self._persist(backend_id)
+
+    def _attribute_prefill(self, st: BackendStats, work: int,
+                           prefill_s: float) -> None:
+        """0.6.5 residual attribution: split the prefill window into the
+        fixed floor and the work it carried, instead of charging the whole
+        window to the rate.
+
+        The window is floor + work/true_rate, but the old learner taught
+        rate = work/window - contaminated by however much of the window was
+        fixed cost. The smaller the uncached work (exactly when the cache
+        hit rate is high - the product's target workload), the more
+        floor-dominated the sample and the lower the taught rate: the live
+        fleet's learned rate drifted 2637 -> 9599 tok/s across a day of
+        prod traffic while the engine never changed - the rate tracked the
+        traffic MIX, not the machine, and the router then priced every full
+        prompt at the drifted rate.
+
+        Attribute instead of teaching blindly. Predicted work time under
+        the current rate belief is work_s = work / rate; the sample's work
+        share s = work_s / window decides which belief it can inform:
+          - s < FLOOR_SHARE_THRESHOLD: the window is mostly NOT work ->
+            FLOOR evidence: teach prefill_floor_s with the unexplained
+            time (window - work_s) and leave the rate ALONE (a tiny rate
+            from this sample would drag the EWMA toward the sticky-traffic
+            illusion). A residual above MAX_PLAUSIBLE_FLOOR_S is
+            contention, not fixed cost: dropped, slots free
+            (drop-don't-average discipline).
+          - s > WORK_SHARE_THRESHOLD: work explains most of the window ->
+            WORK evidence: teach the rate net of the learned floor,
+            work / (window - floor). Once the floor is learned this is
+            floor-insensitive; replay-verified, mixed traffic (sticky +
+            fresh) converges to the true (floor, rate) pair from any
+            starting point. The learned floor doubles as a cache-lie
+            filter: a window shorter than the floor cannot contain the
+            claimed work (net_s <= 0 -> silence).
+          - in between: the sample constrains neither parameter strongly
+            enough -> teach NOTHING.
+        With floor 0 and a work-dominated sample the formula reduces to
+        work/window - the pre-0.6.5 behavior - so pure regimes degrade
+        gracefully to the old fixed point instead of diverging.
+        """
+        work_s = work / st.prefill_tps
+        share = work_s / prefill_s
+        if share < FLOOR_SHARE_THRESHOLD:
+            residual = prefill_s - work_s
+            if residual <= MAX_PLAUSIBLE_FLOOR_S:
+                st.prefill_floor_s = self._ewma(st.prefill_floor_s, residual,
+                                                st.n_floor_obs)
+                st.n_floor_obs += 1
+            # else: contention-sized residual - teaches nothing, slots free
+            return
+        if share <= WORK_SHARE_THRESHOLD:
+            return                        # ambiguous band: teach nothing
+        net_s = prefill_s - st.prefill_floor_s
+        if net_s <= 0:
+            # the learned floor alone exceeds the whole window:
+            # contradictory evidence (the floor cannot be that large if
+            # this window also carried work - or the engine lied about a
+            # cache hit). Teach nothing rather than a spike.
+            return
+        rate = work / net_s
+        if rate <= MAX_PLAUSIBLE_PREFILL_TPS:
+            st.prefill_tps = self._ewma(st.prefill_tps, rate, st.n_prefill_obs)
+            st.n_prefill_obs += 1
 
     def record_overrun(self, backend_id: str, prompt_tokens: int,
                        window_s: float) -> None:
@@ -642,9 +782,10 @@ class Learner:
         st = self.get(backend_id)
         # placeholder count and value order MUST match the CREATE-TABLE
         # column order (positional INSERT OR REPLACE); the 0.5.0 cache
-        # columns were appended last there too.
+        # columns and the 0.6.5 floor columns were appended last there too.
         self.db.execute(
-            "INSERT OR REPLACE INTO stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO stats VALUES ("
+            "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (backend_id, st.decode_tps, st.prefill_tps, st.cold_load_s,
              st.out_tokens_mean, st.out_tokens_var, st.n_samples,
              st.total_requests, st.total_tokens_out, st.last_seen,
@@ -653,12 +794,17 @@ class Learner:
              st.n_ratio_obs, st.kill_streak,
              st.n_cache_obs, st.n_cache_hits, st.cache_remainder,
              st.cache_obs_at,
-             ",".join(str(v) for v in st.len_window)))
+             ",".join(str(v) for v in st.len_window),
+             st.prefill_floor_s, st.n_floor_obs))
         self.db.commit()
 
     def snapshot(self) -> dict[str, dict]:
         return {bid: {"decode_tps": round(s.decode_tps, 1),
                       "prefill_tps": round(s.prefill_tps, 1),
+                      # 0.6.5: the learned fixed per-request prefill cost the
+                      # rate is net of (0.0 = not yet learned; the router
+                      # prices exactly as before)
+                      "prefill_floor_s": round(s.prefill_floor_s, 3),
                       "cold_load_s": round(s.cold_load_s, 1),
                       "out_tokens_mean": round(s.out_tokens_mean, 1),
                       "gen_tokens_mean": round(s.gen_tokens_mean, 1),

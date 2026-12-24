@@ -148,6 +148,35 @@ def test_sticky_cache_discount(tmp_path):
     assert br_hit.total > 0
 
 
+def test_floor_priced_on_top_of_work_not_discounted(tmp_path):
+    """0.6.5: prefill_tps is learned NET of the fixed per-request floor, so
+    the router re-adds it: br.prefill = floor + work/rate stays the FULL
+    undiscounted prefill (the 0.4.3 watchdog invariant - the TTFT deadline
+    faces floor + work) and the sticky discount applies to the WORK term
+    only: a cache hit never saves the fixed cost the engine pays on every
+    request. Discounting the floor too would double-credit it (the rate
+    already prices it). floor = 0 reproduces the pre-0.6.5 formula exactly
+    (the tests above)."""
+    st = _loaded(mk_state("a", seed_prefill_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    r.learner.get("a").prefill_floor_s = 0.5        # learned floor
+    job = mk_job("j", out=10)
+    job.input_tokens = 4000                         # 4 s of work at 1000 tps
+    br = r._backend_eta(st, job)
+    assert br.prefill == pytest.approx(4.5)         # floor + work, FULL
+    assert br.cache_discount == 0.0
+    job.session_key = "s1"
+    job.sticky_preferred = "a"
+    br_hit = r._backend_eta(st, job)
+    # the saving is on the WORK term only: 4.0 * 0.85, NOT 4.5 * 0.85
+    assert br_hit.cache_discount == pytest.approx(4.0 * (1 - r.cache_hit_factor))
+    assert br_hit.prefill == pytest.approx(4.5), "watchdog faces full prefill"
+    # the saving is subtracted exactly once (the 0.3.4 discipline): the
+    # total gap is the work-only discount, floor never leaves the estimate
+    assert br.total - br_hit.total == pytest.approx(br_hit.cache_discount)
+    assert br_hit.total > 0
+
+
 def _feed_cache_evidence(r, bid, n, cached):
     """n evidenced completions on bid with the engine reporting `cached` of
     a 4000-token prompt. Rates match the seeds (prefill 1000 tps, decode
