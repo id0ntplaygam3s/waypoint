@@ -84,7 +84,7 @@ The dashboard lives at `http://localhost:4010/`. Full guide:
 
 ```bash
 pip install -r requirements.txt pytest pytest-asyncio
-python -m pytest -q        # ~320 tests, no real backends needed
+python -m pytest -q        # ~350 tests, no real backends needed
 ```
 
 House rules and the contribution flow: [CONTRIBUTING.md](CONTRIBUTING.md).
