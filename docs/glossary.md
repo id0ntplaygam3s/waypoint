@@ -48,6 +48,10 @@ Applies to v0.6.5.
   flips `enabled`. GPU temperatures are polled and displayed for every
   backend; the guard is what acts on them, and switching it off releases
   an existing hold at once.
+- **Hardware facts** - the engine-reported CPU %, host RAM, VRAM and
+  per-GPU temp/util/power read from the same slow `/metrics` poll as the
+  thermal guard; display-only, routing never acts on them. On multi-GPU
+  boxes the headline GPU temp is the hottest card.
 - **CSRF token** - per-session token required on admin mutations when login
   is required (`x-csrf-token` header alongside the `wp_session` cookie).
 - **pbkdf2** - the password hashing scheme behind `admin_password_hash`;

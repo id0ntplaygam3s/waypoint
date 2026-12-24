@@ -200,6 +200,15 @@ class FakeEngine:
         # tests, 0.4.5). None = the key is absent entirely, like a stock
         # llama.cpp export the guard must simply not see a temperature in.
         self.gpu_temp = None
+        # Per-GPU array for /metrics' hardware.gpus (Strata 0.2.x and Basalt
+        # shape; hardware facts tests, 0.6.9): list of dicts carrying
+        # index/temp/util/mem_used/mem_total/power. Empty = key absent.
+        self.gpus: list = []
+        # CPU utilization % and host RAM bytes for /metrics' hardware.cpu /
+        # ram_used / ram_total (hardware facts tests, 0.6.9). None = absent.
+        self.cpu = None
+        self.ram_used = None
+        self.ram_total = None
         # stretch non-stream completions (mid-flight admin drills)
         self.slow_s = 0.0
         self.requests_started = 0
@@ -530,10 +539,25 @@ class FakeEngine:
         # Strata shape: last ~12 COMPLETED jobs, newest first (the live
         # engines replace entries on completion; the fake only appends)
         m["requests"] = list(reversed(self.recent))
-        # Strata 0.2.x shape: nested hardware.gpu_temp, only when the lever
-        # is set (None keeps the key absent - the guard's "no reading")
+        # Nested hardware block, only when a lever is set (None/empty keeps
+        # the keys absent - the guard's "no reading"). gpu_temp = flat scalar
+        # shape (Strata 0.1.x); gpus = per-card array shape (Strata 0.2.x /
+        # Basalt). Both can coexist: real 0.2.x emits the array plus flat
+        # summaries, and the parser must prefer per-card values. cpu /
+        # ram_used / ram_total ride along when leved (hardware facts, 0.6.9).
+        hw = {}
         if self.gpu_temp is not None:
-            m["hardware"] = {"gpu_temp": self.gpu_temp}
+            hw["gpu_temp"] = self.gpu_temp
+        if self.gpus:
+            hw["gpus"] = self.gpus
+        if self.cpu is not None:
+            hw["cpu"] = self.cpu
+        if self.ram_used is not None:
+            hw["ram_used"] = self.ram_used
+        if self.ram_total is not None:
+            hw["ram_total"] = self.ram_total
+        if hw:
+            m["hardware"] = hw
         return m
 
 

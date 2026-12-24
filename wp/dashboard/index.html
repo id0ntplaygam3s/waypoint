@@ -562,6 +562,13 @@ function fmt1(v) { return v == null ? "—" : Number(v).toFixed(1); }
 function fmtNum(v) {
   return v == null ? "—" : Number(v).toLocaleString("en-US", { maximumFractionDigits: 1 });
 }
+function fmtBytes(v) {                   // bytes -> GiB/MiB, engine reports
+  if (v == null || isNaN(v)) return "—";   // raw byte counts
+  const b = Number(v);
+  if (b >= 1 << 30) return (b / (1 << 30)).toFixed(1) + " GiB";
+  if (b >= 1 << 20) return (b / (1 << 20)).toFixed(0) + " MiB";
+  return b + " B";
+}
 // elapsed-seconds -> "3m ago" (the feeds carry BOTH timestamps and elapsed
 // durations - /_status last_busy_s is seconds-since, decisions ts is a stamp)
 function agoDur(sec) {
@@ -1095,6 +1102,14 @@ function renderCards(keepScroll) {
     const eff = b.effective || {};
     const decode = learned.decode_tps;
     const cold = learned.cold_load_s;
+    // multi-GPU boxes: the headline temp is the hottest card (that is what
+    // the guard keys on); the per-card values ride in the tooltip
+    const tempV = s.temp_c ?? b.temp_c;
+    const cards = (b.gpus || []).filter(g => g && g.temp_c != null);
+    const tempTip = cards.length > 1
+      ? "Engine-reported GPU temperature — the hottest card; the thermal guard keys on it. Per card: " +
+        cards.map(g => `GPU ${g.index ?? "?"} ${fmt1(g.temp_c)} °C`).join(", ") + "."
+      : "Engine-reported GPU temperature, when available. Every backend is polled on the slow thermal cadence, guarded or not.";
     const facts = [
       ["Slots", `${s.active ?? 0}/${s.slots ?? eff.slots ?? b.slots ?? "?"}`,
         "Requests in flight / total slots. Auto follows the engine's report; a manual value wins."],
@@ -1102,11 +1117,19 @@ function renderCards(keepScroll) {
         "Learned steady-state generation speed — the config seed stands in until samples arrive."],
       ["Latency", s.latency_ms ? fmtNum(s.latency_ms) + " ms" : "—",
         "Probe round-trip latency to the engine's /health."],
-      ["GPU temp", (s.temp_c ?? b.temp_c) != null ? fmt1(s.temp_c ?? b.temp_c) + " °C" : "—",
-        "Engine-reported GPU temperature, when available. Every backend is polled on the slow thermal cadence, guarded or not."],
+      ["GPU temp", tempV != null ? fmt1(tempV) + " °C" : "—", tempTip],
       ["Temp limit", b.thermal_guard ? fmt1(b.thermal_disable_c) + " °C" : "-",
         "Temperature at which the thermal guard holds this box out of routing. '-' = no guard configured, nothing is enforced."],
-      ["Util VRAM", "—", "VRAM utilisation — engines don't report it yet."],
+      ["VRAM", (s.vram_used ?? b.vram_used) != null && (s.vram_total ?? b.vram_total) != null
+          ? fmtBytes(s.vram_used ?? b.vram_used) + " / " + fmtBytes(s.vram_total ?? b.vram_total)
+          : "—",
+        "Engine-reported VRAM used / total, summed over the cards on multi-GPU boxes."],
+      ["CPU", (s.cpu_pct ?? b.cpu_pct) != null ? fmt1(s.cpu_pct ?? b.cpu_pct) + "%" : "—",
+        "System-wide CPU utilization as reported by the engine. Engines report one number — no per-socket or per-core breakdown exists."],
+      ["RAM", (s.ram_used ?? b.ram_used) != null && (s.ram_total ?? b.ram_total) != null
+          ? fmtBytes(s.ram_used ?? b.ram_used) + " / " + fmtBytes(s.ram_total ?? b.ram_total)
+          : "—",
+        "Host memory used / total, as reported by the engine."],
       ["Cold load", cold ? fmtS(cold) : "—",
         "Learned time to (re)load the model from cold."],
       ["Last request", s.last_busy_s != null ? agoDur(s.last_busy_s) : "never",

@@ -68,8 +68,9 @@ Upstream timeouts are frozen at `request_timeout_s` = 600 s.
 ### `GET /_status`
 
 Compact machine-readable health: version, per-backend state, latency, slots,
-learned decode, failures, last error, queue depth, shed counters. Used by
-the Docker healthcheck.
+learned decode, failures, last error, GPU temperature and the hardware facts
+(CPU %, RAM, VRAM), queue depth, shed counters. Used by the Docker
+healthcheck.
 
 ```bash
 curl -s http://localhost:4010/_status
@@ -77,9 +78,10 @@ curl -s http://localhost:4010/_status
 
 ### `GET /_view`
 
-The dashboard's data in one JSON object: `backend_list`, `decisions`,
-`events`, `kpis`, `queued`, `settings`, `sparks`, `stats`. Public - no keys
-or secrets are included.
+The dashboard's data in one JSON object: `backend_list` (config plus
+runtime facts - temperature, CPU %, RAM, VRAM, per-GPU detail when the
+engine reports a per-card array), `decisions`, `events`, `kpis`, `queued`,
+`settings`, `sparks`, `stats`. Public - no keys or secrets are included.
 
 ## Admin API
 

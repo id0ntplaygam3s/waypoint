@@ -17,9 +17,11 @@ time (read "runs slower than predicted" as the ETA underestimating, below 1
 as beating it), cache hit (engine-reported only), queue depth and error
 rate. Below them, one card per backend: state badge, slots in use, learned
 decode speed, probe latency, GPU temperature for every backend whose engine
-reports one, the temperature at which a configured thermal guard holds the
-box out of routing (a dash when no guard is set), VRAM when the engine
-reports it, last request age, and an hourly decode-speed sparkline. Recent
+reports one - the hottest card on multi-GPU boxes, with each card's own
+reading in the tooltip - the temperature at which a configured thermal
+guard holds the box out of routing (a dash when no guard is set), VRAM
+used/total, system-wide CPU utilisation, host RAM used/total, last request
+age, and an hourly decode-speed sparkline. Recent
 events list state changes, config edits and sheds.
 
 ## Routing tab
