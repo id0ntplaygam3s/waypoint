@@ -42,7 +42,12 @@ The fleet table: id, name, base URL, reported models, state, active count,
 failures, enabled flag and slots. With edit rights you can add a backend
 (id, name, base URL, key env name), edit pins, or delete one. Edits write
 straight to `config/config.json` on the host and apply immediately - no
-restart.
+restart. The dialog's "Test connection" button checks more than reach:
+after the health probe it calls the engine's model list with the key
+(typed in the dialog, or the stored one when editing), so a wrong key on
+a keyed engine shows an amber "API key rejected" flag instead of a green
+"reachable" - keyed engines answer `/health` without auth, so reach
+says nothing about the key.
 
 ## Learned stats tab
 

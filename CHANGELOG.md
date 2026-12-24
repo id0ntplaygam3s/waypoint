@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.12 — 2026-12-24
+
+"Test connection" now checks the API key, not just reachability.
+
+- **Root cause.** Keyed engines answer `/health` without auth, so the
+  dialog reported a box with a wrong or missing key as "reachable —
+  HTTP 200" while every routed request got a 401.
+- **Fix.** After a successful health probe, the endpoint makes one GET
+  of the engine's model list with the resolved key (typed key first,
+  else the stored backend's - direct or via its env var) and reports an
+  additive `auth` block: a 401/403 is flagged as key rejected (amber in
+  the dialog, never green); any other non-2xx is inconclusive; the key
+  is never echoed and routing state is untouched.
+
 ## 0.6.11 — 2026-12-24
 
 A thermally-held backend no longer masquerades as Ready on the overview.
