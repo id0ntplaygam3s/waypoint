@@ -40,11 +40,23 @@ add a regression test with every bug fix.
 
 Both are self-contained and need no real backends.
 
+## Documentation
+
+User-facing docs live in `docs/` (index: `docs/README.md`) and in the
+README. When a change touches config keys, HTTP endpoints or headers, or the
+dashboard UI, update the matching page in the same PR: new or renamed keys
+go in `docs/config-reference.md`, endpoints in `docs/api.md`, behaviour in
+`docs/concepts.md` or the relevant guide. The report-only script
+`scripts/docs_coverage.py` lists config keys and routes that no page
+mentions.
+
 ## Pull requests
 
 1. Fork + branch from `main`.
 2. Keep changes focused; one concern per PR.
 3. `python -m pytest -q` must pass.
-4. Describe what and why in the PR; link any issue.
-5. The maintainer reviews and merges — `main` is protected, so every change
+4. Update `docs/` when config, API or UI changed (the PR template has a
+   checkbox for it).
+5. Describe what and why in the PR; link any issue.
+6. The maintainer reviews and merges — `main` is protected, so every change
    lands through a pull request.
