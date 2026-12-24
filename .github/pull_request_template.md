@@ -12,3 +12,5 @@
       undocumented keys/routes)
 - [ ] No secrets or personal data in committed files
 - [ ] Focused change; linear history (rebases onto `main`)
+- [ ] Commit message and PR title follow the conventions in
+      `CONTRIBUTING.md` (agents: `AGENTS.md`)

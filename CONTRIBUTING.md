@@ -50,6 +50,19 @@ go in `docs/config-reference.md`, endpoints in `docs/api.md`, behaviour in
 `scripts/docs_coverage.py` lists config keys and routes that no page
 mentions.
 
+## Commits and pull request titles
+
+Subject line: `<area>: <what>`, imperative, 72 characters or fewer - the
+release version for shipped changes (`0.6.6: ...`), otherwise a type such
+as `docs:`, `fix:` or `chore:`. The `(#NN)` suffix on `main` comes from
+the squash merge; do not type it yourself.
+
+Keep the body to what and why, with durable detail. Leave out local
+test-run counts, ephemeral state ("at ship time", branch hashes) and real
+machine names or IPs; verification evidence belongs in the pull request
+description. AI agents: `AGENTS.md` at the repo root carries the same
+conventions plus a documentation routing table and the pre-PR checks.
+
 ## Pull requests
 
 1. Fork + branch from `main`.
