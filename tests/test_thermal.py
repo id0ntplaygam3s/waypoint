@@ -164,18 +164,32 @@ async def test_poll_sends_the_backend_key_as_bearer():
     assert headers == {"Authorization": "Bearer sekrit"}
 
 
-def test_guarded_filter_skips_manual_disable_and_offline():
+def test_pollable_filter_skips_manual_disable_and_offline():
     """The user's enabled=False wins (a maintenance box stays out no matter
-    what its temperature says), and a dead box is not polled."""
+    what its temperature says), and a dead box is not polled. Guard status
+    does not gate the poll (0.6.8): temps are a fleet-wide display fact."""
     from wp.backends import State
     g = ThermalGuard({}, interval=20.0)
     hot_off = mk_guarded("off", enabled=False)
     dead = mk_guarded("dead")
     dead.state = State.OFFLINE
     quiet = mk_guarded("quiet")
-    plain = mk_state("plain")                  # guard off entirely
+    plain = mk_state("plain")                  # guard off: still polled
     g.states = {"off": hot_off, "dead": dead, "quiet": quiet, "plain": plain}
-    assert [st.id for st in g._guarded()] == ["quiet"]
+    assert [st.id for st in g._pollable()] == ["quiet", "plain"]
+
+
+async def test_unguarded_backend_is_display_only():
+    """0.6.8: every backend is polled, but only an opt-in guard may act on
+    a reading - an unguarded box reads 95C and routing never hears about
+    it, not even via the default thresholds."""
+    g = ThermalGuard({}, interval=20.0)
+    st = mk_state("plain")                     # thermal_guard=False
+    await _poll_with(g, st, (200, {"hardware": {"gpu_temp": 95.0}}))
+    assert st.temp_c == 95.0                   # published for display
+    assert st.thermal_hold is False
+    g._apply(st, 95.0)                         # and the latch stays out
+    assert st.thermal_hold is False
 
 
 # ---------- config door ----------
@@ -280,7 +294,8 @@ async def test_e2e_hot_box_holds_out_failover_and_release(
 async def test_e2e_guard_off_by_default_never_engages(
         fake_launcher, waypoint_launcher, tmp_path):
     """Opt-in means opt-in: with thermal_guard=False a 95C reading is just
-    a number - no hold, no routing change, and no temp published."""
+    a number - published for display (0.6.8), but no hold, no routing
+    change."""
     hot = fake_launcher(decode_tps=1000)
     cfg = _make_cfg([("hot", hot, 1000)])
     cfg.backends[0].thermal_guard = False
@@ -292,8 +307,41 @@ async def test_e2e_guard_off_by_default_never_engages(
         await asyncio.sleep(0.7)          # several poll cycles at 0.2s
         st = (await c.get("/_status")).json()["backends"]["hot"]
         assert st["thermal_hold"] is False
-        assert st["temp_c"] is None
+        assert st["temp_c"] == 95.0       # display-only reading
         r = await c.post("/v1/chat/completions", json=_chat(), headers=hdrs)
+        assert r.headers["x-waypoint-backend"] == "hot"
+
+
+async def test_e2e_guard_off_releases_an_existing_hold(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """0.6.8: switching the guard off releases a stranded hold - with no
+    limit set there is nothing to enforce, and the box must not stay out
+    of routing until someone re-enables the guard and waits for a cool
+    reading."""
+    hot = fake_launcher(decode_tps=1000)
+    cfg = _make_cfg([("hot", hot, 1000)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    hdrs = {"Authorization": f"Bearer {API_KEY}"}
+    async with _client(base) as c:
+        # ramp to 95C: the guard latches the box out
+        await hot.lever(c, gpu_temp=95)
+        b = await _wait_status(c, "hot", lambda e: e["thermal_hold"])
+        assert b["temp_c"] == 95.0
+
+        # the admin turns the guard off: the hold must release at once
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        r = await c.patch("/admin/api/backends/hot",
+                          json={"thermal_guard": False},
+                          headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
+        b = await _wait_status(c, "hot", lambda e: not e["thermal_hold"])
+        assert b["temp_c"] == 95.0        # still hot - display keeps truth
+
+        # ...and the box takes traffic again
+        r = await c.post("/v1/chat/completions", json=_chat(), headers=hdrs)
+        assert r.status_code == 200
         assert r.headers["x-waypoint-backend"] == "hot"
 
 

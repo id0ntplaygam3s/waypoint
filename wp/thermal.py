@@ -1,16 +1,22 @@
-"""GPU thermal guard: optional per-backend temperature monitor (0.4.5).
+"""GPU temperature display + optional thermal guard (0.4.5, widened 0.6.8).
 
-A backend with ``thermal_guard`` enabled is polled for its GPU temperature
-on a slow cadence (Settings.thermal_interval_s - temperature moves in tens
-of seconds, nowhere near the /health pace). Two thresholds with hysteresis
-between them stop the guard from oscillating on a single noisy reading:
+Every enabled backend is polled for its GPU temperature on a slow cadence
+(Settings.thermal_interval_s - temperature moves in tens of seconds,
+nowhere near the /health pace) so the overview shows temps fleet-wide.
+A backend with ``thermal_guard`` enabled additionally gets the hysteresis
+latch - two thresholds with a dead band between them stop the guard from
+oscillating on a single noisy reading:
 
   temp >= thermal_disable_c  -> HOLD: the router stops dispatching here
   temp <= thermal_resume_c   -> release: routing resumes
 
-The hold is runtime-only. It never touches ``Backend.enabled``, so a manual
-disable survives a cool-down, and the dashboard/config keep showing the
-user's intent unchanged.
+Unguarded backends are display-only: nothing set a limit, so no reading
+may change routing. The hold is runtime-only. It never touches
+``Backend.enabled``, so a manual disable survives a cool-down, and the
+dashboard/config keep showing the user's intent unchanged. Switching the
+guard off releases an existing hold at once (the admin API does this): a
+protective feature that outlives its own opt-in is not protective, it is
+a surprise.
 
 Temperature source, per backend:
   1. ``temp_url`` when set - any JSON endpoint, parsed tolerantly
@@ -127,18 +133,19 @@ class ThermalGuard:
                 pass
             # membership is re-read every cycle: backends can be added,
             # removed or toggled while the guard sleeps
-            guarded = self._guarded()
-            if guarded:
-                await asyncio.gather(*(self._poll(st) for st in guarded),
+            pollable = self._pollable()
+            if pollable:
+                await asyncio.gather(*(self._poll(st) for st in pollable),
                                      return_exceptions=True)
 
-    def _guarded(self) -> list:
-        """Backends worth polling this cycle: guard on, user-enabled, and
-        not known-dead (an OFFLINE box is the prober's problem; polling
-        its /metrics just burns timeouts)."""
+    def _pollable(self) -> list:
+        """Backends worth polling this cycle: user-enabled and not
+        known-dead (an OFFLINE box is the prober's problem; polling its
+        /metrics just burns timeouts). Guard status does NOT gate the
+        poll (0.6.8): temperature is a fleet-wide display fact, only
+        the latch is opt-in."""
         return [st for st in self.states.values()
-                if st.backend.thermal_guard and st.backend.enabled
-                and st.state != State.OFFLINE]
+                if st.backend.enabled and st.state != State.OFFLINE]
 
     async def _poll(self, st: BackendState) -> None:
         url = temp_source_url(st)
@@ -163,8 +170,11 @@ class ThermalGuard:
     def _apply(self, st: BackendState, t: float) -> None:
         """The hysteresis latch. Engage at/above disable, release at/below
         resume, hold position in between; unknown readings never reach
-        here, so silence can never flip the latch."""
+        here, so silence can never flip the latch. Guard OFF (0.6.8) is
+        display-only: no limit was set, so no reading may route."""
         b = st.backend
+        if not b.thermal_guard:
+            return
         if not st.thermal_hold and t >= b.thermal_disable_c:
             st.thermal_hold = True
             log.warning("thermal hold: %s at %.1f C (disable at %.1f C)",

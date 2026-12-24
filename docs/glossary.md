@@ -45,7 +45,9 @@ Applies to v0.6.5.
   to routing.
 - **Thermal guard** - opt-in temperature hold: a hot backend is kept out of
   routing until it cools below the resume threshold; runtime-only, never
-  flips `enabled`.
+  flips `enabled`. GPU temperatures are polled and displayed for every
+  backend; the guard is what acts on them, and switching it off releases
+  an existing hold at once.
 - **CSRF token** - per-session token required on admin mutations when login
   is required (`x-csrf-token` header alongside the `wp_session` cookie).
 - **pbkdf2** - the password hashing scheme behind `admin_password_hash`;

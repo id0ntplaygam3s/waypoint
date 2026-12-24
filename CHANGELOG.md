@@ -3,6 +3,26 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.8 — 2026-12-24
+
+GPU temperatures on the overview for every backend, plus the guard's limit
+on the card (and a stuck-hold fix when the guard is switched off).
+
+- **Root cause.** Temperature polling was gated on the `thermal_guard`
+  opt-in, so only boxes with a configured limit ever reported one; every
+  other card showed a dash even though the engine answered `/metrics` fine.
+- **Fix.** Every enabled, non-offline backend is now polled for its
+  temperature on the existing slow cadence (one extra `GET /metrics` per
+  box per `thermal_interval_s`); engines that report no temperature simply
+  keep the dash. The hysteresis latch stays opt-in: only a backend with
+  `thermal_guard: true` can be held out of routing, and an unguarded
+  reading never changes routing. The overview card gains a "Temp limit"
+  fact: the temperature at which a configured guard holds the box, or `-`
+  when no guard is set.
+- **Stuck hold fixed.** Switching a guard off now releases an existing hold
+  at once. Before, a box latched hot and then un-guarded stayed out of
+  routing until someone re-enabled the guard and waited for a cool reading.
+
 ## 0.6.7 — 2026-12-24
 
 Load-aware divert: a saturated fast machine no longer serialises a
