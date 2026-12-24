@@ -1,0 +1,130 @@
+# Concepts
+
+How Waypoint turns one OpenAI-shaped request into one backend dispatch, and
+how it keeps getting better at predicting finish times. Read this page before
+tuning anything: every setting in
+[config-reference.md](config-reference.md) maps to a stage below.
+
+Applies to v0.6.3.
+
+## Request lifecycle
+
+```mermaid
+flowchart LR
+  C[client] -->|Bearer client key| A[auth + request shape check]
+  A --> R[model / alias resolution]
+  R -->|no capable backend| E[503 no capable backend]
+  R --> K[candidate filtering]
+  K --> S{sticky session?}
+  S -->|hit and fresh| D[dispatch]
+  S -->|miss| P[ETA score every candidate]
+  P --> D
+  D -->|503 model is loading| F[add to avoid list, next candidate]
+  F --> D
+  D --> X[streamed response + x-waypoint-backend]
+  X -.->|observed actuals| L[learner: EWMA speeds, cold loads]
+  L -.-> P
+```
+
+## 1. Auth and shape
+
+Every `/v1/*` request must carry a client API key (`Authorization: Bearer ...`
+or the `api-key` header style your engine clients use); unknown keys get
+`401`. Malformed chat bodies are rejected at the door with a `4xx`, never
+forwarded.
+
+## 2. Model and alias resolution
+
+The requested model name is resolved before routing:
+
+- A real model name is used as-is (after per-backend `serves` remapping).
+- `auto`, `fast` and `best` all resolve through `default_model` (or, when
+  unset and the whole fleet serves exactly one model, through that model).
+- The resolved name still differs per alias at *dispatch* time: `auto` runs
+  full ETA routing, `fast` picks the backend with the fastest learned decode
+  speed, `best` walks your `best_order` list (falling back to the highest
+  `quality` value).
+
+A model no capable backend serves fails fast with `503`
+`no capable backend for model=...` - Waypoint does not queue for a model
+nobody has.
+
+## 3. Candidate filtering
+
+A backend is a candidate only if it is enabled, not offline, serves the
+model, and matches the request's capabilities (tools, vision). Disabled or
+thermally-held backends drop out here; the thermal hold is runtime-only and
+never flips your `enabled` flag.
+
+## 4. ETA scoring
+
+For each candidate Waypoint predicts how long the request would take end to
+end, and picks the lowest:
+
+- **Queue residue** - how much queued work already sits in front of this
+  backend's free slots.
+- **Cold prior** - if the engine has the model unloaded, the learned cold
+  load time (EWMA from real wakes, seeded by `seed_cold_load_s`) is added.
+  A cold box that answers `503 model is loading` mid-dispatch is put on the
+  avoid list and the request fails over to the next candidate.
+- **Prefill** - prompt tokens divided by the learned prefill speed
+  (`seed_prefill_tps` prior).
+- **Generation** - expected output tokens divided by the learned decode
+  speed (`seed_decode_tps` prior). Output length is guessed from
+  `output_len_default` until traffic teaches better.
+
+Stickiness applies first: a client that sends the same
+`x-waypoint-session` value (any string you choose; Waypoint never issues one)
+keeps hitting the same backend for `stickiness_ttl_s` seconds, so KV-cache
+warmth survives.
+
+## 5. Queueing and shedding
+
+When no candidate has a free slot, requests queue. The deadline is adaptive:
+`queue_max_wait_s` is the floor, and it may grow to
+`queue_deadline_margin` times the p90 of observed in-system job lifetimes,
+capped by `queue_ceiling_s`. If the fleet shows no sign of life for
+`queue_stall_limit_s` (derived as 2x p90, minimum 90 s, when unset), or the
+deadline passes, waiters are shed with `429` + `Retry-After` - retryable by
+design, never a terminal 502.
+
+## 6. Learning
+
+Real completions feed the learner: observed decode and prefill speeds and
+cold-load durations become per-backend EWMAs in the state database
+(`wp-data` volume), surviving restarts. Config seeds are priors only; a
+manual pin in the config still wins over detection, but *learned* speeds
+replace learned quantities. The dashboard's **Learned stats** tab shows the
+current picture.
+
+## 7. Discovery and state
+
+A background prober polls `/health` fast (`probe_interval_s`) for busy or
+suspect boxes and slowly (`probe_idle_interval_s`) for quiet healthy ones.
+After `probe_fail_strikes` consecutive failures a backend goes offline; it
+returns when probes succeed again. A separate discovery poll
+(`discover_interval_s`) reads `/props` and `/v1/models` to fill auto fields
+(models, context window, vision, slots, idle-unload window). Optional
+polling of the engine `/metrics` live block (`occupancy_interval_s`) makes
+traffic that bypasses the gateway visible to routing.
+
+Backend states you will see in `/_status` and the dashboard:
+
+| State | Meaning |
+| --- | --- |
+| `online_loaded` | model resident, serving |
+| `online_idle` | reachable, model unloaded (cold load predicted on use) |
+| `offline` | probe strikes exceeded |
+| `disabled` | switched off by an admin edit |
+
+## 8. Shadow strategies
+
+`shadow_strategies` simulates alternative policies (round robin, fixed
+priority) beside the real router so the dashboard can show what they would
+have done. Traffic never follows them - comparison only.
+
+## Next steps
+
+- The knobs behind each stage: [config-reference.md](config-reference.md)
+- Watching decisions live: [dashboard.md](dashboard.md)
+- HTTP surface: [api.md](api.md)
