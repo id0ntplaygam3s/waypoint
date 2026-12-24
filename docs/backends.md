@@ -111,6 +111,16 @@ beats detection forever, until you remove it. Typical pins:
   `thermal_resume_c` (default 70). The hold never flips `enabled`, and
   switching the guard off releases an existing hold at once.
 
+  The same poll reads the rest of the engine's hardware block for the
+  overview cards: CPU utilisation %, host RAM used/total, VRAM used/total
+  and GPU power. Engines report two payload shapes - flat scalars
+  (`hardware.gpu_temp`, ...) and a per-card array (`hardware.gpus[]`,
+  Strata 0.2.x and Basalt 0.9) - and both parse. On multi-GPU boxes the
+  headline GPU temp is the hottest card, which is also what the guard
+  keys on; VRAM and GPU power sum over cards. CPU temperature is not
+  collected by either engine family, so no card shows one, and neither
+  payload breaks CPU utilisation down per socket or core.
+
 ## Quality order and the `best` alias
 
 `settings.best_order` lists backend ids, best quality first; the `best`

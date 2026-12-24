@@ -31,7 +31,8 @@ pinned dependencies, no GPU required on the gateway host.
   streaming; `auto`/`fast`/`best` aliases; per-backend model rename maps.
 - **Adaptive queuing**: deadline derived from observed job lifetimes; sheds
   return `429` + `Retry-After`, never a terminal 502.
-- **Dashboard**: public live view (KPIs, decisions, learned stats) plus
+- **Dashboard**: public live view (KPIs, decisions, learned stats,
+  per-box hardware facts: GPU temp, VRAM, CPU, RAM) plus
   admin editing of backends and live settings.
 - **Ops guards**: health probing with strike-based offline detection,
   optional GPU thermal guard, optional engine-reported occupancy polling,

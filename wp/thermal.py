@@ -1,9 +1,13 @@
-"""GPU temperature display + optional thermal guard (0.4.5, widened 0.6.8).
+"""GPU temperature display + optional thermal guard (0.4.5, widened 0.6.8;
+hardware facts widened 0.6.9).
 
 Every enabled backend is polled for its GPU temperature on a slow cadence
 (Settings.thermal_interval_s - temperature moves in tens of seconds,
 nowhere near the /health pace) so the overview shows temps fleet-wide.
-A backend with ``thermal_guard`` enabled additionally gets the hysteresis
+The same poll extracts the engine's other hardware facts (0.6.9): CPU
+utilization %, host RAM, VRAM used/total, GPU power and, on engines that
+report a per-card array, each card's own temp/util/memory/power. A backend
+with ``thermal_guard`` enabled additionally gets the hysteresis
 latch - two thresholds with a dead band between them stop the guard from
 oscillating on a single noisy reading:
 
@@ -19,18 +23,25 @@ protective feature that outlives its own opt-in is not protective, it is
 a surprise.
 
 Temperature source, per backend:
-  1. ``temp_url`` when set - any JSON endpoint, parsed tolerantly
-     (parse_temp): bare number, ``temperature``, ``gpu_temp``, ``temp_c``
-     or a nested ``hardware.gpu_temp`` (the Strata 0.2.x /metrics shape,
-     verified on the live fleet).
-  2. otherwise ``{base_url host}/metrics`` - Strata answers JSON with
-     ``hardware.gpu_temp``; a stock llama.cpp answers Prometheus text,
-     which simply parses to nothing.
+  1. ``temp_url`` when set - any JSON endpoint, parsed tolerantly:
+     parse_temp accepts a bare number, ``temperature``, ``gpu_temp``,
+     ``temp_c``; parse_hardware additionally reads the nested hardware
+     block (both shapes below) for the display facts.
+  2. otherwise ``{base_url host}/metrics``. Two hardware shapes exist in
+     the wild (verified on the live fleet): flat scalars
+     (``hardware.gpu_temp`` / ``gpu_util`` / ``gpu_mem_used`` / ...) and a
+     per-card array (``hardware.gpus[]`` with index/temp/util/mem_used/
+     mem_total/power - Strata 0.2.x and Basalt 0.9). On multi-GPU boxes
+     the headline temp is the HOTTEST card, matching what Strata itself
+     flattens to. A stock llama.cpp answers Prometheus text, which simply
+     parses to nothing.
   Unreadable, non-200 or out-of-plausible-range readings leave the last
   value untouched. The guard NEVER engages on unknown temperature (a
   misconfigured source must not take boxes out of rotation), and a hold
   only releases on a proven cool reading - never on silence, because a
   protective feature that forgets it was protecting is not protective.
+  CPU temperature is NOT collected by either engine family - there is
+  nothing to display (see docs/backends.md).
 
 Auth: the /metrics poll sends the backend's own configured key as Bearer
 (the same credential the engine's /v1 API already uses). A 401 there is
@@ -79,6 +90,99 @@ def parse_temp(body) -> float | None:
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v) if TEMP_MIN_C <= v <= TEMP_MAX_C else None
     return None
+
+
+def _num(v, lo=None, hi=None):
+    """A plausible number or None. Bools are not numbers here (isinstance
+    quirk), and values outside [lo, hi] are sensor noise, not readings."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if lo is not None and v < lo:
+        return None
+    if hi is not None and v > hi:
+        return None
+    return float(v)
+
+
+def parse_hardware(body) -> dict | None:
+    """Extract the hardware facts from a decoded /metrics JSON body.
+
+    Handles both payload shapes real engines export (verified against live
+    Strata 0.1.x, Strata 0.2.x and Basalt 0.9):
+    - flat scalars: hardware.gpu_temp / gpu_util / gpu_mem_used /
+      gpu_mem_total / gpu_power, plus hardware.cpu / ram_used / ram_total;
+    - per-card array: hardware.gpus[] entries with index/temp/util/
+      mem_used/mem_total/power. 0.2.x also emits flat summaries next to
+      the array (temp=max, util=avg, mem/power=summed across cards); the
+      array wins per field, flat scalars are the fallback.
+
+    Returns a dict with gpus (per-card list or None), temp_c (the HOTTEST
+    card - the guard must key on the worst case), cpu_pct, ram_used,
+    ram_total (host memory, bytes), gpu_util (mean), vram_used/vram_total
+    (bytes, summed), power_w (summed), gpu_count. Fields the engine does
+    not report (or reports implausibly) are None. None when the body has
+    no hardware block at all."""
+    if not isinstance(body, dict):
+        return None
+    hw = body.get("hardware")
+    if not isinstance(hw, dict):
+        return None
+    out = {"gpus": None, "temp_c": None, "cpu_pct": None, "ram_used": None,
+           "ram_total": None, "gpu_util": None, "vram_used": None,
+           "vram_total": None, "power_w": None, "gpu_count": None}
+    cards = hw.get("gpus")
+    if isinstance(cards, list) and cards:
+        detail = []
+        for c in cards:
+            if not isinstance(c, dict):
+                continue
+            idx = c.get("index")
+            t = _num(c.get("temp"), TEMP_MIN_C, TEMP_MAX_C)
+            u = _num(c.get("util"), 0.0, 100.0)
+            mu = _num(c.get("mem_used"), 0.0)
+            mt = _num(c.get("mem_total"), 0.0)
+            p = _num(c.get("power"), 0.0, 10000.0)
+            detail.append({
+                "index": idx if isinstance(idx, int) and not isinstance(idx, bool) else None,
+                "temp_c": t, "util_pct": u,
+                "vram_used": int(mu) if mu is not None else None,
+                "vram_total": int(mt) if mt is not None else None,
+                "power_w": p})
+        if detail:
+            out["gpus"] = detail
+            temps = [c["temp_c"] for c in detail if c["temp_c"] is not None]
+            utils = [c["util_pct"] for c in detail if c["util_pct"] is not None]
+            mus = [c["vram_used"] for c in detail if c["vram_used"] is not None]
+            mts = [c["vram_total"] for c in detail if c["vram_total"] is not None]
+            ps = [c["power_w"] for c in detail if c["power_w"] is not None]
+            out["temp_c"] = max(temps) if temps else None
+            out["gpu_util"] = sum(utils) / len(utils) if utils else None
+            out["vram_used"] = sum(mus) if mus else None
+            out["vram_total"] = sum(mts) if mts else None
+            out["power_w"] = sum(ps) if ps else None
+    if out["temp_c"] is None:
+        out["temp_c"] = _num(hw.get("gpu_temp"), TEMP_MIN_C, TEMP_MAX_C)
+    if out["gpu_util"] is None:
+        out["gpu_util"] = _num(hw.get("gpu_util"), 0.0, 100.0)
+    if out["vram_used"] is None:
+        v = _num(hw.get("gpu_mem_used"), 0.0)
+        out["vram_used"] = int(v) if v is not None else None
+    if out["vram_total"] is None:
+        v = _num(hw.get("gpu_mem_total"), 0.0)
+        out["vram_total"] = int(v) if v is not None else None
+    if out["power_w"] is None:
+        out["power_w"] = _num(hw.get("gpu_power"), 0.0, 10000.0)
+    out["cpu_pct"] = _num(hw.get("cpu"), 0.0, 100.0)
+    v = _num(hw.get("ram_used"), 0.0)
+    out["ram_used"] = int(v) if v is not None else None
+    v = _num(hw.get("ram_total"), 0.0)
+    out["ram_total"] = int(v) if v is not None else None
+    stat = body.get("hardware_static")
+    if isinstance(stat, dict):
+        gc = stat.get("gpu_count")
+        if isinstance(gc, int) and not isinstance(gc, bool) and gc > 0:
+            out["gpu_count"] = gc
+    return out
 
 
 def temp_source_url(st: BackendState) -> str:
@@ -158,9 +262,28 @@ class ThermalGuard:
             r = await self._client.get(url, headers=headers)
             if r.status_code != 200:
                 return                    # unknown reading; keep last value
-            t = parse_temp(r.json())
+            body = r.json()
+            hw = parse_hardware(body)
+            # a custom temp_url may answer with a bare top-level reading
+            # instead of a hardware block - parse_temp still owns that path
+            t = hw["temp_c"] if hw is not None else parse_temp(body)
         except Exception:                 # noqa: BLE001 - junk is normal here
             return                        # (Prometheus text, 401, dead box)
+        if hw is not None:
+            # Snapshot semantics: the display facts are overwritten on every
+            # readable poll (None = the engine stopped reporting that field).
+            # temp_c is the exception - the guard latch keeps its last real
+            # reading on silence (module docstring: never forget it protected).
+            st.gpus_detail = hw["gpus"]
+            st.cpu_pct = hw["cpu_pct"]
+            st.ram_used = hw["ram_used"]
+            st.ram_total = hw["ram_total"]
+            st.gpu_util = hw["gpu_util"]
+            st.vram_used = hw["vram_used"]
+            st.vram_total = hw["vram_total"]
+            st.power_w = hw["power_w"]
+            if hw["gpu_count"] is not None:
+                st.gpu_count = hw["gpu_count"]
         if t is None:
             return
         st.temp_c = t

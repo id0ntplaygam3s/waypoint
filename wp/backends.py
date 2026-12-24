@@ -75,10 +75,30 @@ class BackendState:
     # GPU thermal guard runtime state (wp/thermal.py, 0.4.5). Runtime-only:
     # temp_c is the last reading (None = never/unreadable), thermal_hold is
     # the hysteresis latch the router respects, temp_seen is when temp_c was
-    # read (wall time; the dashboard shows the age).
+    # read (wall time; the dashboard shows the age). On multi-GPU boxes
+    # temp_c is the HOTTEST card - the guard must key on the worst case.
     temp_c: float | None = None
     thermal_hold: bool = False
     temp_seen: float | None = None
+    # Hardware facts from the same /metrics poll (wp/thermal.py, 0.6.9).
+    # Runtime-only, dashboard display; the router does not act on them.
+    # gpus_detail: per-card list [{"index", "temp_c", "util_pct",
+    # "vram_used", "vram_total", "power_w"}] from the engine's hardware.gpus
+    # array (Strata 0.2.x / Basalt shape), None on flat-shape engines.
+    # cpu_pct: system-wide CPU utilization %; ram_used/ram_total: host
+    # memory in bytes (both shapes report these); vram_used/vram_total and
+    # power_w: bytes/watts summed over cards; gpu_util: mean card utilization;
+    # gpu_count from hardware_static, None when unreported. All None when the
+    # engine reports no such field.
+    gpus_detail: list | None = None
+    cpu_pct: float | None = None
+    ram_used: int | None = None
+    ram_total: int | None = None
+    gpu_util: float | None = None
+    vram_used: int | None = None
+    vram_total: int | None = None
+    power_w: float | None = None
+    gpu_count: int | None = None
     # Engine-reported occupancy runtime state (wp/occupancy.py). Runtime-only:
     # occ_busy is the last reading's busy-slot count (processing + queued,
     # traffic that bypassed the gateway included), occ_state the raw engine
