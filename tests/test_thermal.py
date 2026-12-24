@@ -562,3 +562,20 @@ async def test_e2e_hardware_facts_reach_the_feeds(
         assert b["gpu_util"] == pytest.approx(69.0)
         assert b["gpu_count"] is None                # fake emits no hardware_static
         assert [g["temp_c"] for g in b["gpus"]] == [66.0, 92.0]
+
+
+async def test_e2e_served_dashboard_pins_the_held_chip(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """0.6.10: a held box must not masquerade as Ready. The chip flip is
+    client-side, so pin the shipped artifact: the HTML served at / carries
+    the Held branch keyed on thermal_hold, and the status feed the chip
+    reads is the one the e2e tests above assert on."""
+    box = fake_launcher()
+    cfg = _make_cfg([("hot", box, 100)])
+    base, _ = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.get("/")
+        assert r.status_code == 200
+        assert "thermal_hold" in r.text           # the feed the chip reads
+        assert 'c-amber">Held' in r.text          # the badge branch itself

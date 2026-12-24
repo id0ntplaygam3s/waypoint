@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.11 — 2026-12-24
+
+A thermally-held backend no longer masquerades as Ready on the overview.
+
+- **Root cause.** The card badge renders the health-probe state only; the
+  thermal hold was appended to the reason line, so a box held out of
+  routing still showed a green "Ready" chip.
+- **Fix.** While the guard holds a box, its badge reads an amber "Held"
+  (overview card and backends table) instead of the probe state; it
+  returns to the probe state as soon as the guard releases the hold.
+  Offline and a manual disable still take precedence - a dead or
+  deliberately-off box is the stronger fact.
+- **Docs.** Dashboard screenshot regenerated for the current card
+  layout; the README test-count note updated.
+
 ## 0.6.10 — 2026-12-24
 
 The context-window gate now covers every routing path: on a mixed fleet a

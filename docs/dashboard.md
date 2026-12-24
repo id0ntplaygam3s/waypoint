@@ -15,7 +15,9 @@ Eight KPI cards over the last five minutes: requests per minute, p50 and p95
 actual run time, output tokens per second, the ratio of actual to predicted
 time (read "runs slower than predicted" as the ETA underestimating, below 1
 as beating it), cache hit (engine-reported only), queue depth and error
-rate. Below them, one card per backend: state badge, slots in use, learned
+rate. Below them, one card per backend: state badge (a thermal-held box
+shows an amber "Held" instead of its probe state until the guard releases
+it), slots in use, learned
 decode speed, probe latency, GPU temperature for every backend whose engine
 reports one - the hottest card on multi-GPU boxes, with each card's own
 reading in the tooltip - the temperature at which a configured thermal
