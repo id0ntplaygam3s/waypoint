@@ -74,6 +74,7 @@ class Job:
     rid: str
     input_tokens: int
     output_pred: float                 # predicted output tokens (router estimate)
+    gen_cap: float = 0.0               # client's max_tokens hard cap (0 = unset)
     needs_tools: bool = False
     needs_vision: bool = False
     model: str = ""                    # client-facing model name (mapped per backend at dispatch)
@@ -111,6 +112,44 @@ class EtaBreakdown:
     # prefill"). cache_remainder is None when no credit was granted.
     out_pred: float = 0.0
     cache_remainder: float | None = None
+
+
+def context_gate(st: BackendState, job: Job, learner: Learner) -> str:
+    """Why this request cannot run on st's window - "" when it fits.
+
+    ONE gate, every path (ETA routing AND the fast/best alias candidates):
+    on a mixed fleet a request that cannot fit the small window must never
+    land there. Engines that context-shift instead of erroring answer 200
+    with the oldest tokens silently dropped - no error anywhere - so the
+    only defense is not routing it there.
+
+    1. The PROMPT must fit. job.input_tokens is the chars/4 estimate, which
+       undercounts on structured prompts (JSON tools/args): it is scaled by
+       the learned token_ratio, the same correction the prefill ETA uses.
+    2. An explicit client max_tokens BELOW the window must fit too (prompt
+       + cap): the engine counts reasoning tokens against it, so the cap is
+       a hard promise. A cap at or above the window is ignored - generation
+       stops at the limit anyway (finish_reason=length) and gating on it
+       would 503 requests that are physically fine.
+
+    Generation with no explicit cap is NOT gated: the learned output
+    prediction is a typical, not a bound, and gating on it would refuse
+    requests the engine would answer.
+
+    Unknown window (0): no gate - the AUTO-field contract; pin it manually
+    or let detection fill it.
+    """
+    ctx = st.eff("max_context")
+    if not ctx:
+        return ""
+    ratio = learner.get(st.id).token_ratio
+    est = job.input_tokens * (ratio if ratio > 0 else 1.0)
+    if est > ctx:
+        return "context too large"
+    cap = job.gen_cap
+    if 0 < cap < ctx and est + cap > ctx:
+        return "prompt + max_tokens exceed context"
+    return ""
 
 
 class Router:
@@ -196,9 +235,9 @@ class Router:
         if job.model and served and job.model not in served:
             br.reason = f"does not serve {job.model}"
             return br
-        ctx = st.eff("max_context")
-        if ctx and job.input_tokens > ctx:
-            br.reason = "context too large"
+        ctx_reason = context_gate(st, job, self.learner)
+        if ctx_reason:
+            br.reason = ctx_reason
             return br
         if b.id in job.avoid:
             br.reason = "avoided (already failed this request)"

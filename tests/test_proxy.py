@@ -16,9 +16,9 @@ from conftest import mk_job, mk_proxy, mk_state
 from wp.backends import InFlightHandle, Prober, State
 from wp.config import Config, Settings
 from wp.proxy import (_cached_prompt_tokens, _generated_token_counts,
-                      _ttft_deadline, estimate_tokens, fleet_out_pred,
-                      needs_vision, predict_output_len, session_key,
-                      _sse_chunk_content, _sse_chunk_finished,
+                      _ttft_deadline, client_gen_cap, estimate_tokens,
+                      fleet_out_pred, needs_vision, predict_output_len,
+                      session_key, _sse_chunk_content, _sse_chunk_finished,
                       _sse_chunk_reasoning, _usage_counts)
 from wp.router import Router
 from wp.stats import LEN_WINDOW_N, Learner
@@ -76,6 +76,21 @@ def test_estimate_tokens_and_vision():
     assert estimate_tokens(body) == 400 // 4 + 40 // 4 + 768 // 4
     assert needs_vision(body)
     assert not needs_vision({"messages": [{"role": "user", "content": "hi"}]})
+
+
+def test_client_gen_cap_parses_and_guards():
+    """0.6.9: the context gate needs the client's hard cap. Junk shapes and
+    non-finite values (NaN/Infinity parse as JSON in Python) count as unset,
+    exactly like the ETA cap parsing this was factored out of."""
+    assert client_gen_cap({"max_tokens": 4096}) == 4096
+    assert client_gen_cap({"max_completion_tokens": 2048}) == 2048
+    # max_tokens wins over max_completion_tokens
+    assert client_gen_cap({"max_tokens": 100, "max_completion_tokens": 200}) == 100
+    assert client_gen_cap({}) == 0.0
+    assert client_gen_cap({"max_tokens": 0}) == 0.0
+    assert client_gen_cap({"max_tokens": "lots"}) == 0.0
+    assert client_gen_cap({"max_tokens": float("nan")}) == 0.0
+    assert client_gen_cap({"max_tokens": float("inf")}) == 0.0
 
 
 def test_usage_counts_rejects_nonfinite():
@@ -1842,6 +1857,49 @@ async def test_alias_best_uses_user_order_then_quality(fake_launcher, tmp_path):
     proxy.config.settings.best_order = ["a"]
     res2 = await proxy.chat(chat_body(model="best"), {})
     assert res2.backend_id == "a"                   # user order wins
+    await proxy.aclose()
+
+
+async def test_alias_fast_skips_backend_whose_window_is_too_small(fake_launcher,
+                                                                  tmp_path):
+    """0.6.9: the alias path picks among backends the request FITS - the
+    ETA router's window gate now covers fast/best too. 'a' is the fastest
+    decoder but a 2000-token request cannot fit its 1000-token window."""
+    a = fake_launcher(decode_tps=300)
+    b = fake_launcher(decode_tps=35)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 300, "max_context": 1000},
+        {"id": "b", "handle": b, "seed_decode_tps": 35, "max_context": 131072},
+    ], default_model=MODEL)
+    big = chat_body(model="fast",
+                    messages=[{"role": "user", "content": "x" * 8000}])
+    res = await proxy.chat(big, {})
+    assert res.status_code == 200
+    assert res.backend_id == "b", "fast must not dump a request that cannot fit"
+    res2 = await proxy.chat(chat_body(model="fast"), {})
+    assert res2.backend_id == "a", "when it fits, the fastest still wins"
+    await proxy.aclose()
+
+
+async def test_503_when_no_window_fits_instead_of_queue_shed(fake_launcher,
+                                                             tmp_path):
+    """0.6.9: one small-window backend + a request that cannot fit it.
+    Before, the auto path queued until the adaptive deadline and died as a
+    429 shed (~120 s); the gate in capable_states now fails it fast like
+    every other incapable request - on the auto path AND the aliases."""
+    a = fake_launcher(decode_tps=300)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 300, "max_context": 100},
+    ], default_model=MODEL)
+    big = chat_body(messages=[{"role": "user", "content": "x" * 8000}])
+    res = await proxy.chat(big, {})
+    assert res.status_code == 503
+    assert res.note == "no-capable-backend"
+    assert proxy.router.waiting == [], "an unfit request must not queue"
+    fast = chat_body(model="fast",
+                     messages=[{"role": "user", "content": "x" * 8000}])
+    res2 = await proxy.chat(fast, {})
+    assert res2.status_code == 503
     await proxy.aclose()
 
 

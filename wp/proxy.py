@@ -30,7 +30,7 @@ import httpx
 
 from .backends import BackendState, InFlightHandle, State
 from .config import Config
-from .router import Job, QueueShed, Router
+from .router import Job, QueueShed, Router, context_gate
 from .stats import Learner, median
 
 log = logging.getLogger("waypoint.proxy")
@@ -132,6 +132,20 @@ def needs_vision(body: dict) -> bool:
     return False
 
 
+def client_gen_cap(body: dict) -> float:
+    """The hard generation cap the client set (max_tokens or
+    max_completion_tokens); 0.0 when unset, junk, or non-finite.
+
+    NaN and Infinity parse as JSON in Python but must never reach routing
+    math (the context gate compares against them) or ETA math."""
+    cap = body.get("max_tokens") or body.get("max_completion_tokens") or 0
+    try:
+        cap = float(cap)
+    except (TypeError, ValueError):   # e.g. max_tokens: "lots" or {...}
+        return 0.0
+    return cap if cap > 0 and math.isfinite(cap) else 0.0
+
+
 def predict_output_len(out_preds: list[float], body: dict, default: float) -> float:
     """Predicted TOTAL generated length for ETA scoring (reasoning included).
 
@@ -159,13 +173,8 @@ def predict_output_len(out_preds: list[float], body: dict, default: float) -> fl
     """
     learned = [m for m in out_preds if m and m > 0]
     est = median(learned) if learned else 0.0
-    cap = body.get("max_tokens") or body.get("max_completion_tokens") or 0
-    try:
-        cap = float(cap)
-    except (TypeError, ValueError):   # e.g. max_tokens: "lots" or {...}
-        cap = 0.0
-    # NaN/Infinity parse as JSON in Python but poison ETA math: treat as unset
-    if cap > 0 and math.isfinite(cap):
+    cap = client_gen_cap(body)
+    if cap > 0:
         return min(cap, est) if est > 0 else cap
     return est if est > 0 else default
 
@@ -486,6 +495,11 @@ class Proxy:
             served = st.client_models()
             if job.model and served and job.model not in served:
                 continue
+            # the same window gate ETA routing applies: a request that
+            # cannot fit this box's context must not become an alias
+            # candidate either (mixed fleets: the small box stays out)
+            if context_gate(st, job, self.learner):
+                continue
             out.append(st)
         return out
 
@@ -549,7 +563,8 @@ class Proxy:
                                   self.config.settings.output_len_default)
 
         job = Job(rid=f"j_{uuid.uuid4().hex[:10]}", input_tokens=in_tokens,
-                  output_pred=float(out_pred), needs_tools=bool(body.get("tools")),
+                  output_pred=float(out_pred), gen_cap=client_gen_cap(body),
+                  needs_tools=bool(body.get("tools")),
                   needs_vision=needs_vision(body), model=model,
                   session_key=skey, sticky_preferred=sticky)
 
