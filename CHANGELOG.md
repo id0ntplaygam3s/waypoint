@@ -3,6 +3,23 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.4 — 2026-12-24
+
+Strike counter capped — a dead box no longer stacks up meaningless
+failure numbers.
+
+- **`failures` stops at 99 (shows `99+` on the dashboard).** The prober
+  re-checks a dead box every `probe_interval_s` (0.5 s default), so a box
+  that is down for a day used to accumulate ~170,000 "consecutive probe
+  failures" — a number that says nothing routing needs (the offline
+  threshold compares against `probe_fail_strikes`, default 2) and nothing
+  an operator needs (downtime length lives in the events log). The cap is
+  always above `strikes`, so the offline threshold can never be masked.
+  Both increment paths (probe failure, passive server-error) cap; a
+  successful probe still resets to 0.
+- Dashboard: the Backends table and the offline reason line show `99+`
+  at the cap; the Failures column tooltip explains it.
+
 ## 0.6.3 — 2026-12-23
 
 Result column and routing detail cleanup from live feedback —

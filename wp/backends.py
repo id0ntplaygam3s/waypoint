@@ -162,6 +162,12 @@ class Prober:
         self.interval = interval
         self.timeout = timeout
         self.strikes = strikes
+        # a dead box is re-probed every interval, so an outage of hours would
+        # otherwise stack up five-figure "consecutive failures" that mean
+        # nothing (routing only compares against strikes, downtime length is
+        # the events log's job). Cap the counter; always above strikes so the
+        # offline threshold can never be masked by the cap.
+        self.fail_cap = max(99, strikes + 1)
         # adaptive pace: quiet (idle + healthy) backends are polled at
         # idle_interval instead of interval; 0 (or <= interval) disables it
         self.idle_interval = idle_interval
@@ -281,7 +287,7 @@ class Prober:
             self._set_state(st, new)
         except Exception as e:  # noqa: BLE001 - any probe failure counts
             st.last_latency_ms = round((time.time() - t0) * 1000, 1)
-            st.failures += 1
+            st.failures = min(st.failures + 1, self.fail_cap)
             st.last_error = f"{type(e).__name__}: {e}"[:200]
             if st.failures >= self.strikes:
                 self._set_state(st, State.OFFLINE)
@@ -411,7 +417,7 @@ class Prober:
         else:
             # server-side error (500 etc): counts as a strike; the probe
             # (which resets failures on success) will confirm or clear it
-            st.failures += 1
+            st.failures = min(st.failures + 1, self.fail_cap)
             if st.failures >= self.strikes:
                 self._set_state(st, State.OFFLINE)
 
