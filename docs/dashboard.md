@@ -68,8 +68,12 @@ exposed one. To require the password:
 
    ```bash
    python -m wp.passwd
-   # type the password, press Ctrl-D; prints: pbkdf2$...
+   # two hidden prompts: type the password, then repeat it;
+   # prints: pbkdf2$...
    ```
+
+   (Inside the image instead of a checkout:
+   `docker compose run --rm waypoint python -m wp.passwd`.)
 
 2. Put the printed string in `config/config.json` as
    `settings.admin_password_hash` and set `login_required: true` (or
