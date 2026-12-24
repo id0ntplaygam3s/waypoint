@@ -153,6 +153,9 @@ def predict_output_len(out_preds: list[float], body: dict, default: float) -> fl
     max_tokens outright, so one client asking for 32768 tokens made every
     ETA ~32768/decode_tps (~5 minutes) while real responses ran ~200
     tokens.
+
+    The caller picks the inputs: the fleet median, or a sticky session's
+    own backend estimate - see fleet_out_pred (0.6.6).
     """
     learned = [m for m in out_preds if m and m > 0]
     est = median(learned) if learned else 0.0
@@ -165,6 +168,36 @@ def predict_output_len(out_preds: list[float], body: dict, default: float) -> fl
     if cap > 0 and math.isfinite(cap):
         return min(cap, est) if est > 0 else cap
     return est if est > 0 else default
+
+
+def fleet_out_pred(learner: Learner, states: dict[str, BackendState],
+                   sticky: str, body: dict, default: float) -> float:
+    """Predicted TOTAL generated length for ETA scoring: sticky-aware (0.6.6).
+
+    A session that resolved to a sticky backend is priced on THAT backend's
+    learned length estimate: it is the box that will actually generate this
+    conversation's next reply, so its window mirrors the traffic sticky
+    sessions receive, and it self-corrects as completions flow in. The fleet
+    MEDIAN across backends (0.5.0 workstream B) stays the fallback -
+    non-sticky requests, and a sticky box with no length evidence yet, behave
+    exactly as before.
+
+    Why: the fleet median only reflects boxes that are RECEIVING traffic
+    right now. Under a skewed mix (one busy box; quiet boxes whose windows
+    are stale from an earlier regime) the median prices long-form generations
+    at the quiet boxes' short median - live observation (Dec 2026): fleet
+    median 256 tokens while the busy box's own median was 876, and the ETA
+    ratio ran 2.4-3.2 on traffic generating 1200-10000 tokens. The sticky
+    box's estimate tracks the traffic its sessions actually get - which is
+    the traffic this request will get too.
+    """
+    preds = [learner.gen_len_estimate(st.id, fallback=default)
+             for st in states.values()]
+    if sticky:
+        est = learner.gen_len_estimate(sticky, fallback=default)
+        if est > 0:
+            preds = [est]
+    return predict_output_len(preds, body, default)
 
 
 def _sse_line_info(line: str) -> tuple[bool, bool, dict | None]:
@@ -510,13 +543,10 @@ class Proxy:
         # decode_tps which learns the all-generated rate. The visible-only
         # out_tokens_mean stays a display/client-expectation figure. Per
         # backend the prediction is the robust recency-aware window median
-        # (0.5.0 workstream B), aggregated by median across backends below.
-        out_preds = [self.learner.gen_len_estimate(
-                         st.id,
-                         fallback=self.config.settings.output_len_default)
-                     for st in self.states.values()]
-        out_pred = predict_output_len(out_preds, body,
-                                      self.config.settings.output_len_default)
+        # (0.5.0 workstream B); aggregation is sticky-aware (0.6.6) - see
+        # fleet_out_pred.
+        out_pred = fleet_out_pred(self.learner, self.states, sticky, body,
+                                  self.config.settings.output_len_default)
 
         job = Job(rid=f"j_{uuid.uuid4().hex[:10]}", input_tokens=in_tokens,
                   output_pred=float(out_pred), needs_tools=bool(body.get("tools")),

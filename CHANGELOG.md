@@ -3,6 +3,52 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.6 — 2026-12-24
+
+ETA accuracy: sticky sessions price decode on their OWN backend's learned
+output length instead of the fleet median.
+
+- **Root cause.** `out_pred` was the MEDIAN across backends of each box's
+  learned generation-length estimate (the 0.5.0 design). The median only
+  reflects boxes receiving traffic RIGHT NOW: under a skewed mix (one busy
+  box, quiet boxes whose windows are stale from an earlier regime) the
+  fleet median prices long-form generations at the quiet boxes' short
+  median. Live observation (Dec 2026): fleet median 256 tokens while the
+  busy box's own median was 876; requests generating 1200-10000 tokens were
+  priced at ~256 tokens of decode and `eta_ratio` (service basis, trailing
+  300 s) ran 2.4-3.2. It could not self-correct: each window refills only
+  from its own box's completions.
+- **Fix.** When a session resolves to a sticky backend, decode is priced on
+  that backend's learned length estimate - the box that WILL generate the
+  reply, whose window tracks the traffic its sessions actually get, and
+  which self-corrects as completions flow in. Non-sticky requests, and a
+  sticky box with no length evidence yet, fall back to the fleet median
+  exactly as before. Counterfactual replay against the prod observation
+  ring at ship time (n=200, per-row reconstruction of the learned estimate
+  at each decision): median `eta_ratio` 2.33 -> 0.95, p75 5.25 -> 2.57;
+  the long-output buckets (the complaint) fell 7.42 -> 3.18 and
+  11.35 -> 4.92, and mean / p75 / p90 absolute error all improved.
+  Trade-off, measured: short turns (<600 tokens, 40% of traffic - all of
+  them short turns INSIDE long warm sessions, not short sessions) price
+  higher than before (0.51 -> 0.31 ratio). That is inherent to ANY single
+  point estimate on heavy-tailed output: the median is the optimal point
+  estimate for the median-ratio KPI, and per-session length learning was
+  ruled out by the data (mixed sessions settle on the same median scale).
+- **Invariants kept.** `br.prefill` stays FULL undiscounted (the 0.4.3
+  watchdog deadline); cache discount, stickiness TTL and alias semantics
+  untouched. `decode_tps` calibration verified clean against measured
+  rates (p10 289 / median 325 / p90 369 vs learned 325) - no change.
+  Queueing is out of scope for this KPI by design: the ring's `eta_s`
+  excludes queue wait (router dispatch handle), matching `actual_s`
+  (service-vs-service); waits surface in the queue KPI.
+- **Follow-ups (deliberately not here).** A staleness filter for the fleet
+  fallback (a NEW session's first request still prices on the fleet median
+  under a skewed mix until stickiness binds). Per-session length learning
+  was investigated and ruled out: the short turns it would rescue are
+  short turns INSIDE long sessions, whose session medians land on the same
+  scale as the backend's. Watch the short-bucket ratio under load; if
+  <600-token traffic comes to dominate the mix, revisit the estimator.
+
 ## 0.6.5 — 2026-12-24
 
 ETA calibration: the learned prefill rate no longer absorbs the fixed
