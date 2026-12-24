@@ -83,9 +83,9 @@ or secrets are included.
 
 ## Admin API
 
-All under `/admin/api/`. When `login_required` is false these are open to
-anyone who can reach the host; when true, every mutation needs the session
-cookie and `x-csrf-token`.
+All under `/admin/api/{sub}` (the catch-all admin route). When
+`login_required` is false these are open to anyone who can reach the host;
+when true, every mutation needs the session cookie and `x-csrf-token`.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
