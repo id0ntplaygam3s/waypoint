@@ -66,6 +66,40 @@ async def test_strikes_then_offline(fake_launcher, probe_client):
         await p.stop()
 
 
+async def test_failure_counter_capped(fake_launcher, probe_client):
+    """A dead box is re-probed every interval, so the consecutive-failure
+    counter must stop at the cap instead of stacking up five figures during
+    a long outage (routing only compares against strikes anyway) — and a
+    success must still reset it to 0."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    p = Prober({"b": st}, interval=0.05, timeout=0.5, strikes=2)
+    assert p.fail_cap == 99
+    # the cap can never mask the offline threshold, however high strikes go
+    assert Prober({}, strikes=200).fail_cap == 201
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await h.lever(probe_client, offline=True)      # health -> 503
+        st.failures = p.fail_cap - 1                   # seed AFTER the flip:
+        # a healthy probe in between would reset the counter to 0
+        assert await _wait_until(lambda: st.failures >= p.fail_cap)
+        await asyncio.sleep(0.3)                       # ~6 more probe cycles
+        assert st.failures == p.fail_cap               # stops at the cap
+        assert st.state == State.OFFLINE
+    finally:
+        await p.stop()
+
+
+def test_passive_failure_counter_capped():
+    """The proxy's server-error path increments too — same cap."""
+    st = mk_state("b", base_url="http://x/v1")
+    p = Prober({"b": st}, interval=1, strikes=2)
+    st.failures = p.fail_cap
+    p.note_request_failure("b", "HTTP 500 from engine")
+    assert st.failures == p.fail_cap
+
+
 async def test_dead_machine_detected_within_2s(fake_launcher, probe_client):
     """Approved rule: a machine that accepts connections but never answers
     (black hole) must be marked offline in <= 2 s with production-shaped
