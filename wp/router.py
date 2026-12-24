@@ -117,6 +117,7 @@ class Router:
     def __init__(self, config: Config, states: dict[str, BackendState], learner: Learner,
                  *, aging_tau_s: float = 30.0, cache_hit_factor: float = 0.15,
                  max_queue_wait_s: float = 120.0, divert_wait_s: float = 20.0,
+                 divert_slop: float = 0.25,
                  queue_deadline_margin: float = 1.4, queue_ceiling_s: float = 0.0,
                  queue_stall_limit_s: float = 0.0, queue_poll_tick_s: float = 5.0):
         self.config = config
@@ -148,6 +149,11 @@ class Router:
         # anti-stall escape: after waiting this long behind a full best
         # machine, take the best machine that actually has a free slot now
         self.divert_wait_s = divert_wait_s
+        # young-job early escape: a free machine up to this fraction slower
+        # (total ETA) than the full machine's projected wait still wins the
+        # job immediately, instead of making the job age into the divert
+        # timer while other machines idle
+        self.divert_slop = divert_slop
         self.waiting: list[Job] = []
         self._lock = asyncio.Lock()
         self.decisions: list[dict] = []        # recent routing reasons for dashboard
@@ -630,18 +636,30 @@ class Router:
                     if self._full(st):
                         # Best-ETA backend is full - by its own in-flight
                         # count or by the engine's busy report (direct
-                        # traffic counts the same). A young job keeps its
-                        # place (the queue residue is honestly priced into
-                        # its ETA). An old one escapes to the best backend
-                        # that actually has a free slot NOW: without this,
-                        # a machine stuck on an overrun job keeps winning
-                        # the sort with a near-zero residue while other
-                        # machines idle and the queue runs to its cap.
-                        if job.age_s < self.divert_wait_s:
-                            continue
+                        # traffic counts the same). An old job escapes to
+                        # the best backend that actually has a free slot
+                        # NOW: without this, a machine stuck on an overrun
+                        # job keeps winning the sort with a near-zero
+                        # residue while other machines idle and the queue
+                        # runs to its cap.
+                        # A young job keeps its place (the queue residue is
+                        # honestly priced into its ETA) - unless a free
+                        # machine can run it within divert_slop of the full
+                        # machine's projected wait. N concurrent agents all
+                        # price the same fast box lowest and pile onto its
+                        # single slot, so without the early escape every
+                        # waiter sits the full divert_wait_s before the
+                        # first one moves: TTFT collapses under a burst
+                        # while other machines idle. The slop keeps the
+                        # escape honest - it fires only when the idle
+                        # machine is clearly competitive, never for a
+                        # marginally slower one.
                         alt = self._best_free_slot(job)
                         if alt is None:
                             continue    # nothing free anywhere; keep waiting
+                        if (job.age_s < self.divert_wait_s
+                                and alt.total > br.total * (1.0 + self.divert_slop)):
+                            continue    # free machines clearly worse; hold place
                         br = alt
                         st = self.states[br.backend_id]
                     # dispatch

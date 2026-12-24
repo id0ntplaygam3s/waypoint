@@ -136,6 +136,8 @@ class App:
         self._sync_backends()
         self.router = Router(config, self.states, self.learner,
                              max_queue_wait_s=config.settings.queue_max_wait_s,
+                             divert_wait_s=config.settings.divert_wait_s,
+                             divert_slop=config.settings.divert_slop,
                              queue_deadline_margin=config.settings.queue_deadline_margin,
                              queue_ceiling_s=config.settings.queue_ceiling_s,
                              queue_stall_limit_s=config.settings.queue_stall_limit_s)

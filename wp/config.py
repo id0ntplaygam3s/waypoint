@@ -306,6 +306,13 @@ class Settings:
     queue_deadline_margin: float = 1.4                     # x observed p90 lifetime = queue deadline
     queue_ceiling_s: float = 0.0                           # hard bound on the deadline; 0 = derive freely
     queue_stall_limit_s: float = 0.0                       # shed waiters after this much fleet silence; 0 = derive (2x p90, min 90 s)
+    # Anti-stall divert: a queued job behind a full best machine escapes to
+    # a machine with a free slot NOW after this long. Younger jobs escape
+    # earlier too when a free machine is within divert_slop of the full
+    # machine's projected wait; 0 = every job escapes as soon as any
+    # machine is free. See docs/concepts.md.
+    divert_wait_s: float = 20.0
+    divert_slop: float = 0.25                            # a free box up to this fraction slower (total ETA) still wins a young job
     stickiness_ttl_s: float = 900.0
     output_len_default: int = 400                          # guess before learning
     request_timeout_s: float = 600.0
