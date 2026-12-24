@@ -80,9 +80,13 @@ def test_implausible_prefill_sample_is_discarded(tmp_path):
     l.record_request("b", prompt_tokens=1000, output_tokens=10,
                      prefill_s=0.5, decode_s=0.1)       # = 2000 tok/s
     assert l.get("b").prefill_tps == pytest.approx(2000.0)
-    # and later observations still move the estimate
-    l.record_request("b", prompt_tokens=500, output_tokens=10,
-                     prefill_s=0.5, decode_s=0.1)       # = 1000 tok/s
+    # and later observations still move the estimate - the follow-up must
+    # be WORK-band evidence to teach the rate (0.6.5): 800 work over a 0.5 s
+    # window is 80% predicted work share (> 0.75), face 1600 tok/s pulls the
+    # EWMA down toward it. (A 500-token/0.5 s sample would sit exactly on
+    # the 0.5 floor-share boundary and teach nothing by design.)
+    l.record_request("b", prompt_tokens=800, output_tokens=10,
+                     prefill_s=0.5, decode_s=0.1)       # work share 0.8
     assert 1000.0 < l.get("b").prefill_tps < 2000.0, "EWMA not converging toward observation"
     assert l.get("b").n_samples == 3
 
@@ -575,31 +579,49 @@ def test_prefill_rate_learns_from_uncached_tokens_only(tmp_path):
     started the cancel storm. Now the work is prompt-cached exactly, and a
     tiny uncached remainder measures cache-lookup speed rather than
     processing, so it is skipped - without consuming the first-observation
-    slot (the per-metric counter pattern)."""
+    slot (the per-metric counter pattern).
+
+    0.6.5 semantics: rate teaching happens in the WORK band only (predicted
+    work share > 0.75 - a window that is mostly prefill WORK). Floor-
+    dominated windows no longer drag the rate down: they teach
+    prefill_floor_s instead (the floor-band step at the end of this test).
+    The uncached-only discipline is unchanged inside the work band."""
     l = Learner(str(tmp_path / "db.sqlite"))
     # cold, unreported: the full prompt is the work (old behaviour kept)
     l.record_request("b", prompt_tokens=400, output_tokens=32,
                      prefill_s=0.2, decode_s=0.32)          # 2000 tok/s
     assert l.get("b").prefill_tps == pytest.approx(2000.0)
-    # 30% cached - inside the old guard's blind spot: the rate comes from
-    # the 280 uncached tokens, not the full prompt
-    l.record_request("b", prompt_tokens=400, output_tokens=32,
-                     prefill_s=0.4, decode_s=0.32, cached_tokens=120)
-    assert l.get("b").prefill_tps == pytest.approx(1740.0)  # 0.8*2000+0.2*700
-    # tiny uncached remainder (4 of 400): cache-lookup speed, not work ->
+    # work-dominated sample, 70% cached: the rate comes from the 2800
+    # UNCACHED tokens, not the full 4000. Predicted work share is
+    # (2800/2000)/1.6 = 0.875 > 0.75 -> WORK band, floor 0:
+    # rate = 2800/1.6 = 1750 -> 0.8*2000 + 0.2*1750 = 1950.
+    # (Full-prompt teaching would give 4000/1.6 = 2500 -> 2100.)
+    l.record_request("b", prompt_tokens=4000, output_tokens=32,
+                     prefill_s=1.6, decode_s=0.32, cached_tokens=1200)
+    assert l.get("b").prefill_tps == pytest.approx(1950.0)
+    assert l.get("b").prefill_floor_s == pytest.approx(0.0)  # no floor evidence
+    # tiny uncached remainder (4 of 4000): cache-lookup speed, not work ->
     # skipped, observation slot preserved
-    l.record_request("b", prompt_tokens=400, output_tokens=32,
-                     prefill_s=0.001, decode_s=0.32, cached_tokens=396)
-    assert l.get("b").prefill_tps == pytest.approx(1740.0)
+    l.record_request("b", prompt_tokens=4000, output_tokens=32,
+                     prefill_s=0.001, decode_s=0.32, cached_tokens=3996)
+    assert l.get("b").prefill_tps == pytest.approx(1950.0)
     assert l.get("b").n_prefill_obs == 2
     # cached > reported prompt (engine quirk): zero work -> skipped
     l.record_request("b", prompt_tokens=400, output_tokens=32,
                      prefill_s=0.001, decode_s=0.32, cached_tokens=450)
-    assert l.get("b").prefill_tps == pytest.approx(1740.0)
-    # the floor boundary: exactly MIN_PREFILL_SAMPLE_TOKENS uncached teaches
+    assert l.get("b").prefill_tps == pytest.approx(1950.0)
+    # the work floor boundary: exactly MIN_PREFILL_SAMPLE_TOKENS uncached is
+    # ELIGIBLE (not skipped) - but with rate 1950 a 0.4 s window is mostly
+    # NOT work (share (128/1950)/0.4 = 0.16 < 0.5), so 0.6.5 attributes it
+    # to the FLOOR: the unexplained 0.4 - 128/1950 s becomes floor evidence
+    # and the rate is left alone. (Pre-0.6.5 this sample dragged the rate to
+    # 0.8*1950 + 0.2*320 - exactly the contamination 0.6.5 removes.)
     l.record_request("b", prompt_tokens=400, output_tokens=32,
                      prefill_s=0.4, decode_s=0.32, cached_tokens=272)
-    assert l.get("b").prefill_tps == pytest.approx(1456.0)  # 0.8*1740+0.2*320
+    st = l.get("b")
+    assert st.prefill_tps == pytest.approx(1950.0)          # rate untouched
+    assert st.prefill_floor_s == pytest.approx(0.4 - 128 / 1950.0)
+    assert st.n_floor_obs == 1 and st.n_prefill_obs == 2    # per-metric slots
     l.close()
 
 
@@ -1277,3 +1299,197 @@ def test_overrun_bound_scales_with_token_ratio(tmp_path):
     # bound 176.5 (NOT 0): one gentle alpha step from 1500
     assert l.get("c").prefill_tps == pytest.approx(0.8 * 1500 + 0.2 * 600 / 3.4)
     l.close()
+
+# ---------- 0.6.5: residual attribution (floor vs work bands) ----------
+
+def test_attribution_bands_teach_the_right_belief(tmp_path):
+    """0.6.5 three-band attribution, one sample per band. State: rate 2000
+    (first observation), floor 0. The predicted work share s = (work/rate)
+    / window decides which belief a sample may inform:
+      s < 0.5    -> FLOOR evidence: residual (window - work_s) -> floor EWMA
+      0.5..0.75  -> ambiguous: teach NOTHING (pre-0.6.5 contaminated path)
+      s > 0.75   -> WORK evidence: rate <- EWMA(work / (window - floor))
+    Both boundaries are silent by design."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # rate 2048 and binary-exact windows/works keep every share below exact
+    # in floating point (work/2048 and /0.375, /0.5, /1.0 are dyadic)
+    l.record_request("b", prompt_tokens=1024, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32)      # first obs: 2048 tok/s
+    st = l.get("b")
+    # FLOOR band: work 256 -> work_s 0.125, window 0.375 -> s = 1/3 < 0.5.
+    # residual 0.25 teaches the floor; the rate is left ALONE.
+    l.record_request("b", prompt_tokens=256, output_tokens=32,
+                     prefill_s=0.375, decode_s=0.32)
+    assert st.prefill_floor_s == pytest.approx(0.25)
+    assert st.prefill_tps == pytest.approx(2048.0)
+    assert st.n_floor_obs == 1 and st.n_prefill_obs == 1
+    # boundaries are silent: s exactly 0.5 and exactly 0.75 teach nothing
+    # (s = 0.5: work_s 0.25 over a 0.5 window; s = 0.75: work_s 0.375)
+    l.record_request("b", prompt_tokens=512, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32)
+    l.record_request("b", prompt_tokens=768, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32)
+    assert st.prefill_tps == pytest.approx(2048.0)
+    assert st.prefill_floor_s == pytest.approx(0.25)
+    assert st.n_floor_obs == 1 and st.n_prefill_obs == 1
+    # AMBIGUOUS band: work 640 -> work_s 0.3125, window 0.5 -> s = 0.625:
+    # constrains neither parameter strongly enough - teach NOTHING.
+    l.record_request("b", prompt_tokens=640, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32)
+    assert st.prefill_tps == pytest.approx(2048.0)
+    assert st.prefill_floor_s == pytest.approx(0.25)
+    # WORK band: work 1792 -> work_s 0.875, window 1.0 -> s = 0.875 > 0.75.
+    # rate <- EWMA(2048, 1792 / (1.0 - 0.25)) - net of the learned floor.
+    l.record_request("b", prompt_tokens=1792, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)
+    assert st.prefill_tps == pytest.approx(0.8 * 2048.0 + 0.2 * (1792 / 0.75))
+    assert st.n_prefill_obs == 2 and st.n_floor_obs == 1   # per-metric slots
+    l.close()
+
+
+def test_contention_residual_teaches_nothing_and_frees_slots(tmp_path):
+    """A floor-band residual above MAX_PLAUSIBLE_FLOOR_S is contention, not
+    fixed cost: dropped, slots free (drop-don't-average discipline) - and
+    the next honest floor sample still lands."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.2, decode_s=0.32)      # first obs: 2000
+    # work 200 -> work_s 0.1; window 6.0 -> s = 0.017 < 0.5, but the
+    # residual 5.9 s is contention-sized (> MAX_PLAUSIBLE_FLOOR_S = 5)
+    l.record_request("b", prompt_tokens=200, output_tokens=32,
+                     prefill_s=6.0, decode_s=0.32)
+    st = l.get("b")
+    assert st.prefill_floor_s == 0.0 and st.n_floor_obs == 0
+    assert st.prefill_tps == pytest.approx(2000.0) and st.n_prefill_obs == 1
+    # an honest floor sample right after still lands (slots were free)
+    l.record_request("b", prompt_tokens=200, output_tokens=32,
+                     prefill_s=0.3, decode_s=0.32)      # residual 0.2
+    assert st.prefill_floor_s == pytest.approx(0.2)
+    assert st.n_floor_obs == 1
+    l.close()
+
+
+def test_learned_floor_filters_cache_lies(tmp_path):
+    """The learned floor doubles as the cache-lie filter: a work-band sample
+    whose window is SHORTER than the learned floor cannot contain the
+    claimed work (net_s <= 0) - contradictory evidence, teach nothing rather
+    than a spike. (Replay: with 10% engine-cache-lie traffic these silenced
+    samples are exactly what keeps the converged rate at 0.99x of truth.)"""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.2, decode_s=0.32)      # first obs: 2000
+    # floor-band sample teaches floor 0.3 (work_s 0.2, window 0.5, s = 0.4)
+    l.record_request("b", prompt_tokens=400, output_tokens=32,
+                     prefill_s=0.5, decode_s=0.32)
+    assert l.get("b").prefill_floor_s == pytest.approx(0.3)
+    # the lie: 2000 "uncached" tokens in a 0.25 s window. work_s 1.0 ->
+    # s = 4.0 > 0.75 (work band), but net = 0.25 - 0.3 < 0: the floor alone
+    # exceeds the window -> silence.
+    l.record_request("b", prompt_tokens=2000, output_tokens=32,
+                     prefill_s=0.25, decode_s=0.32)
+    st = l.get("b")
+    assert st.prefill_tps == pytest.approx(2000.0)      # rate untouched
+    assert st.prefill_floor_s == pytest.approx(0.3)    # floor untouched
+    assert st.n_prefill_obs == 1 and st.n_floor_obs == 1
+    l.close()
+
+
+def _replay(l, rng, n, sticky, f_true=0.25, r_true=6000.0):
+    """Drive the REAL learner with synthetic ground truth: window = floor +
+    work/rate + noise. `sticky` = fraction of sticky sessions. Sticky
+    sessions reuse most of a 2000-6000 token prompt (150-600 uncached);
+    fresh prompts are 2000-8000 with no cache."""
+    for _ in range(n):
+        if rng.random() < sticky:
+            prompt = rng.randint(2000, 6000)
+            work = rng.randint(150, 600)
+            cached = prompt - work
+        else:
+            prompt = rng.randint(2000, 8000)
+            work, cached = prompt, 0
+        t = f_true + work / r_true + rng.gauss(0, 0.004)
+        l.record_request("b", prompt_tokens=prompt, output_tokens=32,
+                         prefill_s=max(t, 0.002), decode_s=0.32,
+                         cached_tokens=cached)
+
+
+def test_mixed_traffic_converges_to_truth(tmp_path):
+    """0.6.5 acceptance (numerical replay of the real Learner): the
+    product's target workload - ~95% sticky sessions, ~5% fresh prompts -
+    must converge the (floor, rate) pair to truth (0.25 s / 6000 tok/s),
+    from a cold start AND escaping a contaminated low-rate start."""
+    import random
+    for name, seed_rate in [("cold", None), ("contaminated", 800.0)]:
+        l = Learner(str(tmp_path / f"{name}.sqlite"))
+        if seed_rate is not None:
+            st = l.get("b")                 # the pre-0.6.5 sticky-traffic
+            st.prefill_tps = seed_rate      # illusion, as live prod had it
+            st.n_prefill_obs = 1
+        _replay(l, random.Random(7), 400, 0.95)
+        st = l.get("b")
+        assert 0.8 * 6000.0 <= st.prefill_tps <= 1.2 * 6000.0, \
+            (name, st.prefill_tps)
+        assert 0.75 * 0.25 <= st.prefill_floor_s <= 1.25 * 0.25, \
+            (name, st.prefill_floor_s)
+        l.close()
+
+
+def test_pure_sticky_traffic_prices_sticky_accurately(tmp_path):
+    """Identifiability limit, pinned: from sticky samples ALONE the pair
+    (floor, rate) is not identifiable - only the curve f = t - w/r is - so
+    the rate may freeze wherever it started while the floor slides along
+    the curve. What MUST hold: sticky-session pricing (the dominant
+    traffic) stays accurate and nothing diverges."""
+    import random
+    l = Learner(str(tmp_path / "db.sqlite"))
+    st = l.get("b")
+    st.prefill_tps = 800.0                  # frozen-low start
+    st.n_prefill_obs = 1
+    _replay(l, random.Random(11), 300, 1.0)
+    # representative sticky session: 4000-token prompt, 8% uncached
+    work, rem = 320, 0.08
+    pred = st.prefill_floor_s + (4000 / st.prefill_tps) * rem
+    true = 0.25 + work / 6000.0
+    assert pred == pytest.approx(true, rel=0.15), (pred, true, st.prefill_tps)
+    l.close()
+
+
+def test_pure_fresh_traffic_keeps_floor_zero(tmp_path):
+    """The mirror limit: fresh-only traffic carries no floor evidence (every
+    window is mostly work) - the floor must stay exactly 0 and pricing stays
+    the pre-0.6.5 formula (rate mildly conservative: the window overhead is
+    charged to the rate, never to a phantom floor)."""
+    import random
+    l = Learner(str(tmp_path / "db.sqlite"))
+    _replay(l, random.Random(13), 200, 0.0)
+    st = l.get("b")
+    assert st.prefill_floor_s == 0.0 and st.n_floor_obs == 0
+    assert 0.6 * 6000.0 <= st.prefill_tps <= 1.0 * 6000.0, st.prefill_tps
+    l.close()
+
+
+def test_legacy_row_migrates_with_zero_floor(tmp_path):
+    """0.6.5 migration: a 0.6.4 database (no floor columns) opens cleanly -
+    the ALTERs add them defaulting to 0, the router's floor term vanishes
+    and pricing is exactly the pre-0.6.5 formula until floor evidence
+    lands. Existing learned values survive untouched; no legacy row is
+    rewritten (floor starts at 0, never guessed)."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    for _ in range(3):
+        l.record_request("b", prompt_tokens=1000, output_tokens=50,
+                         prefill_s=0.4, decode_s=1.0)
+    l.close()
+    # simulate the 0.6.4 schema: drop the two columns 0.6.5 appends last
+    raw = sqlite3.connect(p)
+    raw.execute("ALTER TABLE stats DROP COLUMN prefill_floor_s")
+    raw.execute("ALTER TABLE stats DROP COLUMN n_floor_obs")
+    raw.commit()
+    raw.close()
+    l2 = Learner(p)
+    st = l2.get("b")
+    assert st.prefill_floor_s == 0.0 and st.n_floor_obs == 0
+    assert st.n_samples == 3 and st.n_prefill_obs == 3
+    assert st.decode_tps == pytest.approx(50.0)
+    assert st.prefill_tps == pytest.approx(2500.0)      # 1000 tok / 0.4 s
+    l2.close()

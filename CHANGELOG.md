@@ -3,6 +3,52 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.5 — 2026-12-24
+
+ETA calibration: the learned prefill rate no longer absorbs the fixed
+per-request cost — prefill windows are attributed floor vs work, and the
+router re-adds the floor.
+
+- **Root cause.** `prefill_tps` was taught as `uncached_work / prefill_window`,
+  but the window also carries a fixed floor (scheduling, cache lookup, wake
+  residue, ~0.1–0.35 s). On cache-heavy traffic the floor dominates the
+  window, so every sample taught a rate far below the engine's real
+  throughput — the learned rate tracked the traffic mix, not the machine
+  (live: one box drifted 2637 → 9599 tok/s across a day without the
+  hardware changing). The contaminated rate then fed the router's sort and
+  the TTFT watchdog, skewing routing decisions.
+- **Three-band attribution in the learner.** Each prefill sample is keyed on
+  its predicted work share `s = (work / rate) / window`: `s < 0.5` is floor
+  evidence (residual = window − work teaches `prefill_floor_s`, the rate is
+  left alone); `s > 0.75` is work evidence (rate ← EWMA of `work /
+  (window − floor)`, net of the learned floor); the ambiguous middle
+  teaches nothing rather than contaminating either belief. Residuals above
+  a plausible fixed cost (5 s) are contention, not fixed cost: dropped,
+  slots free. A work sample whose window is shorter than the learned floor
+  cannot contain its claimed work (engine cache-lie) and is silenced.
+  First-observation seeding is unchanged; the 128-token and plausibility
+  gates are unchanged.
+- **Router pricing.** `prefill = prefill_floor + work / prefill_tps` stays
+  the FULL undiscounted prefill (the 0.4.3 watchdog invariant — the TTFT
+  deadline faces floor + work); the sticky cache discount now applies to
+  the WORK term only, since the engine pays the fixed cost on every
+  request. `prefill_floor = 0` (unlearned or legacy row) reproduces the
+  pre-0.6.5 formula exactly.
+- **Wake-split unit fix (proxy).** Both wake-split paths now price the
+  prefill side on the engine-reported prompt count (or the chars/4
+  estimate scaled by the learned token ratio) before subtracting
+  engine-scale `cached_tokens` — the old stream path subtracted it from
+  the raw estimate, underflowing the work to 0 whenever the tokenizer
+  ratio exceeded ~1 and folding the whole TTFT into `cold_load_s`. The
+  estimate also predicts the FULL prefill (floor + work) so the learned
+  floor no longer leaks into cold samples.
+- **Migration.** `prefill_floor_s` / `n_floor_obs` columns are appended
+  last and added via ALTER on open; legacy rows keep their learned values,
+  floor starts at 0 (never guessed). No routing decision changes on a
+  floor-free database.
+- Docs: concepts (ETA scoring + learning), glossary and the README front
+  door updated to match; docs version references aligned to 0.6.5.
+
 ## 0.6.4 — 2026-12-24
 
 Strike counter capped — a dead box no longer stacks up meaningless
