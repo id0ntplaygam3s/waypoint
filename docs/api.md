@@ -58,6 +58,7 @@ Headers and statuses you can rely on:
 | Backend that served the request | response header `x-waypoint-backend` |
 | Session stickiness | request header `x-waypoint-session` (any string; kept for `stickiness_ttl_s`) |
 | No backend serves the model | `503` `{"error": {"message": "no capable backend for model=...", "type": "server_error"}}` |
+| Request fits no backend's context window | `503`, same `no capable backend` message |
 | Fleet saturated past the queue deadline | `429` with `Retry-After` (retryable by design) |
 | Bad client key / bad body | `401` / `4xx` at the door |
 

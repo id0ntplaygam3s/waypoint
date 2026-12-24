@@ -3,6 +3,34 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.10 — 2026-12-24
+
+The context-window gate now covers every routing path: on a mixed fleet a
+request that cannot fit a backend's window never lands there - including
+through the `fast`/`best` aliases.
+
+- **Root cause.** The window check existed only in ETA scoring (`auto`),
+  compared the raw chars/4 prompt estimate, and only for the prompt. The
+  `fast`/`best` alias path filtered candidates on model/tools/vision
+  alone, so a request larger than a small box's window could be dispatched
+  to it; the estimate undercounts structured (JSON/tool) prompts; and the
+  client's `max_tokens` was not part of the fit check, so a prompt that
+  fit could still overflow mid-generation. Engines that context-shift
+  instead of erroring answer 200 with the oldest tokens silently dropped -
+  no error anywhere - so the only defense is routing.
+- **Fix.** One shared gate now covers ETA scoring and alias candidates:
+  the prompt estimate is scaled by the backend's learned `token_ratio`
+  (the same correction the prefill ETA uses), and an explicit client
+  `max_tokens`/`max_completion_tokens` below the window must fit alongside
+  the prompt. A cap at or above the window is ignored - generation stops
+  at the limit anyway - and uncapped generation is never gated: the
+  learned output prediction is a typical, not a bound. A request that
+  fits nowhere fails fast `503 no capable backend` instead of queueing
+  until it sheds.
+- **Unchanged.** A backend reporting no window is still never excluded
+  (pin `max_context` or let detection fill it), and stickiness still
+  cannot override the gate.
+
 ## 0.6.9 — 2026-12-24
 
 Hardware facts on the overview cards: VRAM, CPU and RAM, plus per-card
