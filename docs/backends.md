@@ -91,7 +91,7 @@ beats detection forever, until you remove it. Typical pins:
   different upstream ids:
 
   ```json
-  "serves": { "your-model": "your-model-q4_k_m" }
+  { "serves": { "your-model": "your-model-q4_k_m" } }
   ```
 
 - Seeds (`seed_decode_tps`, `seed_prefill_tps`, `seed_cold_load_s`): priors
