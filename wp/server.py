@@ -706,12 +706,19 @@ class App:
 
     async def _test_connection(self, request):
         """Admin-only "Test connection" for the backend add/edit dialog
-        (0.6.0): one GET of the engine's /health, short timeout, NO state
-        change - the prober keeps owning all routing-relevant state. Auth +
-        CSRF are enforced by the admin_api wrapper. An admin who can reach
-        this endpoint can already point the prober at any URL by adding a
-        backend, so this adds no new reach; the scheme check just keeps a
-        typo from burning the timeout on a non-HTTP URL."""
+        (0.6.0; key check 0.6.12): one GET of the engine's /health, then -
+        only if that answered - one GET of the engine's model list with the
+        configured key. /health stays open on keyed engines (the live fleet's
+        exact behavior), so reachability alone reported a box with a wrong
+        key as fine while every routed request got a 401. Short timeout, NO
+        state change - the prober keeps owning all routing-relevant state.
+        Auth + CSRF are enforced by the admin_api wrapper. An admin who can
+        reach this endpoint can already point the prober at any URL by
+        adding a backend, so this adds no new reach; the scheme check just
+        keeps a typo from burning the timeout on a non-HTTP URL. The key is
+        sent only to the engine's own base URL and httpx does not follow
+        redirects, so a hostile redirect cannot leak it elsewhere (same
+        reasoning as discovery)."""
         data = _as_obj(await request.json())
         base_url = data.get("base_url")
         if not isinstance(base_url, str) or not base_url.strip():
@@ -733,6 +740,23 @@ class App:
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return JSONResponse({"error": "base_url must be an http(s) URL"},
                                 status_code=400)
+        # key resolution: a typed key wins (test a new key before saving);
+        # a blank field means "keep existing", so fall back to the stored
+        # backend's key (direct or via its env var) when the caller names
+        # one. No key at all -> probe unauthenticated on purpose: an open
+        # engine must pass, a keyed one must flag.
+        key = ""
+        typed = data.get("api_key")
+        if isinstance(typed, str) and typed.strip():
+            key = typed.strip()
+        else:
+            bid = data.get("backend_id")
+            if isinstance(bid, str) and bid:
+                stored = self.config.backend(bid)
+                if stored:
+                    key = stored.resolved_key()
+        skipped = {"checked": False, "ok": None, "key_sent": bool(key),
+                   "status_code": None, "detail": "skipped"}
         t0 = time.time()
         try:
             # trust_env=False: LAN-direct like every other outbound client
@@ -740,16 +764,48 @@ class App:
             async with httpx.AsyncClient(timeout=3.0, follow_redirects=False,
                                          trust_env=False) as client:
                 resp = await client.get(url)
-            return JSONResponse({"ok": resp.is_success,
-                                 "status_code": resp.status_code,
-                                 "latency_ms": round((time.time() - t0) * 1000),
-                                 "detail": f"HTTP {resp.status_code}"})
+                out = {"ok": resp.is_success,
+                       "status_code": resp.status_code,
+                       "latency_ms": round((time.time() - t0) * 1000),
+                       "detail": f"HTTP {resp.status_code}",
+                       "auth": dict(skipped)}
+                if not resp.is_success:
+                    return JSONResponse(out)
+                # key check: the same endpoint discovery trusts (OpenAI
+                # standard /v1/models), same Bearer header. 401/403 = the
+                # key is rejected; anything else (404, mid-load 503, junk
+                # body) is inconclusive, not a failure.
+                headers = {"Authorization": f"Bearer {key}"} if key else {}
+                try:
+                    m = await client.get(
+                        base_url.strip().rstrip("/") + "/models",
+                        headers=headers)
+                except (httpx.HTTPError, OSError):
+                    # health already answered; a blip on the second probe
+                    # is inconclusive, not "unreachable"
+                    out["auth"] = {"checked": True, "ok": None,
+                                   "key_sent": bool(key),
+                                   "status_code": None,
+                                   "detail": "probe failed"}
+                    return JSONResponse(out)
+                if m.is_success:
+                    a_ok = True
+                elif m.status_code in (401, 403):
+                    a_ok = False
+                else:
+                    a_ok = None
+                out["auth"] = {"checked": True, "ok": a_ok,
+                               "key_sent": bool(key),
+                               "status_code": m.status_code,
+                               "detail": f"HTTP {m.status_code}"}
+                return JSONResponse(out)
         except (httpx.HTTPError, OSError, httpx.InvalidURL) as e:
             # InvalidURL is a ValueError subclass, not HTTPError: a typo'd
             # port in the form field must answer ok=false, never a 500
             return JSONResponse({"ok": False, "status_code": None,
                                  "latency_ms": round((time.time() - t0) * 1000),
-                                 "detail": f"{type(e).__name__}: {e}"})
+                                 "detail": f"{type(e).__name__}: {e}",
+                                 "auth": dict(skipped)})
 
     async def dashboard(self, _request):
         idx = os.path.join(DASHBOARD_DIR, "index.html")

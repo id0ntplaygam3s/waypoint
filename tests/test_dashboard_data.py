@@ -293,6 +293,10 @@ async def test_test_connection_endpoint(fake_launcher, waypoint_launcher,
         body = r.json()
         assert body["ok"] is True and body["status_code"] == 200
         assert body["latency_ms"] >= 0
+        # open engine: the key check runs, passes unauthenticated, no alarm
+        auth = body["auth"]
+        assert auth["checked"] is True and auth["ok"] is True
+        assert auth["key_sent"] is False and auth["status_code"] == 200
         # unreachable port: clean ok=false, not a 500
         r = await c.post("/admin/api/test-connection",
                          json={"base_url": "http://127.0.0.1:1/v1"},
@@ -309,6 +313,98 @@ async def test_test_connection_endpoint(fake_launcher, waypoint_launcher,
         # the probe changed NO routing state
         v = (await c.get("/_view")).json()
         assert v["backend_list"][0]["id"] == "a"
+
+
+async def test_test_connection_flags_a_rejected_api_key(
+        fake_launcher, waypoint_launcher, tmp_path, monkeypatch):
+    """0.6.12: /health stays open on keyed engines (the live fleet's exact
+    behavior - the fake reproduces it), so reachability alone reported a box
+    with a wrong key as fine while every routed request got a 401. The test
+    must probe the engine's model list with the configured key and flag
+    rejection instead of going green."""
+    a = fake_launcher(api_key="right-key")
+    base_url = a.base_url + "/v1"
+    cfg = make_config([H("a", a, 100)], login_required=True)
+    cfg.backends[0].api_key = "right-key"     # stored-key fallback target
+    base, _ = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        hdrs = {"X-CSRF-Token": r.json()["csrf"]}
+
+        async def test(**extra):
+            r = await c.post("/admin/api/test-connection",
+                             json={"base_url": base_url, **extra}, headers=hdrs)
+            assert r.status_code == 200
+            return r.json()
+
+        # no key anywhere: reachable, but the engine rejects the metadata
+        # call -> flagged, not green
+        body = await test()
+        assert body["ok"] is True and body["status_code"] == 200
+        assert body["auth"]["checked"] is True
+        assert body["auth"]["ok"] is False
+        assert body["auth"]["key_sent"] is False
+        assert body["auth"]["status_code"] == 401
+
+        # wrong key typed into the dialog: rejected the same way
+        body = await test(api_key="wrong-key")
+        assert body["auth"]["ok"] is False
+        assert body["auth"]["key_sent"] is True
+        assert body["auth"]["status_code"] == 401
+
+        # correct key typed in: accepted
+        typed_ok = await test(api_key="right-key")
+        assert typed_ok["auth"]["ok"] is True
+        assert typed_ok["auth"]["status_code"] == 200
+
+        # blank key + backend_id: the stored key is resolved server-side
+        body = await test(backend_id="a")
+        assert body["auth"]["ok"] is True and body["auth"]["key_sent"] is True
+
+        # stored key via env var: resolved through os.environ
+        cfg.backends[0].api_key = ""
+        cfg.backends[0].api_key_env = "WP_KEY_UNDER_TEST"
+        monkeypatch.setenv("WP_KEY_UNDER_TEST", "right-key")
+        body = await test(backend_id="a")
+        assert body["auth"]["ok"] is True and body["auth"]["key_sent"] is True
+
+        # a typed key wins over a (wrong) stored one
+        cfg.backends[0].api_key = "wrong-stored"
+        body = await test(backend_id="a", api_key="right-key")
+        assert body["auth"]["ok"] is True
+
+        # the key itself never appears in any response
+        for probe in (typed_ok, body):
+            assert "right-key" not in json.dumps(probe)
+
+        # unreachable: no auth claim is made
+        r = await c.post("/admin/api/test-connection",
+                         json={"base_url": "http://127.0.0.1:1/v1"},
+                         headers=hdrs)
+        body = r.json()
+        assert body["ok"] is False
+        assert body["auth"]["checked"] is False
+        assert body["auth"]["ok"] is None
+
+        # no routing state changed
+        v = (await c.get("/_view")).json()
+        assert v["backend_list"][0]["id"] == "a"
+
+
+async def test_served_dashboard_pins_the_key_check(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """0.6.12: the rejected-key rendering is client-side, so pin the shipped
+    artifact: the HTML served at / carries the amber rejected-key branch."""
+    box = fake_launcher()
+    cfg = make_config([H("a", box, 100)])
+    base, _ = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.get("/")
+        assert r.status_code == 200
+        assert "API key rejected" in r.text
+
 
 async def test_admin_slice_and_test_connection_reject_logged_out(
         fake_launcher, waypoint_launcher, tmp_path):

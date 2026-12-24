@@ -98,6 +98,18 @@ when true, every mutation needs the session cookie and `x-csrf-token`.
 | `/admin/api/backends/{id}` | PATCH / DELETE | Edit pins or fields / remove |
 | `/admin/api/settings` | PATCH | Whitelisted live keys only: `default_model`, `best_order`, `shadow_strategies` |
 | `/admin/api/password` | POST | Change the admin password hash |
+| `/admin/api/test-connection` | POST | Validate a base URL from the dialog - reachability plus an API-key check |
+
+Test connection takes `{"base_url": "...", "health_url"?: "...", "api_key"?: "...", "backend_id"?: "..."}`
+and answers `{"ok": ..., "status_code": ..., "latency_ms": ..., "detail": ..., "auth": {...}}`.
+`ok`/`status_code` describe the health probe; `auth` is an additive block
+(`checked`, `ok`, `key_sent`, `status_code`, `detail`) from a follow-up GET
+of `{base_url}/models` with the resolved key - a typed `api_key` wins, else
+the stored backend named by `backend_id` (direct key or its `api_key_env`).
+`/health` stays open on keyed engines, so `auth.ok=false` (a 401/403) is the
+only way to learn the key is rejected; any other non-2xx leaves
+`auth.ok=null` (inconclusive), and the key itself never appears in the
+response. Routing state is never touched.
 
 Add a backend:
 
