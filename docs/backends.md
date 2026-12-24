@@ -30,6 +30,42 @@ Detected values live in the state database, never in `config.json`. An
 engine without any metadata API still works - leave the fields pinned in the
 config (see the third example in `config.example.json`).
 
+## What engines must provide
+
+1. **An OpenAI-compatible `/v1` endpoint** (chat completions, streaming).
+2. **A non-waking `GET /health`** returning JSON. All fields optional -
+   whatever the engine reports fills its auto fields (manual config values
+   always win); anything missing falls back to config or the built-in
+   default:
+
+| field | type | meaning |
+| --- | --- | --- |
+| `loading` | bool | model is loading right now |
+| `loaded` | bool | model is in memory (warm) |
+| `model` | string | model id currently loaded |
+| `max_context` | int | context window (tokens) |
+| `images` | bool | accepts image input (vision) |
+| `idle_unload_s` (or `idle_unload`) | number | seconds of idle before unloading |
+| `unload_after_s` + `load_time_s` | numbers | alternative: idle-unload window inferred as `unload_after_s - load_time_s` |
+
+An engine without `/health` still works - pin its state fields in the
+config and Waypoint probes liveness only (no cold-load awareness). If
+`/health` reports neither `loaded` nor `loading`, Waypoint treats the
+engine as loaded (it keeps the model resident by default). An engine that
+answers HTTP 503 while loading (stock llama.cpp replies
+`{"error":{"message":"Loading model"}}`) counts as a failed probe, so a
+mid-load box simply stops receiving routing until the load finishes.
+
+Verified empirically against stock llama.cpp `llama-server` b13595 (2026-12):
+streaming and non-streaming completions relay correctly; `/health` is
+non-waking and timer-neutral; with `--api-key`, `/health` stays auth-exempt
+while `/v1/*` needs the Bearer key; `/props` and `/v1/models` are
+non-waking while the model sleeps and answer 503 mid-load (discovery skips
+non-200 cycles silently). llama.cpp's `--sleep-idle-seconds` wakes are NOT
+predictable (health looks identical while asleep) - leave idle sleep off
+for accurate cold-load routing. vLLM, TGI and Ollama's OpenAI shim are
+untested; anything exposing the two requirements above should work.
+
 ## Probes and health
 
 - `/health` on the engine host is probed without waking the model
