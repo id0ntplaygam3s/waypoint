@@ -3,6 +3,32 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.7 — 2026-12-24
+
+Load-aware divert: a saturated fast machine no longer serialises a
+concurrent burst while slower machines idle.
+
+- **Root cause.** Routing is greedy min-ETA, so N concurrent agents all
+  price the same fast box lowest; with `slots=1` that box serialises the
+  pile. The escape for a queued job only fired after `divert_wait_s`
+  (20 s, then hardcoded - not a Settings field), and the running job is
+  priced near its predicted finish, so the saturated box kept winning the
+  sort the whole time. Live observation (Dec 2026): 4 concurrent agents
+  put ~81% of requests on the one fast box; TTFT ran 12-22 s against a
+  ~2.2 s baseline and 27 client jobs died at their 30 s deadline.
+- **Fix.** When the best machine for a queued job is full, the dispatch
+  pass now also checks the best machine with a free slot NOW: a young job
+  escapes there immediately when its projected total is within
+  `divert_slop` (new, default 0.25) of the full machine's projected wait
+  - clearly competitive, never marginally slower. `divert_wait_s` (now a
+  Settings field, default unchanged at 20 s) stays the backstop: with no
+  competitive free machine the job keeps its place, and once the timer
+  passes it takes whatever is free.
+- **Invariants kept.** The adaptive deadline, the shed path (429 +
+  `Retry-After`) and stickiness are untouched; `divert_wait_s = 0` still
+  means "escape as soon as any machine is free". Both knobs are now
+  settable in `config.json` without a code change.
+
 ## 0.6.6 — 2026-12-24
 
 ETA accuracy: sticky sessions price decode on their OWN backend's learned
