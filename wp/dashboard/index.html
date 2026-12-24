@@ -92,6 +92,9 @@
   a[data-tip], button[data-tip] { cursor: pointer; }
   section.tab { display: none; }
   section.tab.active { display: block; }
+  /* the hidden attribute must beat author display rules: buttons below set
+     display:block, which would otherwise win over the UA's [hidden] rule */
+  [hidden] { display: none !important; }
   h2 { font-size: 16px; font-weight: 600; margin: 26px 0 12px; }
   h2:first-child { margin-top: 2px; }
   .hint { font-size: 12px; color: var(--muted); font-weight: 400; }
@@ -200,11 +203,13 @@
   .dline { font-size: 12.5px; color: var(--muted); }
   .altrow { padding: 5px 0; font-size: 13.5px; border-bottom: 1px solid var(--border); }
   .altrow:last-child { border-bottom: none; }
-  #showallbtn { display: block; width: 100%; margin-top: 14px; padding: 9px;
+  /* full-width accent button under a table: "show all" on the routing tab,
+     "show more" / "show all events" on the overview */
+  #showallbtn, .widebtn { display: block; width: 100%; margin-top: 14px; padding: 9px;
            background: none; border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
            color: var(--accent); border-radius: var(--radius); font-size: 13.5px;
            cursor: pointer; }
-  #showallbtn:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  #showallbtn:hover, .widebtn:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 
   /* ---- buttons & inputs -------------------------------------------------- */
   button { background: var(--raised); color: var(--text); border: 1px solid var(--border2);
@@ -363,13 +368,30 @@
     <div class="kpis" id="kpis"><div class="empty">Loading…</div></div>
     <h2>Backends</h2>
     <div class="cards" id="cards"></div>
+    <h2>Routing</h2>
+    <div class="tablewrap" id="ov-routing-wrap">
+      <table>
+        <thead><tr>
+          <th data-tip="When the request reached the router. Hover a row for the exact timestamp.">When</th>
+          <th>Backend</th>
+          <th class="num" data-tip="How long the request sat in Waypoint's queue before a backend was picked — 0 means a backend was ready immediately.">Waited in queue</th>
+          <th class="num" data-tip="The end-to-end time Waypoint predicted at decision time: queue wait + cold load + prefill + generation.">Predicted run</th>
+          <th class="num" data-tip="Measured end-to-end: dispatch to last token. '—' while the request is still running.">Actual run</th>
+          <th>Model</th>
+          <th data-tip="How the request ended. An amber chip is a prediction miss: '▼ 12% faster than ETA' / '▲ 12% slower than ETA' compares the Actual run against the decision-time prediction ('Predicted run') — shown when the gap exceeds 20%. Hover a chip for the exact numbers.">Result</th>
+        </tr></thead>
+        <tbody id="ov-routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <button id="ov-routing-more" class="widebtn" hidden aria-label="Show more routing entries in the Routing tab">Show more</button>
     <h2>Recent events</h2>
-    <div class="tablewrap tall" id="events-wrap">
+    <div class="tablewrap" id="events-wrap">
       <table>
         <thead><tr><th>When</th><th>Backend</th><th data-tip="Operational events as they happen: backend state changes (sleep/wake, offline/online, enable/disable) plus config and stats changes.">Event</th></tr></thead>
         <tbody id="events-body"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
+    <button id="events-more" class="widebtn" hidden></button>
   </section>
 
   <!-- ============ Routing ============ -->
@@ -547,6 +569,11 @@ let activeTab = "overview";
 // routing tab UI state (survives refresh by design)
 const routing = { backend: "all", model: "all", outcome: "all", q: "",
                   sortKey: "ts", sortDir: -1, showAll: false, selRid: null };
+
+// overview panel UI state
+let eventsExpanded = false;      // recent-events box: collapsed to a teaser
+const EVENTS_COLLAPSED = 4;      // rows shown while collapsed
+const OV_ROUTING_ROWS = 5;       // decision rows shown in the overview box
 
 // ---------- formatting ----------
 
@@ -1038,6 +1065,7 @@ function renderOverview(keepScroll) {
   if (!view) return;
   renderKpis();
   renderCards(keepScroll);
+  renderOverviewRouting();
   renderEvents(keepScroll);
 }
 
@@ -1153,6 +1181,25 @@ function renderCards(keepScroll) {
   }).join("");
 }
 
+// the overview's Routing box: the newest decision rows in the routing tab's
+// shape. Deliberately inert - no sorting, no filters, no row clicks, no
+// expansion; "Show more" hands over to the routing tab for the full list.
+function renderOverviewRouting() {
+  const rows = decisionRows().sort((a, b) => b.ts - a.ts);
+  const shown = rows.slice(0, OV_ROUTING_ROWS);
+  $("ov-routing-body").innerHTML = shown.length ? shown.map(r => `<tr>
+      <td class="mono muted" data-tip="${esc(absTime(r.ts))}">${esc(ago(r.ts))}</td>
+      <td class="mono">${r.backend ? esc(r.backend) : '<span class="muted">—</span>'}</td>
+      <td class="mono num">${esc(fmtS(r.waited))}</td>
+      <td class="mono num">${r.shed ? '<span class="muted">—</span>' : esc(fmtS(r.eta_s))}</td>
+      <td class="mono num">${r.actual != null ? esc(fmtS(r.actual)) : '<span class="muted">—</span>'}</td>
+      <td class="mono muted">${esc(r.model || "—")}</td>
+      <td>${resultCell(r)}</td>
+    </tr>`).join("")
+    : '<tr><td colspan="7" class="empty">No routing decisions yet — they land here as requests flow through.</td></tr>';
+  $("ov-routing-more").hidden = rows.length <= OV_ROUTING_ROWS;
+}
+
 function eventText(e) {
   if (e.kind !== "state") return e.text;
   const { from, to } = e;
@@ -1171,12 +1218,19 @@ function renderEvents(keepScroll) {
   const wrap = $("events-wrap");
   const top = wrap.scrollTop;
   const evs = (viewAdmin && viewAdmin.events) || view.events || [];
+  // collapsed box: the newest few rows only (the feed is newest-first);
+  // expanded, .tall bounds the list and scrolls it instead
+  const btn = $("events-more");
+  btn.hidden = evs.length <= EVENTS_COLLAPSED;
+  btn.textContent = eventsExpanded ? "Show fewer" : `Show all ${evs.length} events`;
+  wrap.classList.toggle("tall", eventsExpanded);
   if (!evs.length) {
     $("events-body").innerHTML =
       '<tr><td colspan="3" class="empty">No events yet — state changes (sleep / wake / offline) and admin edits land here.</td></tr>';
     return;
   }
-  $("events-body").innerHTML = evs.map(e => {
+  const shown = eventsExpanded ? evs : evs.slice(0, EVENTS_COLLAPSED);
+  $("events-body").innerHTML = shown.map(e => {
     const cls = EVENT_CHIP[e.kind] || "c-gray";
     return `<tr>
       <td class="mono muted" data-tip="${esc(absTime(e.ts))}">${esc(ago(e.ts))}</td>
@@ -1407,6 +1461,13 @@ function renderRoutingDetail() {
      <div class="dcard"><h3>Alternatives</h3>
        <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>`;
 }
+
+// overview panel wiring (static controls: never rebuilt)
+$("events-more").addEventListener("click", () => {
+  eventsExpanded = !eventsExpanded;
+  renderEvents(true);
+});
+$("ov-routing-more").addEventListener("click", () => setTab("routing"));
 
 // routing tab wiring (static controls: never rebuilt, focus never stolen)
 $("rf-backend").addEventListener("change", e => { routing.backend = e.target.value; renderRouting(true); });
