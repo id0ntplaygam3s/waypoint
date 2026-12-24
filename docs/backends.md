@@ -3,7 +3,7 @@
 How Waypoint learns what each GPU box can do, how to override it, and how to
 keep a misbehaving box out of rotation.
 
-Applies to v0.6.3.
+Applies to v0.6.4.
 
 ## The minimal backend
 

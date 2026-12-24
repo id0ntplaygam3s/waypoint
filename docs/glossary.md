@@ -2,7 +2,7 @@
 
 Terms used across the docs, in rough order of first importance.
 
-Applies to v0.6.3.
+Applies to v0.6.4.
 
 - **Alias** - the pseudo-model names `auto`, `fast` and `best`. All three
   resolve the model name through `default_model`, then dispatch differently:
