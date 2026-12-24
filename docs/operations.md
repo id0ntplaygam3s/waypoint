@@ -3,8 +3,6 @@
 Running Waypoint in anger: what persists where, how to upgrade, back up and
 monitor it, and how to move an older install onto the current layout.
 
-Applies to v0.6.5.
-
 ## What lives where
 
 | Thing | Location | Survives `up -d --force-recreate`? |

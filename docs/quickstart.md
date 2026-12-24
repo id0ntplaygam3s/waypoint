@@ -4,8 +4,6 @@ Get a Waypoint gateway running in front of two engines with Docker Compose,
 send one request through it, and open the dashboard. Total time: about five
 minutes.
 
-Applies to v0.6.5.
-
 ## Before you start
 
 - Docker with the Compose plugin on the gateway host.

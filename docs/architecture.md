@@ -3,8 +3,6 @@
 What is inside the container, how the pieces talk, and how to change the
 code without breaking the rules of the house.
 
-Applies to v0.6.5.
-
 ## Process model
 
 One process, one container: a Starlette app served by uvicorn, built in
