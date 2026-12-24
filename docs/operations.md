@@ -66,10 +66,13 @@ not correctness.
 ## Exposure and login
 
 Keep the gateway on a private network when `login_required` is false
-(default): anyone who can reach the page can edit the fleet. For anything
-exposed, set `WP_LOGIN_REQUIRED=true` plus an `admin_password_hash` (see
-[dashboard.md](dashboard.md#admin-login)). Client API keys still gate the
-`/v1/*` surface either way.
+(default): anyone who can reach the page can edit the fleet. There is no
+TLS and no rate limiting - put a reverse proxy in front before exposing the
+gateway anywhere else. For anything exposed, set `WP_LOGIN_REQUIRED=true`
+plus an `admin_password_hash` (see [dashboard.md](dashboard.md#admin-login)).
+Client API keys still gate the `/v1/*` surface either way. The container
+runs as a non-root user (uid 10001); config, keys and the learned-stats
+database live on mounts, never in the image.
 
 ## Migrating an older install (single-file config mount)
 
