@@ -4,8 +4,6 @@ Every key Waypoint reads, its default, and where secrets belong. The file is
 `config/config.json` (gitignored); environment variables carry keys and a
 few overrides.
 
-Applies to v0.6.5.
-
 ## Rules that shape the file
 
 - **Secrets stay out of git.** Engine keys go in `.env` and are referenced

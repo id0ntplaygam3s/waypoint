@@ -4,8 +4,6 @@ The HTTP surface of a running gateway. Clients talk to `/v1/*` (the `/v1`
 prefix is optional - bare `/models` and `/chat/completions` are the same
 handlers). Everything below was exercised against a live gateway.
 
-Applies to v0.6.5.
-
 ## Authentication
 
 - **Client API** (`/v1/*`, bare paths): `Authorization: Bearer <client key>`

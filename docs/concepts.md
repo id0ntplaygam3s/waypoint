@@ -5,8 +5,6 @@ how it keeps getting better at predicting finish times. Read this page before
 tuning anything: every setting in
 [config-reference.md](config-reference.md) maps to a stage below.
 
-Applies to v0.6.5.
-
 ## Request lifecycle
 
 ```mermaid
