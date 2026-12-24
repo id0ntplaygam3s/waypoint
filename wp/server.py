@@ -77,6 +77,18 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
         # PATCH (the dataclass fields above carry the user's intent only).
         d["temp_c"] = st.temp_c
         d["thermal_hold"] = st.thermal_hold
+        # Hardware facts from the same /metrics poll (0.6.9): display-only,
+        # same confidentiality class as temp_c - safe on the public feed.
+        # gpus is the per-card array (None on flat-shape engines).
+        d["gpus"] = st.gpus_detail
+        d["cpu_pct"] = st.cpu_pct
+        d["ram_used"] = st.ram_used
+        d["ram_total"] = st.ram_total
+        d["gpu_util"] = st.gpu_util
+        d["vram_used"] = st.vram_used
+        d["vram_total"] = st.vram_total
+        d["power_w"] = st.power_w
+        d["gpu_count"] = st.gpu_count
         # engine-reported occupancy (opt-in poll): last reading, raw engine
         # state string, when it was read (age), and the recent-job duration
         # median the router prices invisible work with. The router acts on
@@ -369,6 +381,12 @@ class App:
                                "idle_unload_s": st.eff("idle_unload_s"),
                                "temp_c": st.temp_c,
                                "thermal_hold": st.thermal_hold,
+                               "cpu_pct": st.cpu_pct,
+                               "ram_used": st.ram_used,
+                               "ram_total": st.ram_total,
+                               "gpu_util": st.gpu_util,
+                               "vram_used": st.vram_used,
+                               "vram_total": st.vram_total,
                                "occ_busy": st.occ_busy,
                                "occ_state": st.occ_state,
                                "occ_seen": st.occ_seen}

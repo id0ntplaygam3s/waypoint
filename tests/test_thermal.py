@@ -1,8 +1,8 @@
-"""GPU thermal guard (wp/thermal.py): temperature parsing, the hysteresis
-latch, and the fail-safe rules - unknown never engages, silence never
-releases, and a manual disable is never touched by the guard. The last
-section drives a live Waypoint server against fake engines (hold, failover,
-release) plus the admin PATCH door rule."""
+"""GPU thermal guard (wp/thermal.py): temperature and hardware-fact
+parsing, the hysteresis latch, and the fail-safe rules - unknown never
+engages, silence never releases, and a manual disable is never touched
+by the guard. The last section drives a live Waypoint server against fake
+engines (hold, failover, release) plus the admin PATCH door rule."""
 import asyncio
 import json
 import time
@@ -13,7 +13,7 @@ import pytest
 from conftest import mk_state
 from wp.config import Backend, Config, Settings
 from wp.server import hash_password
-from wp.thermal import (TEMP_MAX_C, ThermalGuard, parse_temp,
+from wp.thermal import (TEMP_MAX_C, ThermalGuard, parse_hardware, parse_temp,
                         temp_source_url)
 
 
@@ -53,6 +53,98 @@ def test_temp_source_url_explicit_wins_and_default_is_metrics():
     assert temp_source_url(st) == "http://a.test/metrics"   # /v1 stripped
     st.backend.temp_url = "http://elsewhere.test/temp"
     assert temp_source_url(st) == "http://elsewhere.test/temp"
+
+
+# ---------- hardware facts parsing (0.6.9) ----------
+
+def test_parse_hardware_flat_shape():
+    """Strata 0.1.x shape: flat scalars under hardware, gpu_count in
+    hardware_static. Everything the fleet reports lands in the fact dict."""
+    hw = parse_hardware({"hardware": {
+        "gpu_temp": 46.0, "gpu_util": 12.5, "gpu_mem_used": 8 << 30,
+        "gpu_mem_total": 16 << 30, "gpu_power": 55.0,
+        "cpu": 23.4, "ram_used": 12 << 30, "ram_total": 64 << 30},
+        "hardware_static": {"gpu_count": 1}})
+    assert hw["temp_c"] == 46.0
+    assert hw["gpus"] is None                    # no per-card detail
+    assert hw["gpu_util"] == 12.5
+    assert hw["vram_used"] == 8 << 30
+    assert hw["vram_total"] == 16 << 30
+    assert hw["power_w"] == 55.0
+    assert hw["cpu_pct"] == 23.4
+    assert hw["ram_used"] == 12 << 30
+    assert hw["ram_total"] == 64 << 30
+    assert hw["gpu_count"] == 1
+
+
+def test_parse_hardware_array_shape_aggregates_like_the_engine():
+    """Basalt 0.9 / Strata 0.2.x shape: per-card gpus[] array. The
+    headline temp is the HOTTEST card (the guard must key on the worst
+    case), util the mean, vram/power summed - the same aggregation
+    Strata itself applies when it flattens."""
+    body = {"hardware": {
+        "gpus": [
+            {"index": 0, "temp": 66, "util": 98, "mem_used": 15 << 30,
+             "mem_total": 16 << 30, "power": 214.8},
+            {"index": 1, "temp": 74, "util": 40, "mem_used": 5 << 30,
+             "mem_total": 8 << 30, "power": 80.0},
+        ],
+        "cpu": 67.7, "ram_used": 45 << 30, "ram_total": 64 << 30},
+        "hardware_static": {"gpu_count": 2}}
+    hw = parse_hardware(body)
+    assert hw["temp_c"] == 74.0                  # hottest, not first card
+    assert hw["gpu_util"] == pytest.approx(69.0)
+    assert hw["vram_used"] == 20 << 30
+    assert hw["vram_total"] == 24 << 30
+    assert hw["power_w"] == pytest.approx(294.8)
+    assert [c["index"] for c in hw["gpus"]] == [0, 1]
+    assert hw["gpus"][0]["temp_c"] == 66.0
+    assert hw["gpus"][1]["vram_total"] == 8 << 30
+    assert hw["cpu_pct"] == 67.7
+    assert hw["gpu_count"] == 2
+
+
+def test_parse_hardware_array_beats_flat_summaries():
+    """0.2.x emits both shapes in one payload; per-card values win, and
+    the array's own aggregation is not trusted over the cards."""
+    body = {"hardware": {
+        "gpu_temp": 50.0, "gpu_util": 10.0,
+        "gpus": [{"index": 0, "temp": 66, "util": 98},
+                 {"index": 1, "temp": 74, "util": 40}]}}
+    hw = parse_hardware(body)
+    assert hw["temp_c"] == 74.0                  # not the flat 50
+    assert hw["gpu_util"] == pytest.approx(69.0)  # not the flat 10
+
+
+def test_parse_hardware_junk_is_no_reading_field_by_field():
+    """Same door-policy as parse_temp, per field: bools are not numbers,
+    implausible values are noise, and an absent hardware block is None."""
+    assert parse_hardware(None) is None
+    assert parse_hardware({}) is None
+    assert parse_hardware({"hardware": "yes"}) is None
+    hw = parse_hardware({"hardware": {
+        "gpu_temp": True, "cpu": 500, "ram_used": -1,
+        "gpu_power": 1e9},
+        "hardware_static": {"gpu_count": 0}})
+    assert hw is not None                        # block exists, fields do not
+    assert hw["temp_c"] is None
+    assert hw["cpu_pct"] is None
+    assert hw["ram_used"] is None
+    assert hw["power_w"] is None
+    assert hw["gpu_count"] is None               # 0 cards is not a count
+
+
+def test_parse_hardware_array_junk_entries_are_skipped():
+    hw = parse_hardware({"hardware": {"gpus": [
+        {"index": 0, "temp": 200},               # implausible -> no temp
+        "junk",                                   # not a card at all
+        {"index": 1, "temp": 55, "util": 10, "mem_used": 1 << 30,
+         "mem_total": 2 << 30, "power": 30},
+    ]}})
+    assert hw["temp_c"] == 55.0
+    assert len(hw["gpus"]) == 2                  # the junk string is skipped
+    assert hw["gpus"][0]["temp_c"] is None
+    assert hw["gpus"][1]["vram_used"] == 1 << 30
 
 
 # ---------- the latch ----------
@@ -164,6 +256,21 @@ async def test_poll_sends_the_backend_key_as_bearer():
     assert headers == {"Authorization": "Bearer sekrit"}
 
 
+async def test_poll_custom_temp_url_bare_reading_still_works():
+    """A custom temp_url may answer with a bare top-level reading and no
+    hardware block (e.g. {"temperature": 55}): the poll must fall back to
+    parse_temp for that shape - temp display and guard work, no hardware
+    facts ride along."""
+    g = ThermalGuard({}, interval=20.0)
+    st = mk_guarded()
+    st.backend.temp_url = "http://elsewhere.test/temp"
+    await _poll_with(g, st, (200, {"temperature": 95.0}))
+    assert st.temp_c == 95.0 and st.thermal_hold
+    assert st.cpu_pct is None and st.gpus_detail is None   # no facts on that shape
+    await _poll_with(g, st, (200, {"temperature": 65.0}))
+    assert not st.thermal_hold and st.temp_c == 65.0
+
+
 def test_pollable_filter_skips_manual_disable_and_offline():
     """The user's enabled=False wins (a maintenance box stays out no matter
     what its temperature says), and a dead box is not polled. Guard status
@@ -190,6 +297,45 @@ async def test_unguarded_backend_is_display_only():
     assert st.thermal_hold is False
     g._apply(st, 95.0)                         # and the latch stays out
     assert st.thermal_hold is False
+
+
+async def test_poll_extracts_facts_and_keys_guard_on_hottest_card():
+    """0.6.9: one poll feeds both the display facts and the latch. On a
+    multi-GPU box the guard must key on the HOTTEST card - an average or
+    a first-card reading would under-report a hot box."""
+    g = ThermalGuard({}, interval=20.0)
+    st = mk_guarded(thermal_disable_c=70.0, thermal_resume_c=50.0)
+    await _poll_with(g, st, (200, {"hardware": {
+        "gpus": [{"index": 0, "temp": 66, "util": 98, "mem_used": 1 << 30,
+                  "mem_total": 2 << 30, "power": 100.0},
+                 {"index": 1, "temp": 71, "util": 40, "mem_used": 1 << 30,
+                  "mem_total": 2 << 30, "power": 100.0}],
+        "cpu": 33.0, "ram_used": 8 << 30, "ram_total": 32 << 30},
+        "hardware_static": {"gpu_count": 2}}))
+    assert st.temp_c == 71.0                     # hottest card drives the guard
+    assert st.thermal_hold                       # 71 >= 70 disable threshold
+    assert st.cpu_pct == 33.0
+    assert st.ram_used == 8 << 30
+    assert st.ram_total == 32 << 30
+    assert st.vram_used == 2 << 30
+    assert st.vram_total == 4 << 30
+    assert st.power_w == 200.0
+    assert st.gpu_util == pytest.approx(69.0)
+    assert st.gpu_count == 2
+    assert len(st.gpus_detail) == 2
+
+
+async def test_poll_facts_are_a_snapshot_temp_is_not():
+    """Display facts follow the freshest readable poll (None when the
+    engine stops reporting a field - never a stale zero); temp_c keeps
+    its last real reading so the latch never loses its basis."""
+    g = ThermalGuard({}, interval=20.0)
+    st = mk_state("a")
+    await _poll_with(g, st, (200, {"hardware": {"gpu_temp": 95.0, "cpu": 10.0}}))
+    assert st.temp_c == 95.0 and st.cpu_pct == 10.0
+    await _poll_with(g, st, (200, {"hardware": {"gpu_temp": None}}))
+    assert st.temp_c == 95.0, "temp keeps the last reading (latch stability)"
+    assert st.cpu_pct is None, "facts follow the fresh snapshot"
 
 
 # ---------- config door ----------
@@ -384,3 +530,35 @@ async def test_e2e_admin_patch_door_rule(fake_launcher, waypoint_launcher,
         on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
         hb = next(b for b in on_disk["backends"] if b["id"] == "hot")
         assert hb["thermal_disable_c"] == 85 and hb["thermal_resume_c"] == 65
+
+
+async def test_e2e_hardware_facts_reach_the_feeds(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """0.6.9: a Basalt-style per-card array engine publishes its facts on
+    /_view (dashboard feed) and /_status (ops slice), and the guard keys
+    on the hottest card end to end."""
+    box = fake_launcher(decode_tps=100)
+    cfg = _make_cfg([("box", box, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        await box.lever(c, gpus=[
+            {"index": 0, "temp": 66, "util": 98, "mem_used": 1 << 30,
+             "mem_total": 2 << 30, "power": 100.0},
+            {"index": 1, "temp": 92, "util": 40, "mem_used": 1 << 30,
+             "mem_total": 2 << 30, "power": 100.0}],
+            cpu=33.0, ram_used=8 << 30, ram_total=32 << 30)
+        st = await _wait_status(c, "box", lambda e: e["temp_c"] == 92.0)
+        assert st["thermal_hold"]                    # 92 >= default disable 90
+        assert st["cpu_pct"] == 33.0
+        assert st["vram_used"] == 2 << 30
+        view = (await c.get("/_view")).json()
+        b = next(x for x in view["backend_list"] if x["id"] == "box")
+        assert b["temp_c"] == 92.0                   # hottest card
+        assert b["cpu_pct"] == 33.0
+        assert b["ram_used"] == 8 << 30 and b["ram_total"] == 32 << 30
+        assert b["vram_used"] == 2 << 30 and b["vram_total"] == 4 << 30
+        assert b["power_w"] == 200.0
+        assert b["gpu_util"] == pytest.approx(69.0)
+        assert b["gpu_count"] is None                # fake emits no hardware_static
+        assert [g["temp_c"] for g in b["gpus"]] == [66.0, 92.0]

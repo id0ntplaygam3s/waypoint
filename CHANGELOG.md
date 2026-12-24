@@ -3,6 +3,27 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.9 — 2026-12-24
+
+Hardware facts on the overview cards: VRAM, CPU and RAM, plus per-card
+GPU detail on multi-GPU boxes.
+
+- **Root cause.** The temperature parser only knew the flat `/metrics`
+  shape (`hardware.gpu_temp`). Engines reporting the newer per-card array
+  (`hardware.gpus[]` - Strata 0.2.x and Basalt 0.9) answered `/metrics`
+  fine but showed a dash, and the CPU/RAM/VRAM fields both families do
+  report were ignored.
+- **Fix.** One poll now extracts the whole hardware block; both payload
+  shapes parse. On multi-GPU boxes the headline GPU temp is the hottest
+  card - the guard keys on the worst case - VRAM and GPU power sum over
+  cards, GPU utilization averages. The cards gain VRAM used/total, CPU %
+  and RAM used/total facts, and the GPU-temp tooltip lists each card's
+  own temperature when the engine reports a per-card array.
+- **Not collected.** CPU temperature: neither engine family reports one
+  (Strata is psutil-based with no temperature source; Basalt reports
+  none), so there is nothing to display. A per-socket CPU breakdown is
+  likewise not in either payload.
+
 ## 0.6.8 — 2026-12-24
 
 GPU temperatures on the overview for every backend, plus the guard's limit
