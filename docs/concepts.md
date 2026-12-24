@@ -94,6 +94,17 @@ capped by `queue_ceiling_s`. If the fleet shows no sign of life for
 deadline passes, waiters are shed with `429` + `Retry-After` - retryable by
 design, never a terminal 502.
 
+A queued job whose best machine is full does not simply wait behind it.
+Concurrent requests all price the same fast machine lowest, so without an
+escape they would serialise on its single slot while slower machines idle.
+Instead the router re-checks on every dispatch pass whether a machine with
+a free slot right now can run the job within `divert_slop` of the full
+machine's projected wait (residue + service); if so the job escapes there
+immediately. `divert_wait_s` remains the backstop: a job that finds no
+competitive free machine keeps its place behind the best machine until the
+timer, then takes whatever is free. The slop bound keeps the escape honest
+- a marginally slower machine never steals a young job.
+
 ## 6. Learning
 
 Real completions feed the learner: observed decode and prefill speeds and

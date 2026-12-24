@@ -739,9 +739,12 @@ async def test_queue_diverts_to_free_machine_after_wait(tmp_path):
 
 
 async def test_young_job_keeps_waiting_for_best_machine(tmp_path):
-    """Divert must not fire early: a job younger than divert_wait_s still
-    waits for its (priced-honestly) best machine - until the deadline sheds
-    it (retryable QueueShed, 0.5.1), not onto the slower free machine."""
+    """The slop bound keeps the early escape honest: a young job only
+    leaves its best machine for a free one whose projected wait is within
+    divert_slop of the full machine's. Here the free machine is ~100x
+    slower on decode - far outside the slop - so the job holds its place
+    until the deadline sheds it (retryable QueueShed, 0.5.1), not onto the
+    slower free machine."""
     a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
     a.active.append(InFlightHandle("stuck", time.time() - 1.0, 0.9))
     b = _loaded(mk_state("b", slots=1, seed_decode_tps=10))
@@ -750,6 +753,42 @@ async def test_young_job_keeps_waiting_for_best_machine(tmp_path):
     with pytest.raises(QueueShed):
         await r.submit(mk_job("j", out=10))
     assert r.waiting == []
+
+
+async def test_burst_spreads_to_idle_machines_without_waiting(tmp_path):
+    """Regression (concurrent-agent collapse): N concurrent requests all
+    price the same fast box lowest. While that box is saturated - its
+    running job priced near its predicted finish, so the box still wins
+    the sort - the waiters used to sit the full divert_wait_s before
+    anything looked around, while slower machines idled. A free machine
+    within divert_slop of the full machine's projected wait must take the
+    job on the first pump pass instead."""
+    a = _loaded(mk_state("a", slots=1, seed_decode_tps=1000))
+    # stuck just past its (tiny) ETA: stale residue ~0.1 s keeps "a" the
+    # nominal best, but its slot is full - the pile-up shape of the live
+    # incident (one fast box saturated, everyone else idle)
+    a.active.append(InFlightHandle("stuck", time.time() - 1.0, 0.9))
+    b = _loaded(mk_state("b", slots=1, seed_decode_tps=500))    # free, slower
+    c = _loaded(mk_state("c", slots=1, seed_decode_tps=480))    # free, slower
+    r = mk_router({"a": a, "b": b, "c": c}, tmp_path,
+                  divert_wait_s=5.0, max_queue_wait_s=30.0)
+    # both waiters must be placed by the 2 s deadline - the 5 s divert
+    # backstop would time the wait_for out if the early escape regressed
+    t1 = asyncio.create_task(r.submit(mk_job("j1", out=150)))
+    t2 = asyncio.create_task(r.submit(mk_job("j2", out=150)))
+    bid1, _st, _h1, _bd = await asyncio.wait_for(t1, timeout=2)
+    bid2, _st, _h2, _bd = await asyncio.wait_for(t2, timeout=2)
+    assert {bid1, bid2} == {"b", "c"}, \
+        "waiters must spread to the idle machines, not pile onto the fast one"
+    # the next waiter has nowhere free to go: it holds its place (aging
+    # into the backstop is correct) and is removed cleanly on cancel
+    j3 = mk_job("j3", out=150)
+    t3 = asyncio.create_task(r.submit(j3))
+    await asyncio.sleep(0.2)
+    assert r.waiting == [j3]
+    t3.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t3
 
 
 async def test_reaper_detaches_zombie_handles(tmp_path):
