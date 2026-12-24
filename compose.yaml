@@ -1,7 +1,8 @@
 # Waypoint - predictive LLM load balancer.
 #
 # Quick start:
-#   1. cp config.example.json config.json    (edit backends + client API keys)
+#   1. mkdir -p config && cp config.example.json config/config.json
+#      (edit backends + client API keys)
 #   2. put upstream engine keys in .env      (cp .env.example .env, then edit)
 #   3. docker compose up -d
 #
@@ -15,7 +16,11 @@ services:
     ports:
       - "${WP_PORT:-4010}:4010"
     volumes:
-      - ./config.json:/data/config.json:ro
+      # The config is a directory mount, not a single-file bind: saving from
+      # the dashboard rewrites config/config.json atomically, which a
+      # file-level bind mount blocks (EBUSY). Keep the file in ./config so
+      # edits made in the dashboard land on the host.
+      - ./config:/data/config
       - wp-data:/data
     environment:
       # upstream engine API keys, referenced by name from config.json
@@ -25,7 +30,7 @@ services:
       # password; true = require it. Overrides settings.login_required in
       # config.json. Set in .env or here, e.g. WP_LOGIN_REQUIRED=true
       WP_LOGIN_REQUIRED: ${WP_LOGIN_REQUIRED:-}
-    command: ["python", "-m", "wp", "/data/config.json", "--db", "/data/waypoint.db"]
+    command: ["python", "-m", "wp", "/data/config/config.json", "--db", "/data/waypoint.db"]
     restart: unless-stopped
 
 volumes:
