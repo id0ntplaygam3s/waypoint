@@ -5,6 +5,10 @@ Open `http://localhost:4010/` (or your `WP_PORT`) after
 The live view is public by default; admin edits are open too unless you set
 `WP_LOGIN_REQUIRED=true` - see [admin login](#admin-login).
 
+Field labels, table headers and controls carry hover tooltips explaining
+what they do - including the auto/pinned semantics in the backend editor
+and each startup setting.
+
 ![Dashboard overview tab: KPI cards, backend cards, routing preview and recent events](screenshot-dashboard.png)
 
 ## Overview tab
