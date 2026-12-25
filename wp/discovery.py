@@ -403,8 +403,10 @@ class Discoverer:
         except (httpx.HTTPError, ValueError):
             pass
         # family fingerprint (0.7.0): zero extra HTTP - it reads the very
-        # bodies already fetched above. Display-only fact; the manual
-        # `engine` pin (config) wins over it at display time.
+        # bodies already fetched above. Display-only fact. This claims the
+        # llama.cpp FAMILY shape (derivatives serve it too), so at display
+        # time the manual `engine` pin and the engine's self-reported
+        # /health service both outrank it (wp/server.py _backend_dict).
         fam = fingerprint(props=props_body, models=models_body)
         if fam:
             facts["family"] = fam
