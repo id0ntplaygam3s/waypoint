@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.15 — 2026-12-25
+
+Tooltips everywhere they help: every tab now explains itself on hover.
+
+- **Backend editor.** Every field carries a tooltip — connection fields,
+  the auto/pinned semantics behind each auto checkbox, the seed values and
+  what replaces them, slots, idle unload, quality, and the thermal guard's
+  hold/release behaviour.
+- **Settings.** Default model, best order, shadow strategies and the
+  startup-settings rows each explain what they do and where they apply.
+- **Tables and filters.** The remaining bare column headers (backend,
+  model, ID/name, learned-stats backend, events) and the routing filters
+  now have tooltips; the danger-zone controls explain what forgetting
+  learned stats does.
+
 ## 0.6.14 — 2026-12-25
 
 Clicking a routing decision now works from the overview, and the decision

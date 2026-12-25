@@ -374,11 +374,11 @@
       <table>
         <thead><tr>
           <th data-tip="When the request reached the router. Hover a row for the exact timestamp.">When</th>
-          <th>Backend</th>
+          <th data-tip="Which box took the request. Click a row for the decision breakdown.">Backend</th>
           <th class="num" data-tip="How long the request sat in Waypoint's queue before a backend was picked — 0 means a backend was ready immediately.">Waited in queue</th>
           <th class="num" data-tip="The end-to-end time Waypoint predicted at decision time: queue wait + cold load + prefill + generation.">Predicted run</th>
           <th class="num" data-tip="Measured end-to-end: dispatch to last token. '—' while the request is still running.">Actual run</th>
-          <th>Model</th>
+          <th data-tip="Resolved model name — after alias resolution and any per-backend serves rename.">Model</th>
           <th data-tip="How the request ended. An amber chip is a prediction miss: '▼ 12% faster than ETA' / '▲ 12% slower than ETA' compares the Actual run against the decision-time prediction ('Predicted run') — shown when the gap exceeds 20%. Hover a chip for the exact numbers.">Result</th>
         </tr></thead>
         <tbody id="ov-routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
@@ -389,7 +389,7 @@
     <h2>Recent events</h2>
     <div class="tablewrap" id="events-wrap">
       <table>
-        <thead><tr><th>When</th><th>Backend</th><th data-tip="Operational events as they happen: backend state changes (sleep/wake, offline/online, enable/disable) plus config and stats changes.">Event</th></tr></thead>
+        <thead><tr><th data-tip="When the event happened.">When</th><th data-tip="Which box the event is about.">Backend</th><th data-tip="Operational events as they happen: backend state changes (sleep/wake, offline/online, enable/disable) plus config and stats changes.">Event</th></tr></thead>
         <tbody id="events-body"><tr><td colspan="3" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
@@ -399,9 +399,9 @@
   <!-- ============ Routing ============ -->
   <section class="tab" id="tab-routing" aria-label="Routing">
     <div class="filters">
-      <select id="rf-backend" aria-label="Filter by backend"><option value="all">Backend: all</option></select>
-      <select id="rf-model" aria-label="Filter by model"><option value="all">Model: all</option></select>
-      <select id="rf-outcome" aria-label="Filter by outcome">
+      <select id="rf-backend" data-tip="Show only decisions that went to this backend." aria-label="Filter by backend"><option value="all">Backend: all</option></select>
+      <select id="rf-model" data-tip="Show only decisions for this model." aria-label="Filter by model"><option value="all">Model: all</option></select>
+      <select id="rf-outcome" data-tip="Filter by how the request ended — 'shed' means the queue deadline passed and the request got a retryable 429." aria-label="Filter by outcome">
         <option value="all">Outcome: all</option>
         <option value="ok">OK</option>
         <option value="error">error</option>
@@ -410,17 +410,17 @@
         <option value="inflight">in flight</option>
         <option value="retried">retried</option>
       </select>
-      <input id="rf-q" class="mono" placeholder="Search request id" aria-label="Search request id">
+      <input id="rf-q" class="mono" data-tip="Match any part of the request id." placeholder="Search request id" aria-label="Search request id">
     </div>
     <div class="tablewrap tall" id="routing-wrap">
       <table>
         <thead><tr>
           <th class="sortable" data-sort="ts" data-tip="When the request reached the router. Hover a row for the exact timestamp.">When <span class="sarrow"></span></th>
-          <th class="sortable" data-sort="backend">Backend <span class="sarrow"></span></th>
+          <th class="sortable" data-sort="backend" data-tip="Which box took the request. Click a row for the decision breakdown.">Backend <span class="sarrow"></span></th>
           <th class="sortable num" data-sort="waited" data-tip="How long the request sat in Waypoint's queue before a backend was picked — 0 means a backend was ready immediately.">Waited in queue <span class="sarrow"></span></th>
           <th class="sortable num" data-sort="eta" data-tip="The end-to-end time Waypoint predicted at decision time: queue wait + cold load + prefill + generation. Click the row for the full breakdown.">Predicted run <span class="sarrow"></span></th>
           <th class="sortable num" data-sort="actual" data-tip="Measured end-to-end: dispatch to last token. '—' while the request is still running.">Actual run <span class="sarrow"></span></th>
-          <th>Model</th>
+          <th data-tip="Resolved model name — after alias resolution and any per-backend serves rename.">Model</th>
           <th class="sortable" data-sort="result" data-tip="How the request ended. An amber chip is a prediction miss: '▼ 12% faster than ETA' / '▲ 12% slower than ETA' compares the Actual run against the decision-time prediction ('Predicted run') — shown when the gap exceeds 20%. Hover a chip for the exact numbers.">Result <span class="sarrow"></span></th>
         </tr></thead>
         <tbody id="routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
@@ -438,7 +438,7 @@
       <div class="tablewrap" id="backends-wrap">
         <table>
           <thead><tr>
-            <th>ID / name</th><th>Base URL / model</th>
+            <th data-tip="Stable id used in best_order and logs, plus the human label shown across the dashboard.">ID / name</th><th data-tip="Where Waypoint sends requests for this box, and the model it reports serving right now.">Base URL / model</th>
             <th data-tip="Live state from health probes: online_loaded routes traffic, online_idle sleeps and wakes on demand, offline = not answering /health.">State</th>
             <th class="num" data-tip="Requests in flight on this box right now.">Active</th>
             <th class="num" data-tip="Consecutive /health probe failures — Waypoint stops routing to a backend after a few. Counts up to 99, then shows 99+: a long outage keeps saying 'dead', not a bigger number. Resets the moment the box answers again.">Failures</th>
@@ -448,7 +448,7 @@
         </table>
       </div>
       <div class="row" style="margin-top:14px">
-        <button class="accent" id="addbackend">+ Add backend</button>
+        <button class="accent" id="addbackend" data-tip="Register a new engine. Waypoint begins probing it right away; auto fields fill from its reports.">+ Add backend</button>
       </div>
     </div>
   </section>
@@ -461,7 +461,7 @@
       <div class="tablewrap" id="learned-wrap">
         <table>
           <thead><tr>
-            <th>Backend</th>
+            <th data-tip="The box these learned estimates belong to.">Backend</th>
             <th class="num" data-tip="Steady-state generation speed learned from real traffic — the config seed stands in until samples arrive.">Decode tok/s</th>
             <th class="num" data-tip="Prompt-processing speed learned from real traffic.">Prefill tok/s</th>
             <th class="num" data-tip="Learned time to load the model from cold. Stays at the seed until a cold request has actually been observed.">Cold load</th>
@@ -478,11 +478,11 @@
         <div>Forget learned stats. Config seeds take over.</div>
         <div class="dz-controls">
           <span class="hint">Backend</span>
-          <select id="dz-backend" aria-label="Danger zone: backend"></select>
+          <select id="dz-backend" data-tip="Which backend's learned stats to forget." aria-label="Danger zone: backend"></select>
           <span class="hint">· type <b class="mono">DELETE</b> to confirm</span>
-          <input id="dz-confirm" class="mono" placeholder="DELETE" aria-label="Type DELETE to confirm">
-          <button class="danger" id="dz-delete-one" disabled>Delete selected</button>
-          <button class="danger" id="dz-delete-all" disabled>Delete all</button>
+          <input id="dz-confirm" class="mono" data-tip="Type DELETE to arm the delete buttons." placeholder="DELETE" aria-label="Type DELETE to confirm">
+          <button class="danger" id="dz-delete-one" data-tip="Forgets the learned estimates for the selected backend — config seeds take over until traffic teaches new values." disabled>Delete selected</button>
+          <button class="danger" id="dz-delete-all" data-tip="Forgets the learned estimates for every backend." disabled>Delete all</button>
         </div>
       </div>
     </div>
@@ -494,33 +494,33 @@
     <div class="admin-body">
       <div class="setcols" style="margin-top:2px">
         <div class="spanel">
-          <h3>Live settings</h3><span class="dirtybadge" id="dirtybadge">● Unsaved changes</span>
+          <h3 data-tip="Applied as soon as you Save — no restart needed.">Live settings</h3><span class="dirtybadge" id="dirtybadge">● Unsaved changes</span>
           <div class="sfield">
-            <label for="s-default-model">Default model</label>
+            <label for="s-default-model" data-tip="The model auto, fast and best resolve to. Unset falls back to the single model the whole fleet serves, when there is exactly one.">Default model</label>
             <select id="s-default-model" class="mono"></select>
             <div class="why">Used by auto / fast / best</div>
           </div>
           <div class="sfield">
-            <label>Best order</label>
+            <label data-tip="Preference list for the best alias: it walks the list top-down and takes the first backend that can serve the model. Empty = the highest quality score decides.">Best order</label>
             <div class="orderlist" id="best-order"></div>
             <div class="row" style="margin-top:8px">
-              <select id="order-add" class="mono" style="width:auto" aria-label="Add backend to best order"><option value="">+ add…</option></select>
+              <select id="order-add" class="mono" style="width:auto" data-tip="Add a backend to the preference list; the arrows reorder, x removes." aria-label="Add backend to best order"><option value="">+ add…</option></select>
             </div>
             <div class="why">Empty: quality scores decide</div>
           </div>
           <div class="sfield">
-            <label>Shadow strategies</label>
+            <label data-tip="Policy names kept for shadow comparison — stored for a future comparison pass. They never route traffic.">Shadow strategies</label>
             <div class="row" id="shadow-checks" style="background:var(--input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px"></div>
             <div class="why">Not simulated: stored for a future comparison
               pass — today nothing routes or compares with them</div>
           </div>
           <div class="sfield">
-            <label for="s-shadow-extra">Extra strategies</label>
+            <label for="s-shadow-extra" data-tip="Comma-separated policy names beyond the checkboxes — stored the same way, never routed.">Extra strategies</label>
             <input id="s-shadow-extra" class="mono" placeholder="comma separated" autocomplete="off">
             <div class="why">Optional</div>
           </div>
           <div class="actions" style="margin-top:18px">
-            <button class="accent" id="s-save" disabled>Save changes</button>
+            <button class="accent" id="s-save" data-tip="Writes the live settings to config. Unsaved edits survive tab switches; only a reload drops them." disabled>Save changes</button>
           </div>
         </div>
         <div class="spanel">
@@ -1569,7 +1569,7 @@ function renderBackends(keepScroll) {
       <td class="num mono">${failText(s.failures)}</td>
       <td class="num mono">${s.slots ?? (b.effective && b.effective.slots) ?? b.slots ?? "?"}</td>
       <td style="white-space:nowrap">
-        <button class="accent small" data-edit="${esc(b.id)}">Edit</button>
+        <button class="accent small" data-edit="${esc(b.id)}" data-tip="Open this backend's settings editor.">Edit</button>
         <button class="dots-btn" data-dots="${esc(b.id)}" aria-haspopup="true"
           aria-label="Actions for ${esc(b.id)}">⋯</button></td>
     </tr>`;
@@ -1643,72 +1643,73 @@ async function openBackendForm(bid) {
      <div class="dsub">${b ? esc(b.id) + " · changes apply immediately" : "Waypoint begins probing the new backend right away"}</div>
      <fieldset><legend>connection</legend>
        <div class="fgrid">
-         <div class="field"><span>id</span>
+         <div class="field"><span data-tip="Stable identifier used in the dashboard, best order and logs — cannot be changed after creation.">id</span>
            <input id="f_id" class="mono" value="${esc(g("id", ""))}" ${b ? "disabled" : ""} autocomplete="off">
            <span class="why">short stable name; can't be changed after creation</span></div>
-         <div class="field"><span>name</span>
+         <div class="field"><span data-tip="Human label shown across the dashboard — cosmetic; routing never sees it.">name</span>
            <input id="f_name" class="mono" value="${esc(g("name", ""))}" autocomplete="off"></div>
-         <div class="field wide"><span>base URL</span>
+         <div class="field wide"><span data-tip="The engine's OpenAI-compatible base URL, e.g. http://192.0.2.10:8080/v1 — chat requests are forwarded here.">base URL</span>
            <input id="f_base_url" class="mono" value="${esc(g("base_url", ""))}" placeholder="http://host:port/v1" autocomplete="off"></div>
-         <div class="field"><span>health URL</span>
+         <div class="field"><span data-tip="Probe URL for health checks — must not wake a sleeping model. Empty derives the base host plus /health.">health URL</span>
            <input id="f_health_url" class="mono" value="${esc(g("health_url", ""))}" placeholder="default: base_url host + /health" autocomplete="off"></div>
-         <div class="field"><span>API key</span>
+         <div class="field"><span data-tip="Bearer token sent to this engine. Blank when editing keeps the stored key.">API key</span>
            <input id="f_api_key" type="password" autocomplete="new-password"
              placeholder="${b ? "keep existing — blank leaves it unchanged" : "optional"}"></div>
-         <div class="field"><span>API key env var</span>
+         <div class="field"><span data-tip="Name of the environment variable holding this engine's key (e.g. WP_KEY_BOX1) — preferred over pasting the key itself.">API key env var</span>
            <input id="f_api_key_env" class="mono" value="${esc(g("api_key_env", ""))}" placeholder="e.g. WP_KEY_S1" autocomplete="off"></div>
        </div>
        <div class="row" style="margin-top:10px">
-         <button class="small" id="f-test">Test connection</button>
+         <button class="small" id="f-test" data-tip="Probes the base URL and asks the engine for its models — reports only, nothing is saved. A typed key is used for the test; blank tests the stored one.">Test connection</button>
          <span id="testconn-result" class="muted"></span>
        </div>
      </fieldset>
      <fieldset><legend>models & engine</legend>
        <div class="fgrid">
-         <div class="field wide"><span>models</span>
+         <div class="field wide"><span data-tip="Model ids this backend serves. Auto follows the engine's report; a typed list pins it and overrides detection.">models</span>
            <input id="f_models" class="mono" value="${esc(modelText(isAuto("models") ? "" : g("models", [])))}" placeholder="mistral-7b-instruct, …" autocomplete="off">
-           <label class="autochk"><input type="checkbox" class="autoc" data-f="models" ${isAuto("models") ? "checked" : ""}> auto — follow the engine's reports</label></div>
-         <div class="field wide"><span>serves (client model → upstream id)</span>
+           <label class="autochk" data-tip="Auto: the engine's detection reports fill this in. Untick to pin your own value — a pinned value wins over what the engine reports."><input type="checkbox" class="autoc" data-f="models" ${isAuto("models") ? "checked" : ""}> auto — follow the engine's reports</label></div>
+         <div class="field wide"><span data-tip="Rename map, one pair per line: client-facing name = upstream wire id. A request for the left name is forwarded under the right id.">serves (client model → upstream id)</span>
            <textarea id="f_serves" class="mono" rows="2" placeholder="mistral-7b=mistral-7b-instruct-q4_k_m">${esc(servesText(g("serves", {})))}</textarea></div>
-         <div class="field"><span>slots</span>
+         <div class="field"><span data-tip="Parallel requests this engine handles at once. Auto follows the engine's report; a pinned value wins — the router keeps no more of these in flight.">slots</span>
            <input id="f_slots" class="mono" type="number" min="1" value="${esc(isAuto("slots") ? "" : g("slots", 1))}">
-           <label class="autochk"><input type="checkbox" class="autoc" data-f="slots" ${isAuto("slots") ? "checked" : ""}> auto</label></div>
-         <div class="field"><span>max context</span>
+           <label class="autochk" data-tip="Auto: the engine's detection reports fill this in. Untick to pin your own value — a pinned value wins over what the engine reports."><input type="checkbox" class="autoc" data-f="slots" ${isAuto("slots") ? "checked" : ""}> auto</label></div>
+         <div class="field"><span data-tip="Context window in tokens. Auto follows the engine's report; requests that cannot fit are never routed here.">max context</span>
            <input id="f_max_context" class="mono" type="number" value="${esc(isAuto("max_context") ? "" : g("max_context", 0))}">
-           <label class="autochk"><input type="checkbox" class="autoc" data-f="max_context" ${isAuto("max_context") ? "checked" : ""}> auto</label></div>
-         <div class="field"><span>seed decode tok/s</span>
+           <label class="autochk" data-tip="Auto: the engine's detection reports fill this in. Untick to pin your own value — a pinned value wins over what the engine reports."><input type="checkbox" class="autoc" data-f="max_context" ${isAuto("max_context") ? "checked" : ""}> auto</label></div>
+         <div class="field"><span data-tip="Starting estimate for generation speed, replaced by values learned from real traffic. 0 = no prior.">seed decode tok/s</span>
            <input id="f_seed_decode_tps" class="mono" type="number" step="any" value="${esc(g("seed_decode_tps", 0))}">
            <span class="why">0 = no prior</span></div>
-         <div class="field"><span>seed prefill tok/s</span>
+         <div class="field"><span data-tip="Starting estimate for prompt-processing speed, replaced by learned values. 0 = no prior.">seed prefill tok/s</span>
            <input id="f_seed_prefill_tps" class="mono" type="number" step="any" value="${esc(g("seed_prefill_tps", 0))}">
            <span class="why">0 = no prior</span></div>
-         <div class="field"><span>seed cold load s</span>
-           <input id="f_seed_cold_load_s" class="mono" type="number" step="any" value="${esc(g("seed_cold_load_s", 0))}"></div>
-         <div class="field"><span>idle unload s</span>
+         <div class="field"><span data-tip="Starting estimate for loading the model from cold, replaced once a cold request is observed. 0 = no prior.">seed cold load s</span>
+           <input id="f_seed_cold_load_s" class="mono" type="number" step="any" value="${esc(g("seed_cold_load_s", 0))}">
+            <span class="why">0 = no prior</span></div>
+         <div class="field"><span data-tip="Idle time after which the engine unloads the model — the next request pays a cold load. 0 = never. Auto follows the engine's report.">idle unload s</span>
            <input id="f_idle_unload_s" class="mono" type="number" value="${esc(isAuto("idle_unload_s") ? "" : g("idle_unload_s", 0))}">
-           <label class="autochk"><input type="checkbox" class="autoc" data-f="idle_unload_s" ${isAuto("idle_unload_s") ? "checked" : ""}> auto</label></div>
-         <div class="field"><span>quality</span>
+           <label class="autochk" data-tip="Auto: the engine's detection reports fill this in. Untick to pin your own value — a pinned value wins over what the engine reports."><input type="checkbox" class="autoc" data-f="idle_unload_s" ${isAuto("idle_unload_s") ? "checked" : ""}> auto</label></div>
+         <div class="field"><span data-tip="Quality score, higher = better. The best alias walks best_order; quality breaks ties and decides when best order is empty.">quality</span>
            <input id="f_quality" class="mono" type="number" value="${esc(g("quality", 0))}">
            <span class="why">decides "best" when best order is empty</span></div>
        </div>
      </fieldset>
      <fieldset><legend>capabilities</legend>
        <div class="row">
-         <label class="switch"><input type="checkbox" id="f_enabled" ${g("enabled", true) ? "checked" : ""}> routes traffic</label>
-         <label class="switch"><input type="checkbox" id="f_tools" ${g("tools", true) ? "checked" : ""}> tool calls</label>
-         <label class="switch"><input type="checkbox" id="f_vision" ${isAuto("vision") ? "" : (g("vision", false) ? "checked" : "")}> vision</label>
-         <label class="autochk"><input type="checkbox" class="autoc" data-f="vision" ${isAuto("vision") ? "checked" : ""}> auto</label>
+         <label class="switch" data-tip="Routes traffic here. Off drops this backend from every candidate list — a thermal hold never flips this flag."><input type="checkbox" id="f_enabled" ${g("enabled", true) ? "checked" : ""}> routes traffic</label>
+         <label class="switch" data-tip="Can serve requests that ask for tool / function calls. Off means tool-call requests skip this backend."><input type="checkbox" id="f_tools" ${g("tools", true) ? "checked" : ""}> tool calls</label>
+         <label class="switch" data-tip="Can serve image inputs. Auto follows the engine's report."><input type="checkbox" id="f_vision" ${isAuto("vision") ? "" : (g("vision", false) ? "checked" : "")}> vision</label>
+         <label class="autochk" data-tip="Auto: the engine's detection reports fill this in. Untick to pin your own value — a pinned value wins over what the engine reports."><input type="checkbox" class="autoc" data-f="vision" ${isAuto("vision") ? "checked" : ""}> auto</label>
        </div>
      </fieldset>
      <fieldset><legend>thermal guard (optional)</legend>
-       <div class="row"><label class="switch"><input type="checkbox" id="f_thermal_guard" ${g("thermal_guard", false) ? "checked" : ""}> hold this box when its GPU is too hot</label></div>
+       <div class="row"><label class="switch" data-tip="Opt-in GPU temperature guard: at or above hold-at, Waypoint holds this backend out of routing; at or below resume-at, traffic is released. Runtime only — the routes-traffic flag is untouched."><input type="checkbox" id="f_thermal_guard" ${g("thermal_guard", false) ? "checked" : ""}> hold this box when its GPU is too hot</label></div>
        <div class="fgrid" style="margin-top:10px">
-         <div class="field"><span>hold at °C</span>
+         <div class="field"><span data-tip="GPU temperature at or above which this backend is held out of routing.">hold at °C</span>
            <input id="f_thermal_disable_c" class="mono" type="number" step="any" value="${esc(g("thermal_disable_c", 90))}"></div>
-         <div class="field"><span>resume at °C</span>
+         <div class="field"><span data-tip="GPU temperature at or below which held traffic is released. Keep a gap below hold-at so it does not flap.">resume at °C</span>
            <input id="f_thermal_resume_c" class="mono" type="number" step="any" value="${esc(g("thermal_resume_c", 70))}">
            <span class="why">must stay below hold-at</span></div>
-         <div class="field"><span>temp URL</span>
+         <div class="field"><span data-tip="Explicit JSON endpoint reporting GPU temperature. Empty uses the engine's /metrics.">temp URL</span>
            <input id="f_temp_url" class="mono" value="${esc(g("temp_url", ""))}" placeholder="default: engine /metrics" autocomplete="off"></div>
        </div>
      </fieldset>
@@ -2070,17 +2071,17 @@ function renderBestOrder(order) {
 function renderStartup() {
   const s = view.settings || {};
   const rows = [
-    ["Listen port", s.listen_port ?? "—"],
-    ["Client keys", (s.api_keys && s.api_keys.length) ? "hidden" : "none"],
-    ["Admin password", s.admin_password_hash === "(set)" ? "set" : "unset"],
-    ["Admin login", s.login_required ? "required" : "not required (open)"],
-    ["Queue deadline", fmtS(s.queue_max_wait_s)],
-    ["Stickiness TTL", fmtS(s.stickiness_ttl_s)],
-    ["Probe pace", `${fmt1(s.probe_interval_s)}s / ${fmt1(s.probe_idle_interval_s)}s idle`],
-    ["Request timeout", fmtS(s.request_timeout_s)],
+    ["Listen port", s.listen_port ?? "—", "Port Waypoint listens on (WP_PORT). Startup setting: edit config and restart."],
+    ["Client keys", (s.api_keys && s.api_keys.length) ? "hidden" : "none", "API keys clients present to use the router. Values are never shown; manage them in config."],
+    ["Admin password", s.admin_password_hash === "(set)" ? "set" : "unset", "Password for dashboard admin sign-in — set in config, not here."],
+    ["Admin login", s.login_required ? "required" : "not required (open)", "Whether signing in is required to reach the admin sections."],
+    ["Queue deadline", fmtS(s.queue_max_wait_s), "Floor of the adaptive queue deadline — waiters past it (or past the stall limit) are shed with a retryable 429."],
+    ["Stickiness TTL", fmtS(s.stickiness_ttl_s), "How long an x-waypoint-session header keeps landing on the same backend."],
+    ["Probe pace", `${fmt1(s.probe_interval_s)}s / ${fmt1(s.probe_idle_interval_s)}s idle`, "Health-check cadence: fast pace for busy or suspect backends, slow pace for quiet healthy ones."],
+    ["Request timeout", fmtS(s.request_timeout_s), "Timeout applied to requests forwarded upstream."],
   ];
-  $("startup-table").innerHTML = rows.map(([k, v]) =>
-    `<tr><td>${esc(k)}</td><td>${esc(String(v))}</td></tr>`).join("");
+  $("startup-table").innerHTML = rows.map(([k, v, tip]) =>
+    `<tr><td data-tip="${tip}">${esc(k)}</td><td>${esc(String(v))}</td></tr>`).join("");
 }
 
 $("s-save").addEventListener("click", async () => {
