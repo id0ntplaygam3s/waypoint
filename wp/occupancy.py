@@ -75,11 +75,15 @@ STALE_FACTOR = 3
 @dataclass(frozen=True)
 class LiveReading:
     """One parsed /metrics reading: how many engine slots are busy, the
-    raw state string (diagnostics), and the median duration of the
-    engine's recent completed jobs (None = no evidence yet)."""
+    raw state string (diagnostics), the median duration of the
+    engine's recent completed jobs (None = no evidence yet), and the
+    validated fields of the engine's CURRENT job for the dashboard's
+    progress strip (None = no active work, or nothing reported about it
+    beyond the busy count)."""
     busy: int
     state: str | None
     median_dur_s: float | None
+    progress: dict | None = None
 
 
 def _nonneg_int(v):
@@ -88,6 +92,60 @@ def _nonneg_int(v):
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
         return 0
     return v
+
+
+def _int_or_none(v):
+    """A usable count that may simply be absent: junk reads as None (the
+    field does not ride along), never as a guess."""
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        return None
+    return v
+
+
+def _pos_int_or_none(v):
+    """A usable DENOMINATOR (max_tokens, prompt_total): 0 is not one."""
+    n = _int_or_none(v)
+    return n if n else None
+
+
+def _float_or_none(v):
+    """A usable rate or duration: a real number, not a bool, not negative."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if f >= 0 else None
+
+
+def _parse_progress(live: dict, busy: int, queued: int) -> dict | None:
+    """The engine's CURRENT-job fields, validated: what the dashboard's
+    progress strip shows while a box works. Shapes verified live
+    2026-12-25 - Strata fills phase/prompt_read/prompt_total/generated/
+    max_tokens/elapsed_s/tok_s/prefill_tok_s_mean while a job runs;
+    Basalt's live block carries the same core fields plus slot/kv blocks
+    (idle shape verified; its busy shape degrades the same way - absent
+    or junk fields are omitted, and the strip falls back to what is
+    there). None when the engine reports no active work: the tile keeps
+    its idle picture instead of showing a stale or empty bar."""
+    if busy <= 0:
+        return None
+    p = {"queued": queued}
+    phase = live.get("phase")
+    if isinstance(phase, str) and phase.strip():
+        p["phase"] = phase
+    for src, dst in (("elapsed_s", "elapsed_s"), ("tok_s", "tok_s"),
+                     ("prefill_tok_s_mean", "prefill_tok_s")):
+        f = _float_or_none(live.get(src))
+        if f is not None:
+            p[dst] = f
+    for src in ("generated", "prompt_tokens", "prompt_read"):
+        n = _int_or_none(live.get(src))
+        if n is not None:
+            p[src] = n
+    for src in ("max_tokens", "prompt_total"):
+        n = _pos_int_or_none(live.get(src))
+        if n is not None:
+            p[src] = n
+    return p
 
 
 def parse_live(body) -> LiveReading | None:
@@ -128,7 +186,9 @@ def parse_live(body) -> LiveReading | None:
                 and e["duration_s"] > 0]
         if durs:
             med = float(statistics.median(durs))
-    return LiveReading(busy=processing + queued, state=state, median_dur_s=med)
+    busy = processing + queued
+    return LiveReading(busy=busy, state=state, median_dur_s=med,
+                       progress=_parse_progress(live, busy, queued))
 
 
 def metrics_url(st: BackendState) -> str:
@@ -138,17 +198,35 @@ def metrics_url(st: BackendState) -> str:
     return host + "/metrics"
 
 
+def _fresh(st: BackendState, interval_s: float) -> bool:
+    """True when the last published reading is new enough to act on:
+    polling on, a reading exists, and it is not older than STALE_FACTOR
+    poll intervals (missed-cycle territory - the engine may have moved on
+    since)."""
+    if interval_s <= 0 or st.occ_seen is None:
+        return False
+    return time.time() - st.occ_seen <= STALE_FACTOR * interval_s
+
+
 def busy_now(st: BackendState, interval_s: float) -> int:
     """How many engine slots are busy RIGHT NOW per the engine's own last
     report - or 0 when there is nothing usable to act on (polling off,
     never polled, or the reading is older than STALE_FACTOR intervals).
     0 is exactly the pre-feature answer, so every degrade path lands on
     the old behavior."""
-    if interval_s <= 0 or st.occ_seen is None:
-        return 0
-    if time.time() - st.occ_seen > STALE_FACTOR * interval_s:
+    if not _fresh(st, interval_s):
         return 0
     return st.occ_busy
+
+
+def live_now(st: BackendState, interval_s: float) -> dict | None:
+    """The last published current-job progress dict, or None: polling off,
+    never polled, reading stale, or the engine reported no active work.
+    Same freshness gate as busy_now() - a progress strip built on a stale
+    reading would show work that may have ended minutes ago."""
+    if not _fresh(st, interval_s):
+        return None
+    return st.occ_live
 
 
 class OccupancyMonitor:
@@ -232,6 +310,7 @@ class OccupancyMonitor:
         st.occ_busy = reading.busy
         st.occ_state = reading.state
         st.occ_seen = time.time()
+        st.occ_live = reading.progress
         if reading.median_dur_s is not None:
             st.occ_median_s = reading.median_dur_s
         if moved:

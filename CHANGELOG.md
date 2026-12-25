@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.18 — 2026-12-25
+
+- **Added: live progress strips on busy backend tiles.** While a box is
+  actively working (occupancy polling on — `occupancy_interval_s`), the
+  tile's sparkline area swaps for the engine's own current-job report:
+  phase, elapsed time, generation speed, jobs waiting inside the engine,
+  and a progress bar — generated tokens against the client's `max_tokens`
+  cap, or the prompt prefill while the prompt is read (animated
+  indeterminate when the engine reports no cap). Idle — or a stale
+  reading — keeps the hourly decode sparkline exactly as before. The
+  validated fields ride `/_status` as `occ_live`, gated on reading age
+  like `occ_busy`; engines that report nothing about the current job
+  simply keep their sparkline.
+
 ## 0.6.17 — 2026-12-25
 
 - **Fixed: boxes no longer close when a drag releases outside them.**
