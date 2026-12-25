@@ -159,6 +159,30 @@
   .spark { display: block; width: 100%; height: 30px; margin-top: 12px; }
   .sparkcap { font-size: 12px; color: var(--muted); margin-top: 3px; }
 
+  /* ---- live progress strip (busy backend tiles) ------------------------- */
+  .live { margin-top: 12px; }
+  .live-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .live-dot { width: 7px; height: 7px; border-radius: 50%; flex: none;
+          background: var(--accent); box-shadow: 0 0 6px var(--accent);
+          animation: livepulse 1.6s ease-in-out infinite; }
+  @keyframes livepulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  .live-phase { font-size: 12.5px; font-weight: 600; min-width: 0;
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .live-meta { margin-left: auto; flex: none; display: inline-flex;
+          align-items: center; gap: 7px; font: 12px var(--mono);
+          color: var(--muted); white-space: nowrap; }
+  .live-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .live-track { flex: 1; min-width: 0; height: 6px; border-radius: 999px;
+          background: color-mix(in srgb, var(--border2) 45%, transparent);
+          overflow: hidden; }
+  .live-fill { height: 100%; border-radius: 999px; background: var(--accent);
+          box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 40%, transparent); }
+  .live-fill.indet { width: 34%; animation: liveslide 1.5s linear infinite; }
+  @keyframes liveslide { from { transform: translateX(-110%); }
+          to { transform: translateX(400%); } }
+  .live-lab { flex: none; font: 11.5px var(--mono); color: var(--muted);
+          white-space: nowrap; }
+
   /* ---- tables ----------------------------------------------------------- */
   .tablewrap { overflow: auto; border: 1px solid var(--border);
                border-radius: var(--radius); background: var(--panel); }
@@ -1137,6 +1161,65 @@ function sparkSvg(pts) {
       vector-effect="non-scaling-stroke"/></svg>`;
 }
 
+// The busy tile's engine-reported current job (occupancy poll) as a compact
+// progress strip: phase, elapsed/rate, and a generation or prefill bar.
+// occ_live arrives freshness-gated from /_status (occupancy.live_now), so
+// an absent value means "no fresh evidence of work" and the tile keeps its
+// idle sparkline. Shapes verified live 2026-12: Strata fills phase /
+// prompt_read / prompt_total / generated / max_tokens while a job runs;
+// Basalt's live block carries the same core fields (busy shape degraded:
+// whatever the parser found is all the strip shows - never a guess).
+const PHASE_TEXT = {
+  generating: "Generating", reading: "Reading prompt",
+  loading: "Loading model", queued: "Queued", draining: "Draining",
+};
+function liveStrip(s) {
+  const p = s.occ_live;
+  if (!p) return "";
+  const raw = (s.occ_state || "").trim();
+  const phase = p.phase || PHASE_TEXT[raw] ||
+    (p.queued > 0 ? "Queued" : (raw || "Working"));
+  const meta = [];
+  if (p.elapsed_s != null) meta.push(esc(fmtS(p.elapsed_s)));
+  const rate = p.tok_s != null ? p.tok_s : p.prefill_tok_s;
+  if (rate != null && rate > 0) meta.push(esc(fmt1(rate) + " t/s"));
+  if (p.queued > 0) meta.push(`<span class="amber-t">+${p.queued} queued</span>`);
+  // the bar: generation wins once tokens flow (against the client's cap
+  // when known, indeterminate otherwise); with nothing generated yet the
+  // prefill bar reads prompt_read/prompt_total
+  const gen = p.generated || 0;
+  let fill = "", lab = "";
+  if (gen > 0 && p.max_tokens) {
+    const pct = Math.min(100, gen / p.max_tokens * 100);
+    fill = `<div class="live-fill" style="width:${pct.toFixed(1)}%"></div>`;
+    lab = fmtNum(gen) + " / " + fmtNum(p.max_tokens);
+  } else if (gen > 0) {
+    fill = '<div class="live-fill indet"></div>';
+    lab = fmtNum(gen) + " tok";
+  } else if (p.prompt_total) {
+    const read = p.prompt_read != null ? p.prompt_read : (p.prompt_tokens || 0);
+    const pct = Math.min(100, read / p.prompt_total * 100);
+    fill = `<div class="live-fill" style="width:${pct.toFixed(1)}%"></div>`;
+    lab = "prefill " + Math.round(pct) + "%";
+  }
+  const seen = s.occ_seen != null
+    ? agoDur(Date.now() / 1000 - s.occ_seen) : "unknown";
+  const tip = "Engine-reported live progress (GET /metrics, last seen " +
+    seen + "). Bar: tokens generated against the client's max_tokens cap, " +
+    "or prompt prefill while the prompt is read. Queued counts jobs " +
+    "waiting inside the engine.";
+  const row = (fill || lab)
+    ? `<div class="live-row"><div class="live-track">${fill}</div>` +
+      (lab ? `<span class="live-lab">${esc(lab)}</span>` : "") + `</div>`
+    : "";
+  return `<div class="live" data-tip="${esc(tip)}">
+    <div class="live-top"><span class="live-dot"></span>
+      <span class="live-phase">${esc(phase)}</span>
+      <span class="live-meta">${meta.join(" · ")}</span></div>
+    ${row}
+  </div>`;
+}
+
 function renderCards(keepScroll) {
   const st = (view.sparks) || {};
   const live = (status && status.backends) || {};
@@ -1151,6 +1234,7 @@ function renderCards(keepScroll) {
     const s = live[b.id] || {};
     const learned = stats[b.id] || {};
     const pts = st[b.id] || [];
+    const strip = liveStrip(s);
     const eff = b.effective || {};
     const decode = learned.decode_tps;
     const cold = learned.cold_load_s;
@@ -1192,8 +1276,9 @@ function renderCards(keepScroll) {
       <div class="reason">${esc(reasonLine(b, s))}</div>
       <div class="facts">${facts.map(([l, v, t]) =>
         `<div class="fact"><span data-tip="${esc(t)}">${esc(l)}</span><b>${esc(v)}</b></div>`).join("")}</div>
-      ${pts.length >= 2 ? sparkSvg(pts) : ""}
-      <div class="sparkcap" data-tip="Decode tok/s per minute over the last hour (60 one-minute buckets) — gaps are minutes without traffic.">decode tok/s · last hour${pts.length >= 2 ? "" : " · no samples yet"}</div>
+      ${strip || (pts.length >= 2 ? sparkSvg(pts) : "")}
+      ${strip ? "" :
+        `<div class="sparkcap" data-tip="Decode tok/s per minute over the last hour (60 one-minute buckets) — gaps are minutes without traffic.">decode tok/s · last hour${pts.length >= 2 ? "" : " · no samples yet"}</div>`}
     </div>`;
   }).join("");
 }

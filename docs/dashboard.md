@@ -25,7 +25,14 @@ reports one - the hottest card on multi-GPU boxes, with each card's own
 reading in the tooltip - the temperature at which a configured thermal
 guard holds the box out of routing (a dash when no guard is set), VRAM
 used/total, system-wide CPU utilisation, host RAM used/total, last request
-age, and an hourly decode-speed sparkline.
+age, and an hourly decode-speed sparkline. While a box is actively working
+(and occupancy polling is on — `occupancy_interval_s`), the sparkline area
+swaps for a live progress strip built from the engine's own current-job
+report: the phase, elapsed time, generation speed, how many jobs wait
+inside the engine, and a progress bar — generated tokens against the
+client's `max_tokens` cap, or the prompt prefill while the prompt is read
+(an animated indeterminate bar when the engine reports no cap). Idle — or
+a stale reading — keeps the hourly sparkline exactly as before.
 
 Below the cards, a routing preview: the five newest routing decisions in
 the same columns as the Routing tab. Rows are clickable and open the same

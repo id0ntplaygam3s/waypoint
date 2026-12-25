@@ -110,6 +110,13 @@ class BackendState:
     occ_state: str | None = None
     occ_seen: float | None = None
     occ_median_s: float | None = None
+    # Validated fields of the engine's CURRENT job from the same /metrics
+    # poll (occupancy._parse_progress): phase, queued, elapsed_s, tok_s,
+    # generated, max_tokens, prompt_*. Dashboard progress-strip material -
+    # runtime-only, the router never reads it. None when the engine
+    # reports no active work; serve it through occupancy.live_now(),
+    # which gates on reading age like busy_now() does.
+    occ_live: dict | None = None
 
     @property
     def id(self) -> str:
