@@ -990,8 +990,14 @@ function openModal(html, cls) {
   m.className = "modal" + (cls ? " " + cls : "");
   m.innerHTML = html;
   $("overlay").classList.add("open");
+  hideTip();   // a tip from the clicked trigger (e.g. the Edit button) must not float over the panel
+  // move focus into the panel: a trigger left focused behind the overlay is
+  // detached by the next table re-render, and that focusout would kill tips
+  // inside the panel (and the refresh would keep re-focusing the trigger)
+  const f = m.querySelector("input:not([disabled]), select, textarea, button");
+  if (f) f.focus();
 }
-function closeModal() { $("overlay").classList.remove("open"); }
+function closeModal() { $("overlay").classList.remove("open"); hideTip(); }
 $("overlay").addEventListener("click", e => { if (e.target === $("overlay")) closeModal(); });
 
 let toastTimer = null;
@@ -1003,6 +1009,10 @@ let tipTarget = null;
 function showTip(t) {
   const txt = t.getAttribute("data-tip");
   if (!txt) return;
+  // while a modal is open, tips belong to the panel only - a trigger behind
+  // the overlay (re-focused by the auto-refresh, or tabbed to) must not pop
+  const ov = $("overlay");
+  if (ov.classList.contains("open") && !ov.contains(t)) return;
   tipTarget = t;
   tipEl.textContent = txt;
   tipEl.style.display = "block";
@@ -1569,7 +1579,7 @@ function renderBackends(keepScroll) {
       <td class="num mono">${failText(s.failures)}</td>
       <td class="num mono">${s.slots ?? (b.effective && b.effective.slots) ?? b.slots ?? "?"}</td>
       <td style="white-space:nowrap">
-        <button class="accent small" data-edit="${esc(b.id)}" data-tip="Open this backend's settings editor.">Edit</button>
+        <button class="accent small" data-edit="${esc(b.id)}">Edit</button>
         <button class="dots-btn" data-dots="${esc(b.id)}" aria-haspopup="true"
           aria-label="Actions for ${esc(b.id)}">⋯</button></td>
     </tr>`;
