@@ -3,6 +3,15 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.17 — 2026-12-25
+
+- **Fixed: boxes no longer close when a drag releases outside them.**
+  Click-and-drag inside the backend editor (e.g. selecting a temperature
+  to replace it) and releasing the mouse outside the panel closed it,
+  because the browser fires the click on the backdrop. Backdrop close and
+  the routing-card click-away now require the press to have started
+  outside.
+
 ## 0.6.16 — 2026-12-25
 
 - **Fixed: tooltips no longer float over open panels.** The tooltip of the
