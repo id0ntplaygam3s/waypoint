@@ -64,11 +64,19 @@ not correctness.
 ## Exposure and login
 
 Keep the gateway on a private network when `login_required` is false
-(default): anyone who can reach the page can edit the fleet. There is no
-TLS and no rate limiting - put a reverse proxy in front before exposing the
-gateway anywhere else. For anything exposed, set `WP_LOGIN_REQUIRED=true`
+(default): anyone who can reach the page can edit the fleet - and editing
+includes pointing a backend at a server you control, which makes Waypoint
+send your configured engine keys there on the next probe. **Anyone who can
+reach the dashboard can obtain your engine keys.** There is no TLS and no
+rate limiting - put a reverse proxy in front before exposing the gateway
+anywhere else. For anything exposed, set `WP_LOGIN_REQUIRED=true`
 plus an `admin_password_hash` (see [dashboard.md](dashboard.md#admin-login)).
-Client API keys still gate the `/v1/*` surface either way. The container
+Client API keys still gate the `/v1/*` surface either way. Cross-site
+pages cannot drive the admin API at all: mutations under `/admin` require
+a same-origin `Origin` (host:port match, scheme ignored) and an
+`application/json` body, so a hostile page - even one opened by an
+operator on the same network - cannot delete backends or redirect fleet
+traffic through the browser's trust in your dashboard. The container
 runs as a non-root user (uid 10001); config, keys and the learned-stats
 database live on mounts, never in the image.
 

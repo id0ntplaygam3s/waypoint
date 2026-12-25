@@ -9,7 +9,10 @@ Auth model (approval change 8):
 settings.login_required (default false, WP_LOGIN_REQUIRED env): when false the
 /admin/* API is open - anyone who can reach the page may edit. Signed-in
 sessions keep the CSRF guarantee in either mode; client /v1/* keys are
-unaffected.
+unaffected. In both modes, admin mutations (POST/PATCH/DELETE under /admin)
+additionally require a same-origin Origin header (host:port must match the
+request's Host, scheme ignored; no Origin = non-browser caller, allowed) and
+an application/json content type when a body is present.
 """
 from __future__ import annotations
 
@@ -105,6 +108,54 @@ class _BadBody(ValueError):
     """Valid JSON but wrong shape (a bare list/string/number where an object
     belongs). Subclasses ValueError so the admin endpoints' existing guards
     keep working unchanged."""
+
+
+def _same_host_port(origin: str, host: str) -> bool:
+    """True when an Origin header names the same host:port as the request's
+    Host header. The scheme is ignored on purpose (an operator reaches the
+    dashboard over http or https interchangeably - what matters is that the
+    page came from THIS server, not another origin). Browsers omit the port
+    when it is the scheme default and so does Host, so portless matches
+    portless; any stated ports must be equal. Malformed values never match."""
+    try:
+        o = urlparse(origin if "://" in origin else "//" + origin)
+        h = urlparse("//" + host)
+        # .hostname / .port raise ValueError on malformed input (non-numeric
+        # or out-of-range ports) - read them inside the try so bad headers
+        # fail closed as "no match" instead of crashing the handler
+        ok = (o.hostname and h.hostname and o.port == h.port)
+    except ValueError:
+        return False
+    return bool(ok)
+
+
+async def _admin_guard(request) -> Response | None:
+    """Same-origin + JSON-content-type gate for admin mutations (the
+    /admin routes' POST/PATCH/DELETE). Returns the refusing response, or
+    None when the request may proceed.
+
+    Browsers always attach Origin to cross-site fetches and form posts -
+    whatever the mode - so an Origin naming another host:port is another
+    page trying to drive this dashboard: 403. Requests WITHOUT Origin are
+    not browser-driven (curl, scripts, tests) and carry no cookie a third
+    party could ride, so they pass. A body must then declare
+    application/json: form/urlencoded/text-plain posts are the classic
+    no-preflight CSRF shapes, and JSON forces a CORS preflight an attacker
+    page cannot pass anyway."""
+    if request.method not in ("POST", "PATCH", "DELETE"):
+        return None
+    origin = request.headers.get("origin", "")
+    if origin and not _same_host_port(origin, request.headers.get("host", "")):
+        return JSONResponse({"error": "cross-site request blocked"},
+                            status_code=403)
+    body = await request.body()   # cached by Starlette; handlers still read it
+    if body:
+        ctype = request.headers.get("content-type", "")
+        if ctype.split(";", 1)[0].strip().lower() != "application/json":
+            return JSONResponse({"error": "admin mutations require "
+                                          "application/json bodies"},
+                                status_code=403)
+    return None
 
 
 def _as_obj(data) -> dict:
@@ -466,6 +517,9 @@ class App:
 
     # ---------- admin ----------
     async def admin_login(self, request):
+        guard = await _admin_guard(request)
+        if guard is not None:
+            return guard
         try:
             body = _as_obj(await request.json())
         except _BadBody as e:
@@ -488,6 +542,9 @@ class App:
     async def admin_logout(self, request):
         """End this browser's session (other browsers stay signed in).
         SameSite=lax already blocks cross-site posts from carrying the cookie."""
+        guard = await _admin_guard(request)
+        if guard is not None:
+            return guard
         token = request.cookies.get("wp_session", "")
         self.sessions.pop(token, None)
         resp = JSONResponse({"ok": True})
@@ -512,6 +569,9 @@ class App:
         return True
 
     async def admin_api(self, request):
+        guard = await _admin_guard(request)
+        if guard is not None:
+            return guard
         authed = self._admin_authed(request)
         # login_required (default off): false = the admin API is open, so an
         # unauthenticated caller may read AND edit. true = the pre-existing

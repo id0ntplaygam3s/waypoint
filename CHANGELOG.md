@@ -3,6 +3,18 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.21 — 2026-12-25
+
+- **Added: cross-site gate on admin mutations.** `POST`/`PATCH`/`DELETE`
+  under `/admin` (including login/logout) now refuse a request whose
+  `Origin` names a different host:port than the request's `Host` - the
+  scheme is ignored, and requests without `Origin` (scripts, curl) pass.
+  A non-empty body must also declare `application/json`, closing the
+  form-post/no-preflight shape. `/v1/*` and key handling are untouched.
+- **Added: README security warning.** Editing the fleet means dialing
+  engine keys to whatever URL a backend names, so anyone who can reach
+  the dashboard can obtain them - keep it private or require login.
+
 ## 0.6.20 — 2026-12-25
 
 - **Fixed: deleting a backend (or its learned stats) from a signed-in
