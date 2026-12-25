@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.14 — 2026-12-25
+
+Clicking a routing decision now works from the overview, and the decision
+card stops vanishing on its own.
+
+- **Overview rows open the detail cards.** A click (or Enter/Space) on a
+  routing-preview row opens the same two cards the Routing tab shows: the
+  decision-time breakdown and the alternatives comparison. The selection is
+  shared between the two tabs.
+- **The card stays until you dismiss it.** The selected decision is
+  snapshotted on render, so the 200-row decisions ring evicting it while
+  newer entries arrive can no longer make the card disappear mid-read. It
+  closes only deliberately: clicking the row again, or clicking anywhere
+  outside the rows, the open cards and interactive controls - on both tabs.
+  Switching tabs keeps the selection (and the card) alive.
+
 ## 0.6.13 — 2026-12-24
 
 The overview tab tells the fleet story end to end: backend cards, then the

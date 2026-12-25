@@ -24,8 +24,9 @@ used/total, system-wide CPU utilisation, host RAM used/total, last request
 age, and an hourly decode-speed sparkline.
 
 Below the cards, a routing preview: the five newest routing decisions in
-the same columns as the Routing tab, with a **Show more** button that
-opens the full list there - the box itself never expands. After it, recent
+the same columns as the Routing tab. Rows are clickable and open the same
+decision-detail cards as the Routing tab; a **Show more** button opens the
+full list there - the preview box itself never expands. After it, recent
 events: state changes, config edits and sheds, collapsed to the four
 newest rows with a **Show all** button that expands and collapses the list
 in place.
@@ -37,6 +38,17 @@ predicted run, actual run, model and result chips (`OK`, `cancelled`, shed
 markers, and an amber "slower than ETA" chip when the actual exceeded the
 prediction). Filter by backend, model or outcome, or search a request id.
 Use this tab to answer "why did it pick that box" after the fact.
+
+Clicking a row opens two cards under the table: the decision-time breakdown
+(queue wait, cold load, prefill, generation, and the actual end-to-end run
+against the prediction) and the alternatives - what each other backend
+would have cost at that moment. The selection is shared with the overview's
+routing preview and stays open while newer decisions arrive (the card is
+snapshotted, so a busy ring evicting the row cannot make it vanish
+mid-read). It closes only on a deliberate click: the row again, or anywhere
+outside the rows, the open cards and interactive controls (tabs, buttons,
+filters) - on this tab and on the overview. Switching tabs keeps the
+selection alive.
 
 ![Routing tab: decision rows with predicted vs actual run times](screenshot-decision.png)
 
