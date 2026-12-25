@@ -3,6 +3,16 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.20 — 2026-12-25
+
+- **Fixed: deleting a backend (or its learned stats) from a signed-in
+  session threw `Cannot set properties of undefined` instead of deleting.**
+  The admin fetch helper only created its headers object when a request
+  carried a body — but DELETE carries none, so attaching the CSRF token
+  crashed before the request went out. Open-mode sessions (no CSRF token)
+  were unaffected, which is why it hid until someone signed in. Headers
+  now always exist.
+
 ## 0.6.19 — 2026-12-25
 
 - **Changed: the ETA-miss chip is colour-coded by direction.** "▼ faster
