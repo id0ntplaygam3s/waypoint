@@ -64,6 +64,16 @@ curl -s -H 'Authorization: Bearer YOUR_CLIENT_KEY' -H 'Content-Type: application
 The dashboard lives at `http://localhost:4010/`. Full guide:
 [docs/quickstart.md](docs/quickstart.md).
 
+> **Security**: the admin API lets its caller point Waypoint at any URL -
+> and the gateway dials your configured engine keys to whatever URL a
+> backend names. **Anyone who can reach the dashboard can obtain your
+> engine keys.** The default mode has no login at all: keep the gateway on
+> a private network, and set `WP_LOGIN_REQUIRED=true` (behind a TLS
+> reverse proxy) before exposing it anywhere else. Cross-site pages are
+> blocked from driving the admin API, but that does not help against
+> someone who simply opens the page. Details:
+> [docs/operations.md](docs/operations.md#exposure-and-login).
+
 ## Documentation
 
 | | |
