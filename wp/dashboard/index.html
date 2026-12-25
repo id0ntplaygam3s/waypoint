@@ -998,7 +998,12 @@ function openModal(html, cls) {
   if (f) f.focus();
 }
 function closeModal() { $("overlay").classList.remove("open"); hideTip(); }
-$("overlay").addEventListener("click", e => { if (e.target === $("overlay")) closeModal(); });
+// close only on a press that started on the backdrop: a drag that begins
+// inside the panel (e.g. selecting a value) and releases outside must not
+// close the box - the browser fires the click on the backdrop even then.
+let downOnBackdrop = false;
+$("overlay").addEventListener("mousedown", e => { downOnBackdrop = e.target === $("overlay"); });
+$("overlay").addEventListener("click", e => { if (e.target === $("overlay") && downOnBackdrop) closeModal(); });
 
 let toastTimer = null;
 // ---------- hover tooltips: any element carrying data-tip ----------
@@ -1544,10 +1549,14 @@ $("ov-routing-body").addEventListener("keydown", e => {
 // card - same rule on both tabs, so it is only ever dismissed on purpose.
 // Control clicks are navigation, not dismissal: switching tabs keeps the
 // selection (and the card) alive on the tab you land on.
+function dismissOutsideCard(e) {
+  return !e.target.closest("tr[data-rid], #routing-detail, #ov-routing-detail, button, a, select, input, label, summary, th.sortable, [role='button']");
+}
+let downOutsideCard = false;
+document.addEventListener("mousedown", e => { downOutsideCard = dismissOutsideCard(e); });
 document.addEventListener("click", e => {
-  if (e.target.closest("tr[data-rid]")) return;
-  if (e.target.closest("#routing-detail, #ov-routing-detail")) return;
-  if (e.target.closest("button, a, select, input, label, summary, th.sortable, [role='button']")) return;
+  if (!dismissOutsideCard(e)) return;
+  if (!downOutsideCard) return;   // a drag started on a row/card/control must not dismiss on release
   if (!routing.selRid) return;
   routing.selRid = null;
   selSnap = null;
