@@ -918,9 +918,11 @@ async function doLogin(pw) {
 }
 
 async function adminApi(path, method, body) {
-  const opts = { method, credentials: "same-origin" };
+  // headers must exist even without a body: bodyless mutations (DELETE)
+  // still carry the CSRF token
+  const opts = { method, credentials: "same-origin", headers: {} };
   if (body !== undefined) {
-    opts.headers = { "Content-Type": "application/json" };
+    opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
   if (method !== "GET" && csrf) opts.headers["X-CSRF-Token"] = csrf;
