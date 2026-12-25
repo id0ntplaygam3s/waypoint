@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.19 — 2026-12-25
+
+- **Changed: the ETA-miss chip is colour-coded by direction.** "▼ faster
+  than ETA" was amber — the same as a miss in the wrong direction. Faster
+  is good news: it now renders green (the existing palette's success
+  colour); "▲ slower than ETA" stays amber. The tooltip is unchanged.
+
 ## 0.6.18 — 2026-12-25
 
 - **Added: live progress strips on busy backend tiles.** While a box is
