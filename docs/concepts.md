@@ -139,7 +139,9 @@ returns when probes succeed again. A separate discovery poll
 (`discover_interval_s`) reads `/props` and `/v1/models` to fill auto fields
 (models, context window, vision, slots, idle-unload window). Optional
 polling of the engine `/metrics` live block (`occupancy_interval_s`) makes
-traffic that bypasses the gateway visible to routing.
+traffic that bypasses the gateway visible to routing; the same poll feeds
+the dashboard's per-tile progress strip from the engine's current-job
+fields, gated on reading age exactly like routing's busy count.
 
 Backend states you will see in `/_status` and the dashboard:
 

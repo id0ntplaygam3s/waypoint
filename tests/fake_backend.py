@@ -133,6 +133,10 @@ class InFlight:
     tokens: int
     first_token_at: float | None = None
     tokens_emitted: int = 0
+    # /metrics current-job progress fields (0/None = not reported): the
+    # prompt size and the client's raw max_tokens cap
+    prompt_tokens: int = 0
+    cap: int = 0
 
 
 class FakeEngine:
@@ -294,8 +298,12 @@ class FakeEngine:
         prefill_s, decode_s, out_tokens = self._estimate(body)
 
         rid = f"r_{uuid.uuid4().hex[:8]}"
+        cap = body.get("max_tokens") or body.get("max_completion_tokens") or 0
+        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 0:
+            cap = 0
         fin = InFlight(rid=rid, started=time.time(), prefill_s=prefill_s,
-                       decode_s=decode_s, tokens=out_tokens)
+                       decode_s=decode_s, tokens=out_tokens,
+                       prompt_tokens=_count_prompt_tokens(body), cap=cap)
         async with self._lock:
             self.inflight[rid] = fin
         try:
@@ -539,6 +547,28 @@ class FakeEngine:
         # Strata shape: last ~12 COMPLETED jobs, newest first (the live
         # engines replace entries on completion; the fake only appends)
         m["requests"] = list(reversed(self.recent))
+        # current-job progress fields (Strata shape while a job runs): the
+        # OLDEST inflight job represents the box. The gateway's parser
+        # omits absent/null fields, so leaving the keys out when idle is
+        # safe - and matches the real engines' idle nulls.
+        job = min(self.inflight.values(), key=lambda f: f.started,
+                  default=None)
+        if job is not None:
+            m["live"].update({
+                "phase": ("reading the prompt"
+                          if job.first_token_at is None else "generating"),
+                "prompt_tokens": job.prompt_tokens,
+                "prompt_read": job.prompt_tokens,
+                "prompt_total": job.prompt_tokens,
+                # token-scale progress: tokens_emitted counts SSE chunks
+                # and the fake streams one per WORD (2x per nominal token),
+                # so bound it by the token estimate - real engines report
+                # generated <= max_tokens, the strip must see the same
+                "generated": min(job.tokens_emitted, job.tokens),
+                "elapsed_s": round(time.time() - job.started, 1),
+            })
+            if job.cap > 0:
+                m["live"]["max_tokens"] = job.cap
         # Nested hardware block, only when a lever is set (None/empty keeps
         # the keys absent - the guard's "no reading"). gpu_temp = flat scalar
         # shape (Strata 0.1.x); gpus = per-card array shape (Strata 0.2.x /

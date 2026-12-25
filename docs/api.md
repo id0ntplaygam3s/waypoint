@@ -68,8 +68,12 @@ Upstream timeouts are frozen at `request_timeout_s` = 600 s.
 
 Compact machine-readable health: version, per-backend state, latency, slots,
 learned decode, failures, last error, GPU temperature and the hardware facts
-(CPU %, RAM, VRAM), queue depth, shed counters. Used by the Docker
-healthcheck.
+(CPU %, RAM, VRAM), queue depth, shed counters, and — with occupancy
+polling on — the per-backend occupancy fields (`occ_busy`, `occ_state`,
+`occ_seen`) plus the engine-reported current-job progress (`occ_live`:
+phase, queued, elapsed, rates, generated vs caps; freshness-gated like
+`occ_busy`, `null` when there is no fresh evidence of work). Used by the
+Docker healthcheck.
 
 ```bash
 curl -s http://localhost:4010/_status

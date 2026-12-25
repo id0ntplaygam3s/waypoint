@@ -35,7 +35,7 @@ from .backends import BackendState, Prober
 from .config import AUTO_FIELDS, Backend, Config, _coerce_field
 from .discovery import Detected, Discoverer
 from .events import EventLog
-from .occupancy import OccupancyMonitor
+from .occupancy import OccupancyMonitor, live_now
 from .proxy import Proxy
 from .router import Router
 from .stats import Learner
@@ -389,7 +389,12 @@ class App:
                                "vram_total": st.vram_total,
                                "occ_busy": st.occ_busy,
                                "occ_state": st.occ_state,
-                               "occ_seen": st.occ_seen}
+                               "occ_seen": st.occ_seen,
+                               # current-job progress for the dashboard's
+                               # tile strip; None unless the engine reports
+                               # active work and the reading is fresh
+                               "occ_live": live_now(
+                                   st, self.config.settings.occupancy_interval_s)}
                          for bid, st in self.states.items()},
             "queued": len(self.router.waiting),
             "decisions": self.router.decisions[-50:],

@@ -13,8 +13,8 @@ import pytest
 from conftest import mk_job, mk_state
 from wp.backends import InFlightHandle, State
 from wp.config import Backend, Config, Settings
-from wp.occupancy import (OccupancyMonitor, busy_now, metrics_url,
-                          parse_live)
+from wp.occupancy import (OccupancyMonitor, busy_now, live_now,
+                          metrics_url, parse_live)
 from wp.router import Router
 from wp.stats import Learner
 
@@ -99,6 +99,80 @@ def test_parse_live_median_duration():
                        "requests": []}).median_dur_s is None
 
 
+def test_parse_live_progress_fields():
+    """The engine's CURRENT-job fields ride along with the busy count and
+    become the dashboard's progress strip. Shapes verified live 2026-12:
+    Strata reports prompt_read/prompt_total/max_tokens/phase while a job
+    runs; absent or null fields are omitted, never guessed."""
+    r = parse_live({"live": {"state": "reading", "queued": 0,
+                             "phase": "reading the prompt",
+                             "prompt_tokens": 93072, "prompt_read": 72681,
+                             "prompt_total": 93072, "generated": 0,
+                             "max_tokens": 32768, "elapsed_s": 39.0,
+                             "tok_s": None, "prefill_tok_s_mean": 1860.6}})
+    assert r.busy == 1
+    p = r.progress
+    assert p["phase"] == "reading the prompt"
+    assert p["queued"] == 0
+    assert p["prompt_read"] == 72681 and p["prompt_total"] == 93072
+    assert p["prompt_tokens"] == 93072
+    assert p["generated"] == 0 and p["max_tokens"] == 32768
+    assert p["elapsed_s"] == 39.0 and p["prefill_tok_s"] == 1860.6
+    assert "tok_s" not in p               # null reported: the field does not ride
+
+
+def test_parse_live_progress_generating():
+    r = parse_live({"live": {"state": "generating", "queued": 2,
+                             "phase": "thinking", "generated": 211,
+                             "max_tokens": 512, "elapsed_s": 3.0,
+                             "tok_s": 85.3}})
+    assert r.busy == 3                    # 1 in process + 2 waiting
+    p = r.progress
+    assert p["generated"] == 211 and p["queued"] == 2
+    assert p["tok_s"] == 85.3 and p["elapsed_s"] == 3.0
+    assert p["phase"] == "thinking"
+
+
+def test_parse_live_progress_none_when_idle():
+    """No active work -> no progress dict: the tile keeps its sparkline."""
+    assert parse_live({"live": {"state": "idle",
+                                "queued": 0}}).progress is None
+    assert parse_live({"live": {"state": "unloaded",
+                                "queued": 0}}).progress is None
+    # the Basalt idle shape: nulls plus slot/kv blocks are not work
+    r = parse_live({"live": {"state": "idle", "prompt_tokens": None,
+                             "generated": None, "elapsed_s": None,
+                             "tok_s": None, "phase": None, "queued": 0,
+                             "slots": {"total": 1, "active": 0,
+                                       "queue_depth": 0}}})
+    assert r.progress is None
+
+
+def test_parse_live_progress_queued_only():
+    """A waiting job with nothing in process still reads as work (the
+    router pumps it): the strip shows the queue, no bar."""
+    r = parse_live({"live": {"state": "idle", "queued": 2}})
+    assert r.busy == 2
+    assert r.progress == {"queued": 2}
+
+
+def test_parse_live_progress_junk_is_dropped():
+    """One bad field must not poison the reading: junk numerics are
+    omitted, good ones survive, nothing raises."""
+    r = parse_live({"live": {"state": "generating", "queued": "3",
+                             "phase": 123, "generated": "x",
+                             "elapsed_s": -1, "tok_s": True,
+                             "max_tokens": 0, "prompt_read": 10,
+                             "prompt_total": None}})
+    p = r.progress
+    assert p is not None and r.busy == 1  # junk queued count reads 0
+    assert p["queued"] == 0
+    assert "phase" not in p and "generated" not in p
+    assert "elapsed_s" not in p and "tok_s" not in p
+    assert "max_tokens" not in p          # 0 is not a usable denominator
+    assert p["prompt_read"] == 10
+
+
 def test_metrics_url_strips_v1():
     st = mk_state("a")
     assert metrics_url(st) == "http://a.test/metrics"
@@ -122,6 +196,25 @@ def test_busy_now_gates_on_age():
     never = mk_state("b")
     never.occ_busy = 2
     assert busy_now(never, 2.0) == 0         # occ_seen is None
+
+
+def test_live_now_gates_on_age():
+    """The progress strip rides the SAME freshness gate as busy_now: a
+    stale reading would show work that may have ended minutes ago."""
+    st = mk_state("a")
+    st.occ_live = {"generated": 5}
+    st.occ_seen = time.time()
+    assert live_now(st, 2.0) == {"generated": 5}          # fresh
+    st.occ_seen = time.time() - 7.0                       # past 3 intervals
+    assert live_now(st, 2.0) is None
+    assert live_now(st, 0.0) is None                      # polling off
+    never = mk_state("b")
+    never.occ_live = {"generated": 5}
+    assert live_now(never, 2.0) is None                   # never polled
+    # an idle engine publishes None: nothing to show even when fresh
+    st.occ_seen = time.time()
+    st.occ_live = None
+    assert live_now(st, 2.0) is None
 
 
 # ---------- the poller ----------
@@ -178,6 +271,9 @@ async def test_reading_lands_on_state():
     assert st.occ_state == "generating"
     assert st.occ_seen is not None
     assert st.occ_median_s == 4.0
+    # the current-job fields publish too: busy via processing + queue, no
+    # job detail in this shape, so only the queue count rides
+    assert st.occ_live == {"queued": 1}
 
 
 async def test_unreadable_polls_keep_the_last_reading():
@@ -406,6 +502,13 @@ async def test_e2e_direct_traffic_is_visible_and_holds_the_box(
         await asyncio.sleep(0.5)             # it is generating by now
         st = await _wait_status(c, "s1", lambda e: e["occ_busy"] >= 1)
         assert st["occ_state"] == "generating"
+        # the engine's current-job fields ride /_status as occ_live:
+        # validated, bounded by the job's token estimate, no cap guessed
+        lv = st["occ_live"]
+        assert isinstance(lv, dict)
+        assert lv["queued"] == 0
+        assert 0 <= lv["generated"] <= 32
+        assert lv["elapsed_s"] >= 0
         # the raw picture rides the public view too
         view = (await c.get("/_view")).json()
         b0 = view["backend_list"][0]
@@ -424,6 +527,7 @@ async def test_e2e_direct_traffic_is_visible_and_holds_the_box(
         await job                            # direct job completes
         st = await _wait_status(c, "s1", lambda e: e["occ_busy"] == 0)
         assert st["occ_state"] in ("idle", "unloaded")
+        assert st["occ_live"] is None        # drained: no work to show
 
 
 async def test_e2e_feature_off_keeps_the_slot_blind_picture(
