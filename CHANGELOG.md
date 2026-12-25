@@ -7,8 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
 
 - **Fixed: tooltips no longer float over open panels.** The tooltip of the
   button that opened a modal — the Backends table's Edit button — stayed on
-  screen over the dialog. Tooltips are now cleared when a modal opens and
-  when it closes.
+  screen over the dialog, and the auto-refresh's focus restore re-focused it
+  every tick, popping its tip over the panel again. Tooltips are now cleared
+  when a modal opens and closes, suppressed for targets outside the open
+  panel, and the Edit button no longer carries a tip (self-explanatory).
 
 ## 0.6.15 — 2026-12-25
 
