@@ -602,6 +602,88 @@ async def test_admin_open_mode_allows_anonymous_edits(fake_launcher,
         assert r.status_code == 200
 
 
+async def test_admin_mutations_are_same_origin_and_json_only(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """Cross-site gate on /admin POST/PATCH/DELETE (0.6.21): an Origin
+    naming another host:port is another page driving this dashboard - 403,
+    scheme ignored. No Origin = non-browser caller, allowed. A body must
+    declare application/json (forms/text-plain are the no-preflight CSRF
+    shapes). /v1 and key handling are untouched."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])   # open mode: the guard is the only gate
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+    host = base.split("://", 1)[1]                    # 127.0.0.1:PORT
+    other_port = host.rsplit(":", 1)[0] + ":1"        # same host, wrong port
+    new_b = {"id": "s9", "name": "Server 9",
+             "base_url": "http://192.0.2.99:3070/v1",
+             "models": [MODEL], "slots": 1}
+
+    async with _client(base) as c:
+        # another host, another port on our host, sandboxed "null" origin,
+        # and a malformed (out-of-range) port that must fail closed
+        for origin in ("http://evil.example", f"http://{other_port}",
+                       "https://evil.example", "null",
+                       f"http://{host}:99999"):
+            r = await c.post("/admin/api/backends", json=new_b,
+                             headers={"Origin": origin})
+            assert r.status_code == 403, origin
+            assert "cross-site" in r.json()["error"]
+        # the gate covers every mutation verb and the login/logout routes
+        r = await c.patch("/admin/api/settings", json={"best_order": ["a"]},
+                          headers={"Origin": "http://evil.example"})
+        assert r.status_code == 403
+        r = await c.delete("/admin/api/backends/s9",
+                           headers={"Origin": "http://evil.example"})
+        assert r.status_code == 403
+        r = await c.post("/admin/login", json={"password": ADMIN_PW},
+                         headers={"Origin": "http://evil.example"})
+        assert r.status_code == 403
+        r = await c.post("/admin/logout", json={},
+                         headers={"Origin": "http://evil.example"})
+        assert r.status_code == 403
+
+        # scheme ignored: http and https of the SAME host:port both pass
+        r = await c.post("/admin/api/backends", json=new_b,
+                         headers={"Origin": f"https://{host}"})
+        assert r.status_code == 200
+        # a bodyless mutation needs no content type
+        r = await c.delete("/admin/api/backends/s9",
+                           headers={"Origin": f"http://{host}"})
+        assert r.status_code == 200
+
+        # a body must be JSON: text/plain and no content type at all are the
+        # classic no-preflight CSRF shapes
+        r = await c.post("/admin/api/backends", content=json.dumps(new_b),
+                         headers={"Content-Type": "text/plain",
+                                  "Origin": f"http://{host}"})
+        assert r.status_code == 403
+        r = await c.post("/admin/api/backends", content=json.dumps(new_b),
+                         headers={"Origin": f"http://{host}"})
+        assert r.status_code == 403
+        # charset suffix on the JSON type is fine
+        r = await c.post("/admin/api/backends", content=json.dumps(new_b),
+                         headers={"Content-Type": "application/json; charset=utf-8",
+                                  "Origin": f"http://{host}"})
+        assert r.status_code == 200
+        await c.delete("/admin/api/backends/s9")
+
+        # no Origin at all: scripts and curl keep working (open mode)
+        r = await c.post("/admin/api/backends", json=new_b)
+        assert r.status_code == 200
+        await c.delete("/admin/api/backends/s9")
+
+        # GETs are never gated, and /v1 is untouched by this guard
+        assert (await c.get("/admin/api/overview",
+                            headers={"Origin": "http://evil.example"})
+                ).status_code == 200
+        r = await c.get("/v1/models",
+                        headers={"Origin": "http://evil.example",
+                                 "Authorization": f"Bearer {API_KEY}"})
+        assert r.status_code == 200
+
+
 async def test_admin_backends_auto_manual_semantics(fake_launcher,
                                                     waypoint_launcher, tmp_path):
     """0.3.5 admin API: a value sent via POST/PATCH pins the field (manual),

@@ -11,6 +11,11 @@ handlers). Everything below was exercised against a live gateway.
 - **Admin API** (`/admin/*`): open when `login_required` is false; when
   true, mutations require the `wp_session` cookie from login plus the
   `x-csrf-token` header (see [dashboard.md](dashboard.md#admin-login)).
+  In both modes, `POST`/`PATCH`/`DELETE` under `/admin` additionally
+  reject cross-site requests: an `Origin` header naming a different
+  host:port than the request's `Host` gets `403` (the scheme is ignored),
+  and a request body must declare `application/json`. Requests without
+  `Origin` (scripts, curl) are unaffected.
 
 ## Client API
 
@@ -91,6 +96,12 @@ engine reports a per-card array), `decisions`, `events`, `kpis`, `queued`,
 All under `/admin/api/{sub}` (the catch-all admin route). When
 `login_required` is false these are open to anyone who can reach the host;
 when true, every mutation needs the session cookie and `x-csrf-token`.
+Every mutation (including `/admin/login` and `/admin/logout`) also passes
+the cross-site gate: an `Origin` that names a different host:port than
+`Host` is refused with `403 cross-site request blocked` (scheme ignored),
+and a non-empty body without `Content-Type: application/json` is refused
+with `403`. `GET`s and bodyless mutations are exempt from the type rule;
+`/v1/*` and key handling are unaffected.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
