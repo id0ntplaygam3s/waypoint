@@ -990,8 +990,9 @@ function openModal(html, cls) {
   m.className = "modal" + (cls ? " " + cls : "");
   m.innerHTML = html;
   $("overlay").classList.add("open");
+  hideTip();   // a tip from the clicked trigger (e.g. the Edit button) must not float over the panel
 }
-function closeModal() { $("overlay").classList.remove("open"); }
+function closeModal() { $("overlay").classList.remove("open"); hideTip(); }
 $("overlay").addEventListener("click", e => { if (e.target === $("overlay")) closeModal(); });
 
 let toastTimer = null;

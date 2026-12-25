@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.6.16 — 2026-12-25
+
+- **Fixed: tooltips no longer float over open panels.** The tooltip of the
+  button that opened a modal — the Backends table's Edit button — stayed on
+  screen over the dialog. Tooltips are now cleared when a modal opens and
+  when it closes.
+
 ## 0.6.15 — 2026-12-25
 
 Tooltips everywhere they help: every tab now explains itself on hover.
