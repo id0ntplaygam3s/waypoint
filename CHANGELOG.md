@@ -3,6 +3,25 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.7.1 — 2026-12-25
+
+- **Fixed: engine-family badges mislabelled derivative engines.** The
+  0.7.0 fingerprint rules read shapes shared across the llama.cpp family:
+  Strata and Basalt serve the same `/props` pair as llama.cpp, so every
+  engine matched the llama.cpp rule, while the Strata `/metrics` rule
+  (live.slots + tok_s + engine) misfired on Basalt's identically-shaped
+  live block and missed Strata 0.1.79, which sends no `live.slots`.
+  Two pollers writing last-write-wins also made a double-matching engine
+  oscillate between badges.
+- **Changed: identity is now the engine's own `/health` service string**
+  (exact family-id match; 'strata'/'basalt' verified verbatim across the
+  live fleet 2026-12-25), resolved at display time as pin > service >
+  stored fingerprint. The fast health prober already fetches `/health` on
+  every backend - zero extra requests. The `/props` pair remains as a
+  family-shape fallback for engines that do not self-report; the Strata
+  `/metrics` rule and the thermal poller's fingerprint piggyback are
+  removed.
+
 ## 0.7.0 — 2026-12-25
 
 - **Added: engine-profile registry and dashboard family badge.**

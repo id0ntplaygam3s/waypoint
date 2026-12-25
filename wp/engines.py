@@ -17,10 +17,14 @@ Three rules keep this from becoming a graveyard of speculative adapters:
    clutter that rots, not support.
 2. Fingerprinting never makes extra requests. It classifies payloads the
    existing polls already fetched (/health, /props, /v1/models, /metrics).
-3. Ambiguity resolves to "generic". A family is claimed only on multiple
-   strong signals, and the manual ``engine`` pin on a backend (config) always
-   wins over a fingerprint - same manual > detected > default order as
-   AUTO_FIELDS in config.py.
+3. Ambiguity resolves to "generic". A family is claimed only on strong
+   signals, and the manual ``engine`` pin on a backend (config) always wins
+   over a fingerprint - same manual > detected > default order as
+   AUTO_FIELDS in config.py. A first-party self-report (``/health``
+   ``service``, exact family-id match) outranks shape inference: engines
+   derived from one another serve their parent's shapes (every llama.cpp
+   derivative sends the same ``/props`` pair), so a shared-shape rule can
+   never name a derivative - only its own service string can.
 """
 from __future__ import annotations
 
@@ -79,7 +83,11 @@ PROFILES: dict = {p.family: p for p in (
             "('image' present = vision), data[].meta.n_ctx; legacy "
             "top-level models[] mirror. "
             "/metrics: Prometheus text (ignored for hardware). "
-            "503 mid-load is normal, /health is auth-exempt and non-waking."),
+            "503 mid-load is normal, /health is auth-exempt and non-waking. "
+            "The /props pair is SHARED by llama.cpp derivatives (Strata and "
+            "Basalt serve it verbatim - probe 2026-12-25), so the props "
+            "fingerprint claims the family shape only; derivatives name "
+            "themselves via /health service and that wins at display time."),
     ),
     EngineProfile(
         family="strata",
@@ -102,16 +110,19 @@ PROFILES: dict = {p.family: p for p in (
             "/health: status/model/loaded/service/max_context; 0.2.x adds "
             "loading + a version string; 0.1.79 adds family (the MODEL "
             "family, e.g. 'qwen4' - NOT this registry's engine family), "
-            "images, image_generation. "
+            "images, image_generation. service='strata' verbatim on 0.2.x "
+            "AND 0.1.79 (fleet probe 2026-12-25) - the identity signal. "
             "reasoning_content in stream deltas AND non-stream message."),
     ),
     EngineProfile(
         family="basalt",
         label="Basalt",
-        verified="2026-12-25 live (progress fields)",
-        # No fingerprint: Basalt and Strata share the per-card hardware shape
-        # and Basalt's identifying payload has not been verified, so a
-        # guessy rule would mislabel. Set the manual `engine` pin instead.
+        verified="2026-12-25 live (progress fields, /health service)",
+        # No SHAPE rule: Basalt serves the llama.cpp-family /props pair and
+        # the Strata-style per-card hardware shape, so no shape rule can
+        # name it. Its identity is the engine's own /health service string
+        # ('basalt', live-verified 2026-12-25). The manual `engine` pin
+        # still wins over both.
         gaps=(
             ("verified", "live block never sends prompt_read/prompt_total - "
                          "no prefill progress bar while 'reading the prompt' "
@@ -165,37 +176,57 @@ def _is_dict(v) -> bool:
     return isinstance(v, dict)
 
 
-def fingerprint(props=None, models=None, health=None, metrics=None) -> str:
+def family_from_service(svc) -> str:
+    """Map an engine's self-reported /health service string to a family id.
+
+    Strict on purpose: exact match against known family ids only ('generic'
+    excluded - nothing self-reports as the fallback). The live fleet reports
+    'strata'/'basalt' verbatim (verified 2026-12-25 across four engines).
+    Case variants and unknown strings are NOT guessed - they return "" and
+    the shape fallback may still apply.
+    """
+    if not isinstance(svc, str):
+        return ""
+    fam = svc.strip()
+    return fam if fam in PROFILES and fam != "generic" else ""
+
+
+def fingerprint(props=None, models=None, health=None) -> str:
     """Classify engine payloads already fetched by existing polls.
 
-    Returns a family id, or "" when nothing matches (generic). Rules are
-    deliberately strict - a wrong badge is worse than no badge, and the
+    Returns a family id, or "" when nothing matches (generic). Ordered
+    strongest signal first - a wrong badge is worse than no badge, and the
     manual engine pin overrides everything anyway:
 
-    llamacpp: /props carries BOTH total_slots (int >= 1) and a
-        default_generation_settings dict (verified b13595 shape; two
-        signals from one endpoint, no other known engine uses both).
-    strata:   /metrics carries live.slots + live.tok_s AND an engine dict
-        (the verified Strata metrics shape; three signals).
+    1. health.service: the engine's own first-party identity, exact
+       family-id match (family_from_service). Verified verbatim on the live
+       fleet 2026-12-25 ('strata', 'basalt'). Outranks every shape rule
+       because derivatives of one engine serve the parent's shapes, so
+       shape alone can never name a derivative.
+    2. llamacpp /props pair: total_slots (int >= 1) AND a
+       default_generation_settings dict (verified b13595 shape). This
+       claims the llama.cpp FAMILY shape - Strata/Basalt serve it too -
+       so it is a fallback for engines that do not self-report; display
+       resolution prefers the service string when present.
 
-    basalt has NO rule on purpose - see its profile note.
+    basalt/strata have no SHAPE rule on purpose: their identifying signal
+    is the service string, not a shape. (The old Strata /metrics rule -
+    live.slots + tok_s + engine - was removed in 0.7.1: it misfires on
+    Basalt's identically-shaped live block and misses Strata 0.1.79,
+    which sends no live.slots at all.)
     """
+    if _is_dict(health):
+        fam = family_from_service(health.get("service"))
+        if fam:
+            return fam
     if _is_dict(props):
         ts = props.get("total_slots")
         if (isinstance(ts, int) and not isinstance(ts, bool) and ts >= 1
                 and _is_dict(props.get("default_generation_settings"))):
             return "llamacpp"
-    if _is_dict(metrics):
-        live = metrics.get("live")
-        if (_is_dict(live) and _is_dict(live.get("slots"))
-                and "tok_s" in live and _is_dict(metrics.get("engine"))):
-            return "strata"
-    # health and models are accepted for future rules / caller symmetry but
-    # carry no WIRED identifying signal today. Candidate spotted 2026-12-25
-    # (read-only probe): /health carries service='strata'/'basalt' on the
-    # live engines - a strong first-party signal, but unverified across
-    # versions and not yet wired; do not guess from it.
-    del health, models
+    # models is accepted for caller symmetry but carries no identifying
+    # signal today (/v1/models data[].id names the model, not the engine).
+    del models
     return ""
 
 

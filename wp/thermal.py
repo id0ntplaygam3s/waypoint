@@ -56,7 +56,6 @@ import time
 import httpx
 
 from .backends import BackendState, State
-from .engines import fingerprint
 
 log = logging.getLogger("waypoint.thermal")
 
@@ -200,15 +199,12 @@ class ThermalGuard:
     """Slow-cadence temperature poller + hysteresis latch per backend."""
 
     def __init__(self, states: dict[str, BackendState], *,
-                 interval: float = 20.0, on_change=None, detected=None):
+                 interval: float = 20.0, on_change=None):
         self.states = states
         self.interval = interval          # 0 disables polling entirely
         # callback(backend_id, held: bool, temp_c: float) on engage/release;
         # sync or async, delivered like the prober's on_event
         self.on_change = on_change
-        # optional Detected store (0.7.0): the family fingerprint rides on
-        # the /metrics body this poller already fetches - zero extra HTTP.
-        self.detected = detected
         self._task: asyncio.Task | None = None
         self._client: httpx.AsyncClient | None = None
         self._stop = asyncio.Event()
@@ -267,14 +263,6 @@ class ThermalGuard:
             if r.status_code != 200:
                 return                    # unknown reading; keep last value
             body = r.json()
-            # family fingerprint (0.7.0): piggybacks this poll - the Strata
-            # shape lives in /metrics, which discovery never fetches. Only
-            # written when the body actually matches; junk never clears it.
-            if self.detected is not None:
-                fam = fingerprint(metrics=body)
-                if fam:
-                    self.detected.update(st.backend.id, {"family": fam},
-                                         source="metrics")
             hw = parse_hardware(body)
             # a custom temp_url may answer with a bare top-level reading
             # instead of a hardware block - parse_temp still owns that path

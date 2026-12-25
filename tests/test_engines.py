@@ -1,10 +1,10 @@
-"""Engine profiles (wp/engines.py): fingerprint strictness, pin precedence,
-profile/gap lookup. Payload fixtures are the VERIFIED wire shapes: llama.cpp
-b13595 /props (test_discovery.py) and the Strata /metrics shape the fake
-backend mimics (tests/fake_backend.py).
-"""
-from wp.engines import (GENERIC, PROFILES, family_for, fingerprint, gaps_for,
-                        known_families, profile)
+"""Engine profiles (wp/engines.py): fingerprint strictness, service
+identity, pin precedence, profile/gap lookup. Payload fixtures are the
+VERIFIED wire shapes: the llama.cpp b13595 /props pair (test_discovery.py)
+and the /health service strings probed live across the fleet 2026-12-25
+('strata' on three engines, 'basalt' on one)."""
+from wp.engines import (GENERIC, PROFILES, family_for, family_from_service,
+                        fingerprint, gaps_for, known_families, profile)
 
 
 # ---------- fixtures: verified shapes ----------
@@ -13,16 +13,44 @@ LLAMACPP_PROPS = {"total_slots": 4,
                   "modalities": {"vision": True},
                   "default_generation_settings": {"n_ctx": 8192}}
 
-STRATA_METRICS = {
-    "engine": {"model": "test-model", "version": "0.2.31-cuda12",
-               "max_context": 32768},
-    "live": {"state": "generating", "queued": 0,
-             "slots": {"total": 1, "active": 1, "queue_depth": 0},
-             "tok_s": 42.0,
-             "phase": "generating", "generated": 120, "max_tokens": 512,
-             "prompt_read": 300, "prompt_total": 1200},
-    "hardware": {"gpus": [{"index": 0, "temp": 55, "util": 80}]},
-}
+# 0.7.1: /metrics no longer fingerprints anything. The old Strata rule
+# (live.slots + tok_s + engine dict) misfired on Basalt - its live block
+# has the same shape - and missed Strata 0.1.79, which sends no live.slots
+# at all. Engine identity is the /health service string, not a metrics
+# shape. (The old fixture is gone on purpose; the lesson lives in
+# engines.py.)
+
+
+# ---------- service identity: first-party, exact ids only ----------
+
+def test_family_from_service_exact_known_ids():
+    # verbatim values observed on the live fleet 2026-12-25
+    assert family_from_service("strata") == "strata"
+    assert family_from_service("basalt") == "basalt"
+    assert family_from_service("llamacpp") == "llamacpp"
+    assert family_from_service(" strata ") == "strata"   # whitespace only
+    # 'generic' is the fallback bucket - nothing self-reports as it
+    assert family_from_service("generic") == ""
+    # case variants and near-misses are NOT guessed (wrong badge > no badge)
+    assert family_from_service("Strata") == ""
+    assert family_from_service("llama.cpp") == ""
+    assert family_from_service("fake") == ""
+    # junk never claims
+    assert family_from_service("") == ""
+    assert family_from_service(None) == ""
+    assert family_from_service(42) == ""
+
+
+def test_fingerprint_service_beats_shared_props_shape():
+    # every llama.cpp derivative serves the same /props pair; only the
+    # service string can name one (0.7.1 fleet lesson)
+    assert fingerprint(health={"service": "strata"},
+                       props=LLAMACPP_PROPS) == "strata"
+    assert fingerprint(health={"service": "basalt"},
+                       props=LLAMACPP_PROPS) == "basalt"
+    # unknown service string: no identity, the shape fallback still applies
+    assert fingerprint(health={"service": "fake"},
+                       props=LLAMACPP_PROPS) == "llamacpp"
 
 
 # ---------- fingerprint: claims a family only on strong signals ----------
@@ -41,31 +69,15 @@ def test_fingerprint_llamacpp_single_signal_is_not_enough():
                               "default_generation_settings": {}}) == ""
 
 
-def test_fingerprint_strata_metrics():
-    assert fingerprint(metrics=STRATA_METRICS) == "strata"
-
-
-def test_fingerprint_strata_needs_the_whole_shape():
-    # live.slots without tok_s and no engine block: not the Strata shape
-    assert fingerprint(metrics={"live": {"slots": {"total": 1}}}) == ""
-    # full live block but no engine dict
-    m = dict(STRATA_METRICS)
-    m.pop("engine")
-    assert fingerprint(metrics=m) == ""
-    # engine + tok_s but live without slots
-    m = dict(STRATA_METRICS)
-    m["live"] = {"tok_s": 1.0}
-    assert fingerprint(metrics=m) == ""
-
-
 def test_fingerprint_no_payloads_is_generic():
     assert fingerprint() == ""
-    assert fingerprint(props=None, models=None, health=None, metrics=None) == ""
+    assert fingerprint(props=None, models=None, health=None) == ""
 
 
 def test_fingerprint_ignores_junk():
-    assert fingerprint(props="llama.cpp rocks", metrics=42) == ""
+    assert fingerprint(props="llama.cpp rocks") == ""
     assert fingerprint(health={"status": "ok"}) == ""
+    assert fingerprint(health={"service": 42}) == ""
     assert fingerprint(models={"data": [{"id": "m"}]}) == ""
 
 
@@ -73,13 +85,13 @@ def test_fingerprint_ignores_junk():
 
 def test_family_for_pin_wins_over_fingerprint():
     # an operator naming an engine we have no profile for is honoured as-is
-    assert family_for(pin="basalt", metrics=STRATA_METRICS) == "basalt"
+    assert family_for(pin="basalt", health={"service": "strata"}) == "basalt"
     assert family_for(pin=" my-engine ", props=LLAMACPP_PROPS) == "my-engine"
 
 
 def test_family_for_empty_pin_falls_through_to_fingerprint():
     assert family_for(pin="", props=LLAMACPP_PROPS) == "llamacpp"
-    assert family_for(pin="   ", metrics=STRATA_METRICS) == "strata"
+    assert family_for(pin="   ", health={"service": "strata"}) == "strata"
     assert family_for() == ""
 
 
@@ -102,13 +114,14 @@ def test_every_profile_has_family_and_label():
             assert text
 
 
-def test_basalt_is_pin_only_and_documents_its_gaps():
-    # Basalt is deliberately pin-only (see engines.py): it shares the
-    # per-card hardware shape with Strata and has no verified identifying
-    # payload, so no fingerprint rule exists for it. Its verified gaps must
-    # survive so the dashboard/prose stays honest about prefill + metrics.
-    assert "basalt" not in {fingerprint(metrics=STRATA_METRICS),
-                            fingerprint(props=LLAMACPP_PROPS)}
+def test_basalt_is_service_identified_and_documents_its_gaps():
+    # Basalt has no SHAPE rule (0.7.1): it serves the llama.cpp-family
+    # /props pair and the Strata-style hardware shape, so shape alone can
+    # never name it. Identity is the /health service string. Its verified
+    # gaps must survive so the dashboard/prose stays honest about prefill
+    # + metrics.
+    assert family_from_service("basalt") == "basalt"
+    assert fingerprint(props=LLAMACPP_PROPS) == "llamacpp"  # shape, not basalt
     fam = family_for(pin="basalt")
     assert fam == "basalt"
     texts = " ".join(t for _, t in gaps_for(fam))
