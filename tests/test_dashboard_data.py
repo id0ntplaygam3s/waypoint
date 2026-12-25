@@ -478,3 +478,32 @@ async def test_public_feed_gates_admin_only_fields(
         sl = (await c.get("/admin/api/dashboard")).json()
         assert "config" in {e["kind"] for e in sl["events"]}
         assert sl["backend_list"][0]["base_url"]
+
+
+# ---------- family badge resolution (0.7.0) ----------
+
+def test_backend_dict_family_pin_wins_over_fingerprint():
+    """The family badge resolves server-side: the manual engine pin beats
+    the stored fingerprint; unknown ids pass through as their own label."""
+    from wp.config import Backend
+    from wp.server import _backend_dict
+    st = mk_state("a")
+    st.detected = {"family": "strata"}
+    b = Backend(id="a", name="A", base_url="http://192.0.2.10/v1",
+                engine="basalt")
+    d = _backend_dict(b, public=False, st=st)
+    assert d["family"] == "basalt"                  # pin wins
+    assert d["family_label"] == "Basalt"            # registry label
+    b2 = Backend(id="a", name="A", base_url="http://192.0.2.10/v1")
+    d2 = _backend_dict(b2, public=False, st=st)
+    assert d2["family"] == "strata"
+    assert d2["family_label"] == "Strata"
+    # unknown family id: the raw string is its own label
+    b3 = Backend(id="a", name="A", base_url="http://192.0.2.10/v1",
+                 engine="weird-engine")
+    d3 = _backend_dict(b3, public=False, st=None)
+    assert d3["family"] == "weird-engine"
+    assert d3["family_label"] == "weird-engine"
+    # no pin, no state: no family
+    d4 = _backend_dict(b2, public=False, st=None)
+    assert d4["family"] == ""

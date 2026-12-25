@@ -50,6 +50,26 @@ go in `docs/config-reference.md`, endpoints in `docs/api.md`, behaviour in
 `scripts/docs_coverage.py` lists config keys and routes that no page
 mentions.
 
+## Adding a new engine
+
+Engine knowledge lives in one registry: `wp/engines.py` (the module
+docstring is authoritative). Rules:
+
+1. **Verify first.** Run the engine and check the cells in
+   `docs/compatibility.md`: chat/usage, stream/`[DONE]`, reasoning field
+   name, tools, health probe, error shape. Documented-only knowledge gets
+   a matrix row, NOT a profile - an unverified parser is clutter that rots.
+2. Add an `EngineProfile`: family id, label, `verified` (date + method),
+   short high-confidence `gaps`, `shape_notes`.
+3. Add a fingerprint rule only on multiple strong signals from payloads
+   existing polls already fetch - never extra requests. Ambiguity resolves
+   to generic; an engine that cannot be fingerprinted safely is pinned via
+   the backend's `engine` field instead.
+4. Tests: extend `tests/test_engines.py` (fingerprint rules, gaps, pin
+   precedence).
+5. Docs: flip the matrix row to live with date and version; update
+   `docs/backends.md` if the contract grew.
+
 ## Commits and pull request titles
 
 Subject line: `<area>: <what>`, imperative, 72 characters or fewer - the

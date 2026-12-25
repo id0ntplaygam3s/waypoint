@@ -6,9 +6,10 @@ gateway - a client talking straight to the engine - is invisible to that
 picture, so the router can dispatch into a box that is already full and
 the job sits in the engine's queue while Waypoint believes it started.
 
-This module closes the gap with the engine's own report. Strata 0.2.x
-(verified live, 2026-12) answers GET /metrics with JSON whose "live"
-block carries the occupancy truth:
+This module closes the gap with the engine's own report. Engines that
+export a rich JSON live block (the verified Strata and Basalt shapes;
+field lists consolidated in wp/engines.py) answer GET /metrics with the
+occupancy truth:
 
     {"live": {"state": "generating"|"idle"|"unloaded", "queued": 0, ...},
      "requests": [last ~12 COMPLETED jobs, newest first, each with
@@ -32,8 +33,8 @@ Cadence and failure rules mirror the thermal guard: a slow interval poll
 (occupancy moves in seconds; the /health pace is for liveness), the
 backend's own key as Bearer, unreadable/non-200/junk leaves the last
 reading alone, and a reading older than STALE_FACTOR poll intervals is
-IGNORED. An engine that does not report occupancy (stock llama.cpp
-answers Prometheus text here) simply never produces a reading, so the
+IGNORED. An engine that does not report occupancy (Prometheus text, 404
+or junk JSON) simply never produces a reading, so the
 feature degrades to exactly the pre-feature behavior instead of pinning
 a stale verdict. Off by default: Settings.occupancy_interval_s = 0
 disables polling entirely and every busy_now() reads 0.
@@ -118,14 +119,12 @@ def _float_or_none(v):
 
 def _parse_progress(live: dict, busy: int, queued: int) -> dict | None:
     """The engine's CURRENT-job fields, validated: what the dashboard's
-    progress strip shows while a box works. Shapes verified live
-    2026-12-25 - Strata fills phase/prompt_read/prompt_total/generated/
-    max_tokens/elapsed_s/tok_s/prefill_tok_s_mean while a job runs;
-    Basalt's live block carries the same core fields plus slot/kv blocks
-    (idle shape verified; its busy shape degrades the same way - absent
-    or junk fields are omitted, and the strip falls back to what is
-    there). None when the engine reports no active work: the tile keeps
-    its idle picture instead of showing a stale or empty bar."""
+    progress strip shows while a box works. Fully duck-typed: every field
+    is optional, absent or junk fields are omitted and the strip falls
+    back to what is there. Which fields a given engine fills (and which
+    it never fills at all) is wire-shape knowledge - see the shape_notes
+    in wp/engines.py. None when the engine reports no active work: the
+    tile keeps its idle picture instead of showing a stale or empty bar."""
     if busy <= 0:
         return None
     p = {"queued": queued}

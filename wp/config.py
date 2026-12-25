@@ -192,6 +192,11 @@ class Backend:
     thermal_disable_c: float = 90.0    # hold at or above this temperature
     thermal_resume_c: float = 70.0     # release at or below this temperature
     temp_url: str = ""                 # explicit JSON temperature endpoint (default: engine /metrics)
+    # engine family pin (0.7.0): display-only label for the dashboard badge -
+    # set it for engines that cannot be fingerprinted safely (wp/engines.py
+    # explains which and why). Empty = auto: fingerprint from the engine's
+    # own reports. Routing never reads this field.
+    engine: str = ""
     # "best" ordering is user-configured (mission rule 5): higher = better quality.
     quality: int = 0
 

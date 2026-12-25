@@ -664,6 +664,18 @@ function stateChip(b, st) {
   const [cls, label] = STATE_CHIP[s] || STATE_CHIP.unknown;
   return `<span class="chip ${cls}">${label}</span>`;
 }
+
+// family badge (0.7.0): the engine family chip - pinned label wins over the
+// fingerprint stored by discovery/thermal (resolution happens server-side).
+function familyChip(b) {
+  const f = b && b.family;
+  if (!f) return "";
+  const label = (b && b.family_label) || f;
+  const tip = (b && b.engine)
+    ? "Engine family (pinned in config): " + label
+    : "Engine family (fingerprinted from the engine's own reports): " + label;
+  return `<span class="chip c-blue" data-tip="${esc(tip)}">${esc(label)}</span>`;
+}
 // the prober caps its strike counter (see Prober.fail_cap); at the cap the
 // exact number stops meaning anything, so show "99+" instead
 const FAIL_CAP = 99;
@@ -1274,7 +1286,7 @@ function renderCards(keepScroll) {
         "Time since this box last served a request."],
     ];
     return `<div class="card">
-      <div class="top"><div class="name">${esc(b.name || b.id)}</div>${stateChip(b, s)}</div>
+      <div class="top"><div class="name">${esc(b.name || b.id)} ${familyChip(b)}</div>${stateChip(b, s)}</div>
       <div class="reason">${esc(reasonLine(b, s))}</div>
       <div class="facts">${facts.map(([l, v, t]) =>
         `<div class="fact"><span data-tip="${esc(t)}">${esc(l)}</span><b>${esc(v)}</b></div>`).join("")}</div>
@@ -1777,6 +1789,9 @@ async function openBackendForm(bid) {
            <label class="autochk" data-tip="Auto: the engine's detection reports fill this in. Untick to pin your own value — a pinned value wins over what the engine reports."><input type="checkbox" class="autoc" data-f="models" ${isAuto("models") ? "checked" : ""}> auto — follow the engine's reports</label></div>
          <div class="field wide"><span data-tip="Rename map, one pair per line: client-facing name = upstream wire id. A request for the left name is forwarded under the right id.">serves (client model → upstream id)</span>
            <textarea id="f_serves" class="mono" rows="2" placeholder="mistral-7b=mistral-7b-instruct-q4_k_m">${esc(servesText(g("serves", {})))}</textarea></div>
+        <div class="field"><span data-tip="Engine family for the dashboard badge. Empty = auto: Waypoint fingerprints the engine from its own reports (llama.cpp, Strata). Pin it for engines that cannot be fingerprinted safely. Display only - routing never reads it.">engine family</span>
+          <input id="f_engine" class="mono" value="${esc(g("engine", ""))}" placeholder="empty = auto" autocomplete="off">
+          <span class="why">badge label only</span></div>
          <div class="field"><span data-tip="Parallel requests this engine handles at once. Auto follows the engine's report; a pinned value wins — the router keeps no more of these in flight.">slots</span>
            <input id="f_slots" class="mono" type="number" min="1" value="${esc(isAuto("slots") ? "" : g("slots", 1))}">
            <label class="autochk" data-tip="Auto: the engine's detection reports fill this in. Untick to pin your own value — a pinned value wins over what the engine reports."><input type="checkbox" class="autoc" data-f="slots" ${isAuto("slots") ? "checked" : ""}> auto</label></div>
@@ -1945,6 +1960,7 @@ function collectForm(bid) {
     name: v("f_name"), base_url: base,
     health_url: v("f_health_url"),
     api_key_env: v("f_api_key_env"),
+    engine: v("f_engine"),
     models: auto("models") ? null : v("f_models") ? v("f_models").split(",").map(s => s.trim()).filter(Boolean) : [],
     slots: auto("slots") ? null : num("f_slots"),
     max_context: auto("max_context") ? null : num("f_max_context"),

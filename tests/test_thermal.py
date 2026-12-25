@@ -579,3 +579,34 @@ async def test_e2e_served_dashboard_pins_the_held_chip(
         assert r.status_code == 200
         assert "thermal_hold" in r.text           # the feed the chip reads
         assert 'c-amber">Held' in r.text          # the badge branch itself
+
+# ---------- family fingerprint piggyback (0.7.0) ----------
+
+async def test_poll_fingerprints_family_into_store(tmp_path):
+    """With a Detected store attached, the guard piggybacks the family
+    fingerprint on every /metrics body it already fetches - zero extra
+    HTTP. Junk bodies never write (and never clear) a family."""
+    from wp.discovery import Detected
+    det = Detected(str(tmp_path / "d.db"))
+    g = ThermalGuard({}, interval=20.0, detected=det)
+    st = mk_state("a")
+    strata = {"engine": {"model": "m"},
+              "live": {"slots": {"total": 1}, "tok_s": 5.0}}
+    await _poll_with(g, st, (200, strata))
+    assert det.get("a")["family"] == "strata"
+    # same shape again: no change, no rewrite
+    assert await _poll_with(g, st, (200, strata)) is None
+    assert det.get("a")["family"] == "strata"
+    # junk body: no fingerprint claim, stored family untouched
+    await _poll_with(g, st, (200, {"foo": 1}))
+    assert det.get("a")["family"] == "strata"
+    det.close()
+
+
+async def test_poll_without_store_still_works():
+    """No detected store attached: polling behaves exactly as before."""
+    g = ThermalGuard({}, interval=20.0)
+    st = mk_guarded()
+    await _poll_with(g, st, (200, {"gpu_temp": 46}))
+    assert st.temp_c == 46.0
+    assert not st.thermal_hold

@@ -46,8 +46,10 @@ config (see the third example in `config.example.json`).
 | `idle_unload_s` (or `idle_unload`) | number | seconds of idle before unloading |
 | `unload_after_s` + `load_time_s` | numbers | alternative: idle-unload window inferred as `unload_after_s - load_time_s` |
 
-An engine without `/health` still works - pin its state fields in the
-config and Waypoint probes liveness only (no cold-load awareness). If
+An engine without `/health` still works - point `health_url` at any
+endpoint answering 200 JSON without waking the model (stock Ollama answers
+404 on `/health`, verified 2026-12-25; `/api/version` works) and pin its
+state fields: Waypoint then probes liveness only (no cold-load awareness). If
 `/health` reports neither `loaded` nor `loading`, Waypoint treats the
 engine as loaded (it keeps the model resident by default). An engine that
 answers HTTP 503 while loading (stock llama.cpp replies
@@ -61,8 +63,30 @@ while `/v1/*` needs the Bearer key; `/props` and `/v1/models` are
 non-waking while the model sleeps and answer 503 mid-load (discovery skips
 non-200 cycles silently). llama.cpp's `--sleep-idle-seconds` wakes are NOT
 predictable (health looks identical while asleep) - leave idle sleep off
-for accurate cold-load routing. vLLM, TGI and Ollama's OpenAI shim are
-untested; anything exposing the two requirements above should work.
+for accurate cold-load routing. Per-engine verification status (live vs
+docs vs mock) is tracked in [compatibility.md](compatibility.md); anything
+exposing the two requirements above works through the generic path.
+
+## Engine family: badge, fingerprint, pin
+
+Each backend card on the dashboard shows an **engine-family chip** next to
+its name. It is display-only - routing never reads it. Resolution order
+(the registry is `wp/engines.py`, the single source of engine knowledge):
+
+1. **A pin wins.** The backend's `engine` config field (the "engine
+   family" field in the edit dialog) takes precedence verbatim. Any
+   string is accepted; unknown ids fall back to generic knowledge.
+2. **Otherwise: fingerprint.** Waypoint classifies payloads the existing
+   polls already fetched - zero extra requests, strict rules: llama.cpp
+   needs BOTH `total_slots` and `default_generation_settings` on `/props`;
+   Strata needs `live.slots` + `live.tok_s` + an `engine` dict on
+   `/metrics`. Ambiguity resolves to generic. Engines that cannot be
+   fingerprinted safely (Basalt) carry no rule - pin them instead.
+
+Profiles exist only for engines actually run and verified; documented-only
+engines get a row in [compatibility.md](compatibility.md) instead of a
+profile. The "adding a new engine" procedure lives in
+[CONTRIBUTING](../CONTRIBUTING.md#adding-a-new-engine).
 
 ## Probes and health
 

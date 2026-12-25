@@ -8,6 +8,7 @@ metadata endpoints answer from cached metadata while the model sleeps and
 answer 503 mid-load; discovery skips any non-200 cycle silently.
 """
 import asyncio
+import sqlite3
 import time
 
 from conftest import mk_state
@@ -92,6 +93,35 @@ def test_facts_for_is_live_view(tmp_path):
     assert view["slots"] == 2
     assert d.facts_for("a") is view             # same object every time
     d.close()
+
+
+def test_detected_family_migration_and_cleaning(tmp_path):
+    """0.7.0: the family column is additive - a DB created before the
+    feature keeps working untouched, and family values are cleaned like
+    any other detected fact (display-only, never read by routing)."""
+    db = str(tmp_path / "detected.db")
+    raw = sqlite3.connect(db)
+    raw.execute("CREATE TABLE detected (backend_id TEXT PRIMARY KEY, "
+                "models TEXT, vision INTEGER, max_context INTEGER, "
+                "slots INTEGER, idle_unload_s REAL, source TEXT, seen_at REAL)")
+    raw.execute("INSERT INTO detected VALUES ('old', '[\"m\"]', 1, 4096, 2, "
+                "NULL, 'props', 1.0)")
+    raw.commit()
+    raw.close()
+    d = Detected(db)
+    got = d.get("old")                       # pre-0.7.0 row loads fine
+    assert got["models"] == ["m"] and got["slots"] == 2
+    assert "family" not in got
+    assert d.update("old", {"family": "llamacpp"}, source="props") is True
+    assert d.get("old")["family"] == "llamacpp"
+    # junk family values are dropped, never stored
+    assert d.update("old", {"family": 123}) is False
+    assert d.get("old")["family"] == "llamacpp"
+    # survives a restart
+    d.close()
+    d2 = Detected(db)
+    assert d2.get("old")["family"] == "llamacpp"
+    d2.close()
 
 
 # ---------- Discoverer (real HTTP against fake engines) ----------
@@ -227,6 +257,39 @@ async def test_discoverer_skip_rules(fake_launcher, tmp_path):
         assert disc.hits.get("dis", 0) == 0
         assert disc.hits.get("pin", 0) == 0, "fully-manual backend must be skipped"
         assert "vision" in det.get("on") or "models" in det.get("on")
+    finally:
+        await disc.stop()
+        det.close()
+
+
+async def test_discoverer_fingerprints_family(fake_launcher, tmp_path):
+    """0.7.0: the /props + /v1/models bodies already fetched are also
+    fingerprinted - a llama.cpp-shaped engine gets family=llamacpp with
+    zero extra HTTP."""
+    h = fake_launcher(props_enabled=True)
+    st = mk_state("a", base_url=h.base_url + "/v1")
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"a": st}, det, interval=60.0)
+    disc.start()
+    try:
+        assert await _wait(lambda: det.get("a").get("family") == "llamacpp"), \
+            "never fingerprinted"
+    finally:
+        await disc.stop()
+        det.close()
+
+
+async def test_discoverer_generic_engine_gets_no_family(fake_launcher, tmp_path):
+    """A generic OpenAI shim (no /props) carries no verified identifying
+    signal: models alone must not invent a family badge."""
+    h = fake_launcher()                          # props disabled -> 404
+    st = mk_state("a", base_url=h.base_url + "/v1")
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"a": st}, det, interval=60.0)
+    disc.start()
+    try:
+        assert await _wait(lambda: "models" in det.get("a")), "never detected"
+        assert "family" not in det.get("a")      # nothing to claim
     finally:
         await disc.stop()
         det.close()

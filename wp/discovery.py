@@ -26,16 +26,16 @@ Non-waking contract (verified against stock llama.cpp b13595 with
     key (/health stays open; verified on the live fleet 2026-12) - the
     Discoverer sends the backend's own key, exactly like forwarded traffic.
 
-Field names below are the VERIFIED shapes from that test, not guesses:
-  /props:  total_slots, modalities.{vision,video,audio},
-           default_generation_settings.n_ctx (per-slot context window)
-  /v1/models: data[].id, data[].architecture.input_modalities,
-           data[].meta.n_ctx (llama.cpp) / data[].context_length (generic)
+The verified field shapes from that test are consolidated in wp/engines.py
+(the llamacpp profile's shape_notes); parse_props() and parse_models()
+below document what each parser actually reads.
 
 Priority (BackendState.eff in backends.py): manual (config file / dashboard)
 > detected (here) > dataclass default. Detection only ever fills AUTO_FIELDS
 the user has not pinned, and the dashboard warns when a manual value
-diverges from the detected one.
+diverges from the detected one. One extra key rides along: `family` (0.7.0,
+the engine fingerprint) is display-only - stored and persisted, never read
+by routing.
 """
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ import httpx
 
 from .backends import State
 from .config import AUTO_FIELDS
+from .engines import fingerprint
 
 # endpoints the discoverer polls (paths appended to base / host root)
 MODELS_PATH = "/models"        # appended to base_url (…/v1) - OpenAI standard
@@ -61,7 +62,9 @@ class Detected:
     persist only on change so steady-state polling writes nothing.
     """
 
-    FIELDS = AUTO_FIELDS   # ("models", "vision", "max_context", "slots", "idle_unload_s")
+    # family = fingerprint fact (0.7.0): not an AUTO_FIELD - display only,
+    # eff() never reads it.
+    FIELDS = AUTO_FIELDS + ("family",)
 
     def __init__(self, db_path: str):
         self.db = sqlite3.connect(db_path, check_same_thread=False)
@@ -69,16 +72,24 @@ class Detected:
                         "backend_id TEXT PRIMARY KEY, "
                         "models TEXT, vision INTEGER, max_context INTEGER, "
                         "slots INTEGER, idle_unload_s REAL, "
-                        "source TEXT, seen_at REAL)")
+                        "source TEXT, seen_at REAL, family TEXT)")
+        # additive migration (stats.py pattern): DBs created before 0.7.0
+        # lack the family column; ALTER keeps them working without a rewrite
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(detected)")}
+        if "family" not in cols:
+            self.db.execute("ALTER TABLE detected ADD COLUMN family TEXT")
         self.db.commit()
         self._cache: dict[str, dict] = {}
         self._load()
 
     def _load(self) -> None:
         for row in self.db.execute("SELECT backend_id, models, vision, max_context, "
-                                   "slots, idle_unload_s, source, seen_at FROM detected"):
-            bid, models_json, vision, mc, slots, iu, source, seen = row
+                                   "slots, idle_unload_s, source, seen_at, family "
+                                   "FROM detected"):
+            bid, models_json, vision, mc, slots, iu, source, seen, family = row
             facts: dict = {"source": source or "", "seen_at": seen or 0.0}
+            if isinstance(family, str) and family.strip():
+                facts["family"] = family
             if models_json:
                 try:
                     m = json.loads(models_json)
@@ -110,10 +121,11 @@ class Detected:
     def update(self, backend_id: str, facts: dict, source: str = "") -> bool:
         """Merge engine-reported facts into the store.
 
-        Only AUTO_FIELDS keys are accepted; junk values are dropped (an
-        engine reporting garbage must not poison routing). Returns True when
-        at least one value CHANGED - persistence happens only then, so the
-        per-second health feed and the slow poller stay write-quiet.
+        Only FIELDS keys (AUTO_FIELDS + the display-only family) are
+        accepted; junk values are dropped (an engine reporting garbage
+        must not poison routing). Returns True when at least one value
+        CHANGED - persistence happens only then, so the per-second health
+        feed and the slow poller stay write-quiet.
         seen_at/source record when the values last changed.
         """
         cur = self._cache.setdefault(backend_id, {})
@@ -149,11 +161,12 @@ class Detected:
         f = self._cache[backend_id]
         models = f.get("models")
         self.db.execute(
-            "INSERT OR REPLACE INTO detected VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO detected VALUES (?,?,?,?,?,?,?,?,?)",
             (backend_id,
              json.dumps(models) if models else None,
              f.get("vision"), f.get("max_context"), f.get("slots"),
-             f.get("idle_unload_s"), f.get("source", ""), f.get("seen_at", 0.0)))
+             f.get("idle_unload_s"), f.get("source", ""), f.get("seen_at", 0.0),
+             f.get("family")))
         self.db.commit()
 
     def close(self) -> None:
@@ -179,6 +192,9 @@ def _clean(field: str, v):
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
             return float(v)
         return None
+    if field == "family":
+        s = v.strip() if isinstance(v, str) else ""
+        return s if 0 < len(s) <= 64 else None
     return None
 
 
@@ -360,12 +376,15 @@ class Discoverer:
             headers["Authorization"] = f"Bearer {key}"
         facts: dict = {}
         source = ""
+        props_body = None
+        models_body = None
         # /props first: llama.cpp's values are the verified ones and win
         # where both endpoints report the same fact.
         try:
             r = await self._client.get(_props_url(b.base_url), headers=headers)
             if r.status_code == 200:
-                f = parse_props(r.json())
+                props_body = r.json()
+                f = parse_props(props_body)
                 facts.update(f)
                 if f:
                     source = "props"
@@ -375,12 +394,21 @@ class Discoverer:
             r = await self._client.get(b.base_url.rstrip("/") + MODELS_PATH,
                                        headers=headers)
             if r.status_code == 200:
-                f = parse_models(r.json())
+                models_body = r.json()
+                f = parse_models(models_body)
                 for k, v in f.items():
                     facts.setdefault(k, v)
                 if f:
                     source = (source + "+" if source else "") + "v1/models"
         except (httpx.HTTPError, ValueError):
             pass
+        # family fingerprint (0.7.0): zero extra HTTP - it reads the very
+        # bodies already fetched above. Display-only fact; the manual
+        # `engine` pin (config) wins over it at display time.
+        fam = fingerprint(props=props_body, models=models_body)
+        if fam:
+            facts["family"] = fam
+            if not source:
+                source = "fingerprint"
         if facts:
             self.detected.update(b.id, facts, source=source)
