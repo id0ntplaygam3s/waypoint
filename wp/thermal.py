@@ -31,16 +31,16 @@ Temperature source, per backend:
      the wild (verified on the live fleet): flat scalars
      (``hardware.gpu_temp`` / ``gpu_util`` / ``gpu_mem_used`` / ...) and a
      per-card array (``hardware.gpus[]`` with index/temp/util/mem_used/
-     mem_total/power - Strata 0.2.x and Basalt 0.9). On multi-GPU boxes
-     the headline temp is the HOTTEST card, matching what Strata itself
-     flattens to. A stock llama.cpp answers Prometheus text, which simply
-     parses to nothing.
+     mem_total/power - which engines export which shape: wp/engines.py).
+     On multi-GPU boxes the headline temp is the HOTTEST card, matching
+     what the engines themselves flatten to. An engine answering
+     Prometheus text simply parses to nothing.
   Unreadable, non-200 or out-of-plausible-range readings leave the last
   value untouched. The guard NEVER engages on unknown temperature (a
   misconfigured source must not take boxes out of rotation), and a hold
   only releases on a proven cool reading - never on silence, because a
   protective feature that forgets it was protecting is not protective.
-  CPU temperature is NOT collected by either engine family - there is
+  CPU temperature is NOT collected by either hardware shape - there is
   nothing to display (see docs/backends.md).
 
 Auth: the /metrics poll sends the backend's own configured key as Bearer
@@ -56,6 +56,7 @@ import time
 import httpx
 
 from .backends import BackendState, State
+from .engines import fingerprint
 
 log = logging.getLogger("waypoint.thermal")
 
@@ -107,8 +108,8 @@ def _num(v, lo=None, hi=None):
 def parse_hardware(body) -> dict | None:
     """Extract the hardware facts from a decoded /metrics JSON body.
 
-    Handles both payload shapes real engines export (verified against live
-    Strata 0.1.x, Strata 0.2.x and Basalt 0.9):
+    Handles both payload shapes real engines export (which engine exports
+    which, verified: wp/engines.py):
     - flat scalars: hardware.gpu_temp / gpu_util / gpu_mem_used /
       gpu_mem_total / gpu_power, plus hardware.cpu / ram_used / ram_total;
     - per-card array: hardware.gpus[] entries with index/temp/util/
@@ -199,12 +200,15 @@ class ThermalGuard:
     """Slow-cadence temperature poller + hysteresis latch per backend."""
 
     def __init__(self, states: dict[str, BackendState], *,
-                 interval: float = 20.0, on_change=None):
+                 interval: float = 20.0, on_change=None, detected=None):
         self.states = states
         self.interval = interval          # 0 disables polling entirely
         # callback(backend_id, held: bool, temp_c: float) on engage/release;
         # sync or async, delivered like the prober's on_event
         self.on_change = on_change
+        # optional Detected store (0.7.0): the family fingerprint rides on
+        # the /metrics body this poller already fetches - zero extra HTTP.
+        self.detected = detected
         self._task: asyncio.Task | None = None
         self._client: httpx.AsyncClient | None = None
         self._stop = asyncio.Event()
@@ -263,6 +267,14 @@ class ThermalGuard:
             if r.status_code != 200:
                 return                    # unknown reading; keep last value
             body = r.json()
+            # family fingerprint (0.7.0): piggybacks this poll - the Strata
+            # shape lives in /metrics, which discovery never fetches. Only
+            # written when the body actually matches; junk never clears it.
+            if self.detected is not None:
+                fam = fingerprint(metrics=body)
+                if fam:
+                    self.detected.update(st.backend.id, {"family": fam},
+                                         source="metrics")
             hw = parse_hardware(body)
             # a custom temp_url may answer with a bare top-level reading
             # instead of a hardware block - parse_temp still owns that path

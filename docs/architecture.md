@@ -23,6 +23,7 @@ httpx). Keeping it dependency-light is a project rule, not a preference.
 | `wp/stats.py` | Learner: per-backend EWMAs, SQLite persistence |
 | `wp/backends.py` | Prober, backend states, `eff()` manual > detected > default resolution |
 | `wp/discovery.py` | Metadata polling (`/props`, `/v1/models`) into the detected store |
+| `wp/engines.py` | Engine-profile registry: wire-shape knowledge, fingerprint rules, family resolution (display-only) |
 | `wp/occupancy.py` | Optional `/metrics` live-block polling (engine-reported occupancy) |
 | `wp/thermal.py` | GPU temperature guard with hysteresis |
 | `wp/passwd.py` | `python -m wp.passwd`: password -> pbkdf2 hash for config |

@@ -2,7 +2,7 @@
 
 Task-first guides for running and operating Waypoint, the predictive LLM
 load balancer. Every page applies to the code and Docker image tagged
-v0.6.5 unless stated otherwise.
+v0.7.0 unless stated otherwise.
 
 | Page | What it covers |
 | --- | --- |
@@ -13,6 +13,7 @@ v0.6.5 unless stated otherwise.
 | [dashboard.md](dashboard.md) | Reading the dashboard and making live edits |
 | [api.md](api.md) | Endpoints, auth, headers and error shapes |
 | [backends.md](backends.md) | Adding GPU boxes, auto-discovery and manual overrides |
+| [compatibility.md](compatibility.md) | Which engines are verified to work, how and when |
 | [operations.md](operations.md) | Deploying, backing up, upgrading, monitoring |
 | [troubleshooting.md](troubleshooting.md) | Common failures and how to fix them |
 | [architecture.md](architecture.md) | Module map, data flow and contributing basics |

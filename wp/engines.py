@@ -1,0 +1,218 @@
+"""Engine profiles: one place for engine-specific wire-shape knowledge.
+
+Waypoint's contract with a backend is deliberately loose (docs/backends.md):
+an OpenAI /v1 endpoint plus optional extras it uses WHEN PRESENT. That makes
+most OpenAI-compatible engines work with zero code - but the optional extras
+are exactly where engines differ: load-state keys in /health, the /props
+shape, the /metrics live and hardware blocks, reasoning field names. This
+knowledge used to live scattered across occupancy.py, thermal.py and
+discovery.py as engine-name comments; it is consolidated here so adding an
+engine is a one-entry change (docs: "Adding a new engine" in CONTRIBUTING).
+
+Three rules keep this from becoming a graveyard of speculative adapters:
+
+1. A profile exists only for an engine we have actually run and verified
+   (the ``verified`` field says when and how). Documented-only engines get a
+   row in docs/compatibility.md, NOT a profile here - an unverified parser is
+   clutter that rots, not support.
+2. Fingerprinting never makes extra requests. It classifies payloads the
+   existing polls already fetched (/health, /props, /v1/models, /metrics).
+3. Ambiguity resolves to "generic". A family is claimed only on multiple
+   strong signals, and the manual ``engine`` pin on a backend (config) always
+   wins over a fingerprint - same manual > detected > default order as
+   AUTO_FIELDS in config.py.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+# Gap tags: "verified" = observed on a real engine we run; "documented" =
+# from the engine's official docs, never run here. Dashboard chips show the
+# tag so an operator knows how much to trust the warning.
+_GAP_TAGS = ("verified", "documented")
+
+
+@dataclass(frozen=True)
+class EngineProfile:
+    """What we know about one engine's wire shapes, and how sure we are.
+
+    family:       stable id ("llamacpp", "strata", "basalt", "generic").
+    label:        short display name (dashboard chip).
+    verified:     "" or a date+method string, e.g. "2026-12-22 live (s1/s2)".
+                  Empty means: knowledge from docs only - treat gaps and
+                  shape notes as unconfirmed.
+    gaps:         (tag, text) pairs - known ways this engine falls short of
+                  the ideal contract. Kept SHORT and high-confidence; a gap
+                  nobody acts on is noise.
+    shape_notes:  the wire shapes this engine sends, i.e. the knowledge that
+                  used to be scattered. Prose, for humans and for the
+                  compatibility matrix; parsers stay duck-typed at their call
+                  sites (field-presence differences need no name lookup).
+    """
+
+    family: str
+    label: str
+    verified: str
+    gaps: tuple = ()
+    shape_notes: str = ""
+
+
+# Ordered for lookup only; fingerprint() decides, not this order.
+PROFILES: dict = {p.family: p for p in (
+    EngineProfile(
+        family="llamacpp",
+        label="llama.cpp",
+        verified="2026-12-22 docs; b13595 /props verified live",
+        gaps=(
+            ("verified", "/health carries no load-state keys on stock builds - "
+                         "cold/warm state comes from 503s and timings, not a flag"),
+            ("documented", "reasoning field is reasoning_content (parser/`--jinja` "
+                           "dependent); accepted by Waypoint's SSE normaliser"),
+        ),
+        shape_notes=(
+            "/props: total_slots (int), modalities.{vision,video,audio} "
+            "(bools; discovery reads vision only), "
+            "default_generation_settings.n_ctx (PER-SLOT context - with "
+            "--parallel N the -c is split across slots, so this is what "
+            "one request actually gets). "
+            "/v1/models: data[].id, data[].architecture.input_modalities "
+            "('image' present = vision), data[].meta.n_ctx; legacy "
+            "top-level models[] mirror. "
+            "/metrics: Prometheus text (ignored for hardware). "
+            "503 mid-load is normal, /health is auth-exempt and non-waking."),
+    ),
+    EngineProfile(
+        family="strata",
+        label="Strata",
+        verified="2026-12-22 live (s1/s2, 0.2.28/0.2.31)",
+        gaps=(
+            ("verified", "stream sends a usage chunk even without "
+                         "stream_options.include_usage (benign deviation)"),
+        ),
+        shape_notes=(
+            "/metrics: engine{model,version,max_context}, "
+            "live{state,queued,slots{total,active,queue_depth},tok_s}, "
+            "requests[] (last ~12 completed, newest first); a running job "
+            "fills phase/prompt_read/prompt_total/generated/max_tokens/"
+            "elapsed_s/tok_s/prefill_tok_s_mean (occupancy.py). "
+            "hardware: 0.2.x sends a per-card gpus[] array, 0.1.x flat "
+            "scalars (gpu_temp/gpu_util/gpu_mem_*/gpu_power + PCIe link "
+            "stats, observed 2026-12-25 on 0.1.79) - thermal.py reads "
+            "both; NO card name/identity in either shape. "
+            "/health: status/model/loaded/service/max_context; 0.2.x adds "
+            "loading + a version string; 0.1.79 adds family (the MODEL "
+            "family, e.g. 'qwen4' - NOT this registry's engine family), "
+            "images, image_generation. "
+            "reasoning_content in stream deltas AND non-stream message."),
+    ),
+    EngineProfile(
+        family="basalt",
+        label="Basalt",
+        verified="2026-12-25 live (progress fields)",
+        # No fingerprint: Basalt and Strata share the per-card hardware shape
+        # and Basalt's identifying payload has not been verified, so a
+        # guessy rule would mislabel. Set the manual `engine` pin instead.
+        gaps=(
+            ("verified", "live block never sends prompt_read/prompt_total - "
+                         "no prefill progress bar while 'reading the prompt' "
+                         "(by design, not a bug; dashboard shows decode only)"),
+            ("verified", "/metrics is API-key guarded (401 without the key)"),
+        ),
+        shape_notes=(
+            "live block fills generated/max_tokens while decoding; its "
+            "prompt_tokens is the constant job total, NOT a read counter "
+            "(occupancy.py/_parse_progress). The live block also carries "
+            "slot/kv blocks (idle shape verified 2026-12-25; the busy "
+            "shape degrades the same way - absent or junk fields are "
+            "omitted and parsers fall back to what is there). engine{} "
+            "carries gpus = the PCI bus address (e.g. '0000:0B:00.0') - "
+            "an identity without a name; hardware.gpus[] entries carry no "
+            "name field either. hardware: "
+            "per-card gpus[] like Strata 0.2.x (Strata 0.1.x was flat "
+            "scalars - thermal.py reads both shapes)."),
+    ),
+    EngineProfile(
+        family="generic",
+        label="OpenAI-compatible",
+        verified="",
+        gaps=(),
+        shape_notes=(
+            "The fallback for everything else: all extras optional, parsers "
+            "duck-typed on field presence. /v1/models data[].context_length "
+            "is the generic context-window field (llama.cpp uses meta.n_ctx "
+            "instead). An engine that serves OpenAI /v1 works; missing "
+            "extras just mean less dashboard detail. If it deviates in a "
+            "way that matters, add a profile here (verified only) or pin "
+            "the backend's engine field."),
+    ),
+)}
+
+GENERIC = PROFILES["generic"]
+
+
+def profile(family: str) -> EngineProfile:
+    """Profile for a family id; unknown ids (e.g. a manual pin to a new
+    engine nobody has profiled) fall back to generic knowledge."""
+    return PROFILES.get(family, GENERIC)
+
+
+def known_families() -> tuple:
+    """Family ids with a profile (for config help text / docs)."""
+    return tuple(PROFILES)
+
+
+def _is_dict(v) -> bool:
+    return isinstance(v, dict)
+
+
+def fingerprint(props=None, models=None, health=None, metrics=None) -> str:
+    """Classify engine payloads already fetched by existing polls.
+
+    Returns a family id, or "" when nothing matches (generic). Rules are
+    deliberately strict - a wrong badge is worse than no badge, and the
+    manual engine pin overrides everything anyway:
+
+    llamacpp: /props carries BOTH total_slots (int >= 1) and a
+        default_generation_settings dict (verified b13595 shape; two
+        signals from one endpoint, no other known engine uses both).
+    strata:   /metrics carries live.slots + live.tok_s AND an engine dict
+        (the verified Strata metrics shape; three signals).
+
+    basalt has NO rule on purpose - see its profile note.
+    """
+    if _is_dict(props):
+        ts = props.get("total_slots")
+        if (isinstance(ts, int) and not isinstance(ts, bool) and ts >= 1
+                and _is_dict(props.get("default_generation_settings"))):
+            return "llamacpp"
+    if _is_dict(metrics):
+        live = metrics.get("live")
+        if (_is_dict(live) and _is_dict(live.get("slots"))
+                and "tok_s" in live and _is_dict(metrics.get("engine"))):
+            return "strata"
+    # health and models are accepted for future rules / caller symmetry but
+    # carry no WIRED identifying signal today. Candidate spotted 2026-12-25
+    # (read-only probe): /health carries service='strata'/'basalt' on the
+    # live engines - a strong first-party signal, but unverified across
+    # versions and not yet wired; do not guess from it.
+    del health, models
+    return ""
+
+
+def family_for(pin: str = "", **payloads) -> str:
+    """The family to display/use for one backend.
+
+    pin: the backend's manual `engine` config value. Non-empty pin wins
+    verbatim (operators may name engines we have no profile for; profile()
+    then serves generic knowledge). Empty pin -> fingerprint from whatever
+    payloads the caller has on hand.
+    """
+    pin = (pin or "").strip()
+    if pin:
+        return pin
+    return fingerprint(**payloads)
+
+
+def gaps_for(family: str) -> tuple:
+    """(tag, text) gaps for a family; unknown families have none listed."""
+    return profile(family).gaps
