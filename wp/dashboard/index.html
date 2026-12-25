@@ -403,7 +403,7 @@
           <th class="num" data-tip="The end-to-end time Waypoint predicted at decision time: queue wait + cold load + prefill + generation.">Predicted run</th>
           <th class="num" data-tip="Measured end-to-end: dispatch to last token. '—' while the request is still running.">Actual run</th>
           <th data-tip="Resolved model name — after alias resolution and any per-backend serves rename.">Model</th>
-          <th data-tip="How the request ended. An amber chip is a prediction miss: '▼ 12% faster than ETA' / '▲ 12% slower than ETA' compares the Actual run against the decision-time prediction ('Predicted run') — shown when the gap exceeds 20%. Hover a chip for the exact numbers.">Result</th>
+          <th data-tip="How the request ended. A chip is a prediction miss (gap over 20%): amber "▲ 12% slower than ETA", green "▼ 12% faster than ETA" — both compare the Actual run against the decision-time prediction ('Predicted run'). Hover a chip for the exact numbers.">Result</th>
         </tr></thead>
         <tbody id="ov-routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
       </table>
@@ -445,7 +445,7 @@
           <th class="sortable num" data-sort="eta" data-tip="The end-to-end time Waypoint predicted at decision time: queue wait + cold load + prefill + generation. Click the row for the full breakdown.">Predicted run <span class="sarrow"></span></th>
           <th class="sortable num" data-sort="actual" data-tip="Measured end-to-end: dispatch to last token. '—' while the request is still running.">Actual run <span class="sarrow"></span></th>
           <th data-tip="Resolved model name — after alias resolution and any per-backend serves rename.">Model</th>
-          <th class="sortable" data-sort="result" data-tip="How the request ended. An amber chip is a prediction miss: '▼ 12% faster than ETA' / '▲ 12% slower than ETA' compares the Actual run against the decision-time prediction ('Predicted run') — shown when the gap exceeds 20%. Hover a chip for the exact numbers.">Result <span class="sarrow"></span></th>
+          <th class="sortable" data-sort="result" data-tip="How the request ended. A chip is a prediction miss (gap over 20%): amber "▲ 12% slower than ETA", green "▼ 12% faster than ETA" — both compare the Actual run against the decision-time prediction ('Predicted run'). Hover a chip for the exact numbers.">Result <span class="sarrow"></span></th>
         </tr></thead>
         <tbody id="routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
       </table>
@@ -1406,16 +1406,17 @@ function stampObs(d) {
                : d.outcome ? "error" : "done" };
 }
 function resultCell(r) {
-  // miss chip: actual more than 20% off the decision-time prediction
-  // (spec: amber either way). The chip text itself names the reference —
-  // "... than ETA" — so it never needs the tooltip to be understood;
-  // the tooltip keeps the exact numbers.
+  // miss chip: actual more than 20% off the decision-time prediction.
+  // Color carries the direction: amber = slower (bad), green = faster
+  // (good). The chip text itself names the reference — "... than ETA" —
+  // so it never needs the tooltip to be understood; the tooltip keeps
+  // the exact numbers.
   let badge = "";
   if (r.result === "done" && r.actual != null && r.eta_s) {
     const pct = Math.round(100 * (r.actual - r.eta_s) / r.eta_s);
     const tip = `completed in ${fmtS(r.actual)} — predicted ${fmtS(r.eta_s)} at decision time: ${Math.abs(pct)}% ${pct < 0 ? "faster" : "slower"} than predicted`;
     if (pct > 20) badge = ` <span class="chip c-amber" style="margin-left:6px" data-tip="${esc(tip)}">▲ ${pct}% slower than ETA</span>`;
-    else if (pct < -20) badge = ` <span class="chip c-amber" style="margin-left:6px" data-tip="${esc(tip)}">▼ ${Math.abs(pct)}% faster than ETA</span>`;
+    else if (pct < -20) badge = ` <span class="chip c-green" style="margin-left:6px" data-tip="${esc(tip)}">▼ ${Math.abs(pct)}% faster than ETA</span>`;
   }
   const chip = RESULT_CHIP[r.result];
   const lead = chip

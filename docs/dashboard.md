@@ -46,8 +46,9 @@ in place.
 
 Every routing decision as a row: when, backend, time waited in queue,
 predicted run, actual run, model and result chips (`OK`, `cancelled`, shed
-markers, and an amber "slower than ETA" chip when the actual exceeded the
-prediction). Filter by backend, model or outcome, or search a request id.
+markers, and ETA-miss chips — amber when the actual exceeded the
+prediction, green when it beat it). Filter by backend, model or outcome, or
+search a request id.
 Use this tab to answer "why did it pick that box" after the fact.
 
 Clicking a row opens two cards under the table: the decision-time breakdown
