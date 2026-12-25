@@ -76,12 +76,19 @@ its name. It is display-only - routing never reads it. Resolution order
 1. **A pin wins.** The backend's `engine` config field (the "engine
    family" field in the edit dialog) takes precedence verbatim. Any
    string is accepted; unknown ids fall back to generic knowledge.
-2. **Otherwise: fingerprint.** Waypoint classifies payloads the existing
-   polls already fetched - zero extra requests, strict rules: llama.cpp
-   needs BOTH `total_slots` and `default_generation_settings` on `/props`;
-   Strata needs `live.slots` + `live.tok_s` + an `engine` dict on
-   `/metrics`. Ambiguity resolves to generic. Engines that cannot be
-   fingerprinted safely (Basalt) carry no rule - pin them instead.
+2. **Otherwise: the engine's own service string.** `/health` carries
+   `service` on the verified engines ('strata', 'basalt' - probed verbatim
+   across the live fleet 2026-12-25). Waypoint matches it exactly against
+   the known family ids; the fast health prober already fetches `/health`
+   on every backend, so this costs zero extra requests. Unknown strings
+   and case variants are not guessed.
+3. **Last: shape fingerprint.** llama.cpp needs BOTH `total_slots` and
+   `default_generation_settings` on `/props` (the verified b13595 pair).
+   This claims the llama.cpp FAMILY shape only - Strata and Basalt serve
+   it too - so it is a fallback for engines that do not self-report.
+   `/metrics` carries no rule: its live shape is shared across the family
+   and drifts between versions. Ambiguity resolves to generic; an engine
+   with no signal can always be pinned.
 
 Profiles exist only for engines actually run and verified; documented-only
 engines get a row in [compatibility.md](compatibility.md) instead of a

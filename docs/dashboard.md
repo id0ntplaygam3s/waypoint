@@ -19,9 +19,9 @@ time (read "runs slower than predicted" as the ETA underestimating, below 1
 as beating it), cache hit (engine-reported only), queue depth and error
 rate. Below them, one card per backend: state badge (a thermal-held box
 shows an amber "Held" instead of its probe state until the guard releases
-it), an engine-family chip next to the name (a pinned `engine` label, or
-the fingerprint of the engine's own reports - see
-[compatibility.md](compatibility.md)), slots in use, learned
+it), an engine-family chip next to the name (a pinned `engine` label, the
+engine's self-reported `/health` service, or a fingerprint of its reports -
+see [compatibility.md](compatibility.md)), slots in use, learned
 decode speed, probe latency, GPU temperature for every backend whose engine
 reports one - the hottest card on multi-GPU boxes, with each card's own
 reading in the tooltip - the temperature at which a configured thermal

@@ -398,6 +398,14 @@ def test_note_health_discriminators():
     p._note_health(st, {"status": "ok"})
     assert st.observed == {}
 
+    # 0.7.1: the service string is captured verbatim - display-time family
+    # resolution reads it from here; empty and non-string values are not
+    p._note_health(st, {"service": "strata"})
+    assert st.observed["service"] == "strata"
+    p._note_health(st, {"service": ""})
+    p._note_health(st, {"service": 42})
+    assert st.observed["service"] == "strata"      # last non-empty wins
+
     # bools are not numbers; unload_after_s alone cannot infer a window
     p._note_health(st, {"max_context": True, "idle_unload": -5,
                         "unload_after_s": 100})

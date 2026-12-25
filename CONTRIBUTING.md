@@ -61,10 +61,14 @@ docstring is authoritative). Rules:
    a matrix row, NOT a profile - an unverified parser is clutter that rots.
 2. Add an `EngineProfile`: family id, label, `verified` (date + method),
    short high-confidence `gaps`, `shape_notes`.
-3. Add a fingerprint rule only on multiple strong signals from payloads
-   existing polls already fetch - never extra requests. Ambiguity resolves
-   to generic; an engine that cannot be fingerprinted safely is pinned via
-   the backend's `engine` field instead.
+3. Identify engines by first-party signal first: an exact family-id match
+   on `/health` `service` beats any shape inference - derivatives serve
+   their parent's shapes (every llama.cpp-family engine sends the same
+   `/props` pair), so a shared-shape rule can never name one. Add a shape
+   fingerprint rule only on multiple strong signals from payloads existing
+   polls already fetch - never extra requests. Ambiguity resolves to
+   generic; an engine with no signal is pinned via the backend's `engine`
+   field instead.
 4. Tests: extend `tests/test_engines.py` (fingerprint rules, gaps, pin
    precedence).
 5. Docs: flip the matrix row to live with date and version; update

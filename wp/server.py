@@ -37,7 +37,7 @@ from . import __version__
 from .backends import BackendState, Prober
 from .config import AUTO_FIELDS, Backend, Config, _coerce_field
 from .discovery import Detected, Discoverer
-from .engines import PROFILES as ENGINE_PROFILES
+from .engines import PROFILES as ENGINE_PROFILES, family_from_service
 from .events import EventLog
 from .occupancy import OccupancyMonitor, live_now
 from .proxy import Proxy
@@ -71,10 +71,17 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
     d["api_key"] = ""
     if public:
         d.pop("api_key_env", None)
-    # family badge (0.7.0): the manual engine pin wins over the fingerprint
-    # stored by discovery/thermal. Display-only - routing never reads it.
-    fam = (b.engine or "").strip() or \
-        ((st.detected or {}).get("family", "") if st is not None else "")
+    # family badge (0.7.0; 0.7.1 self-reported service): manual engine pin
+    # wins; then the engine's own /health service string - first-party
+    # identity, exact family-id match, captured by the prober into
+    # st.observed - which outranks shape inference because llama.cpp
+    # derivatives serve the same /props shape; then the fingerprint
+    # discovery stored. Display-only - routing never reads it.
+    fam = (b.engine or "").strip()
+    if not fam and st is not None:
+        fam = family_from_service((st.observed or {}).get("service", ""))
+    if not fam and st is not None:
+        fam = (st.detected or {}).get("family", "")
     d["family"] = fam
     d["family_label"] = (ENGINE_PROFILES[fam].label
                          if fam in ENGINE_PROFILES else fam)
@@ -229,8 +236,7 @@ class App:
         # latch that holds hot boxes out of routing is opt-in per backend
         # (thermal_guard). Interval 0 makes it a no-op.
         self.thermal = ThermalGuard(self.states,
-                                    interval=config.settings.thermal_interval_s,
-                                    detected=self.detected)
+                                    interval=config.settings.thermal_interval_s)
         # engine-reported occupancy poll (opt-in): reads each backend's
         # /metrics live block so work that bypassed the gateway (direct
         # client traffic) is visible to routing. Interval 0 keeps the

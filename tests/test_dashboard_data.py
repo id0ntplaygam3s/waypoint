@@ -507,3 +507,27 @@ def test_backend_dict_family_pin_wins_over_fingerprint():
     # no pin, no state: no family
     d4 = _backend_dict(b2, public=False, st=None)
     assert d4["family"] == ""
+
+
+def test_backend_dict_family_service_beats_stored_fingerprint():
+    """0.7.1: the engine's self-reported /health service (captured by the
+    prober into st.observed) outranks the stored shape fingerprint -
+    derivatives serve the parent's /props shape, so only the service
+    string can name them. The pin still wins over everything."""
+    from wp.config import Backend
+    from wp.server import _backend_dict
+    st = mk_state("a")
+    st.detected = {"family": "llamacpp"}          # props-shape fallback
+    st.observed["service"] = "strata"             # first-party identity
+    b = Backend(id="a", name="A", base_url="http://192.0.2.10/v1")
+    d = _backend_dict(b, public=False, st=st)
+    assert d["family"] == "strata"
+    # unknown service string: no identity claim, stored fingerprint stands
+    st.observed["service"] = "fake"
+    d2 = _backend_dict(b, public=False, st=st)
+    assert d2["family"] == "llamacpp"
+    # pin beats the service string too
+    b2 = Backend(id="a", name="A", base_url="http://192.0.2.10/v1",
+                 engine="basalt")
+    d3 = _backend_dict(b2, public=False, st=st)
+    assert d3["family"] == "basalt"
