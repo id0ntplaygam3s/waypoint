@@ -191,7 +191,8 @@
              padding: 10px 12px; color: var(--text); font-size: 13.5px; }
   .filters select:focus, .filters input:focus { outline: 2px solid var(--accent);
              outline-offset: -2px; border-radius: var(--radius); }
-  #routing-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  #routing-detail, #ov-routing-detail { display: grid;
+             grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
              gap: 14px; margin-top: 14px; }
   .dcard { background: var(--panel); border: 1px solid var(--border);
            border-radius: var(--radius); padding: 14px 16px; }
@@ -383,6 +384,7 @@
         <tbody id="ov-routing-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
+    <div id="ov-routing-detail"></div>
     <button id="ov-routing-more" class="widebtn" hidden aria-label="Show more routing entries in the Routing tab">Show more</button>
     <h2>Recent events</h2>
     <div class="tablewrap" id="events-wrap">
@@ -1182,12 +1184,17 @@ function renderCards(keepScroll) {
 }
 
 // the overview's Routing box: the newest decision rows in the routing tab's
-// shape. Deliberately inert - no sorting, no filters, no row clicks, no
-// expansion; "Show more" hands over to the routing tab for the full list.
+// shape. No sorting, no filters, no expansion - a row click opens the same
+// decision-detail card the routing tab shows, and "Show more" hands over to
+// the routing tab for the full list.
 function renderOverviewRouting() {
+  if (!view) return;
   const rows = decisionRows().sort((a, b) => b.ts - a.ts);
   const shown = rows.slice(0, OV_ROUTING_ROWS);
-  $("ov-routing-body").innerHTML = shown.length ? shown.map(r => `<tr>
+  $("ov-routing-body").innerHTML = shown.length ? shown.map(r => {
+    const sel = r.rid === routing.selRid;
+    return `<tr class="clickable ${sel ? "sel" : ""}" tabindex="0" role="button"
+        aria-expanded="${sel}" data-rid="${esc(r.rid)}" data-tip="click for the decision detail">
       <td class="mono muted" data-tip="${esc(absTime(r.ts))}">${esc(ago(r.ts))}</td>
       <td class="mono">${r.backend ? esc(r.backend) : '<span class="muted">—</span>'}</td>
       <td class="mono num">${esc(fmtS(r.waited))}</td>
@@ -1195,9 +1202,11 @@ function renderOverviewRouting() {
       <td class="mono num">${r.actual != null ? esc(fmtS(r.actual)) : '<span class="muted">—</span>'}</td>
       <td class="mono muted">${esc(r.model || "—")}</td>
       <td>${resultCell(r)}</td>
-    </tr>`).join("")
+    </tr>`;
+  }).join("")
     : '<tr><td colspan="7" class="empty">No routing decisions yet — they land here as requests flow through.</td></tr>';
   $("ov-routing-more").hidden = rows.length <= OV_ROUTING_ROWS;
+  renderDecisionDetail("ov-routing-detail");
 }
 
 function eventText(e) {
@@ -1389,12 +1398,21 @@ function syncOptions(id, values, label, current) {
     values.map(v => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(label(v))}</option>`).join("");
 }
 
-function renderRoutingDetail() {
-  const box = $("routing-detail");
+// the selected decision's detail card, rendered into whichever tab's box is
+// passed - the selection (routing.selRid) is shared between the two tabs.
+// The decision row is snapshotted on first render so the card survives the
+// decisions ring evicting it mid-read: it clears only on a click-away or a
+// re-click of the row, never on its own when newer entries arrive.
+let selSnap = null;
+
+function renderDecisionDetail(boxId) {
+  const box = $(boxId);
   if (!routing.selRid) { box.innerHTML = ""; return; }
-  const decs = (view.decisions || []).filter(d => d.rid === routing.selRid);
-  const d = decs[decs.length - 1];
-  if (!d) { box.innerHTML = ""; routing.selRid = null; return; }
+  const decs = (view.decisions || []).filter(x => x.rid === routing.selRid);
+  const d = decs.length ? decs[decs.length - 1]
+            : (selSnap && selSnap.rid === routing.selRid ? selSnap.d : null);
+  if (!d) { box.innerHTML = ""; routing.selRid = null; selSnap = null; return; }
+  selSnap = { rid: d.rid, d };
   const obs = ((viewAdmin && viewAdmin.observations) || [])
     .filter(o => o.rid === d.rid).pop() || stampObs(d);
 
@@ -1462,6 +1480,8 @@ function renderRoutingDetail() {
        <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>`;
 }
 
+function renderRoutingDetail() { renderDecisionDetail("routing-detail"); }
+
 // overview panel wiring (static controls: never rebuilt)
 $("events-more").addEventListener("click", () => {
   eventsExpanded = !eventsExpanded;
@@ -1489,16 +1509,40 @@ $("showallbtn").addEventListener("click", () => {
 function toggleRow(tr) {
   const rid = tr.dataset.rid;
   routing.selRid = routing.selRid === rid ? null : rid;
+  if (!routing.selRid) selSnap = null;
   renderRouting(true);
+  renderOverviewRouting();
 }
-$("routing-body").addEventListener("click", e => {
+function rowToggleHandler(e) {
   const tr = e.target.closest("tr[data-rid]");
   if (tr) toggleRow(tr);
-});
+}
+$("routing-body").addEventListener("click", rowToggleHandler);
+$("ov-routing-body").addEventListener("click", rowToggleHandler);
 $("routing-body").addEventListener("keydown", e => {
   if (e.key !== "Enter" && e.key !== " ") return;
   const tr = e.target.closest("tr[data-rid]");
   if (tr) { e.preventDefault(); toggleRow(tr); }
+});
+$("ov-routing-body").addEventListener("keydown", e => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const tr = e.target.closest("tr[data-rid]");
+  if (tr) { e.preventDefault(); toggleRow(tr); }
+});
+// clicking anywhere outside a decision row, an open detail card, or an
+// interactive control (tabs, buttons, filters, sort headers) closes the
+// card - same rule on both tabs, so it is only ever dismissed on purpose.
+// Control clicks are navigation, not dismissal: switching tabs keeps the
+// selection (and the card) alive on the tab you land on.
+document.addEventListener("click", e => {
+  if (e.target.closest("tr[data-rid]")) return;
+  if (e.target.closest("#routing-detail, #ov-routing-detail")) return;
+  if (e.target.closest("button, a, select, input, label, summary, th.sortable, [role='button']")) return;
+  if (!routing.selRid) return;
+  routing.selRid = null;
+  selSnap = null;
+  renderRouting(true);
+  renderOverviewRouting();
 });
 
 /* ============================================================================
