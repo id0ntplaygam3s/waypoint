@@ -71,6 +71,7 @@ few overrides.
 | `thermal_disable_c` | float | `90.0` | Hold traffic at or above this temperature |
 | `thermal_resume_c` | float | `70.0` | Release traffic at or below this temperature |
 | `temp_url` | string | `""` | Explicit JSON temperature endpoint; default engine `/metrics` |
+| `engine` | string | `""` | Manual engine-family pin for the dashboard badge (display-only; routing never reads it). Empty = auto-fingerprint from the engine's own reports; unknown ids fall back to generic knowledge |
 | `quality` | int | `0` | Higher = better quality; tie-break for the `best` alias |
 
 `models`, `vision`, `max_context`, `slots` and `idle_unload_s` are the auto

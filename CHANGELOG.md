@@ -3,6 +3,26 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.7.0 — 2026-12-25
+
+- **Added: engine-profile registry and dashboard family badge.**
+  `wp/engines.py` consolidates per-engine wire-shape knowledge (previously
+  scattered across discovery/thermal/occupancy) into profiles for engines
+  actually run and verified. Each backend card shows an engine-family
+  chip, fingerprinted from payloads the existing polls already fetch -
+  zero extra requests, strict rules, ambiguity resolves to generic.
+  Display-only: routing never reads it.
+- **Added: `engine` backend config key.** Manual engine-family pin; wins
+  over the fingerprint. Any string is accepted; unknown ids fall back to
+  generic knowledge.
+- **Added: `docs/compatibility.md`.** Per-engine compatibility matrix
+  (live-verified vs documented vs mock, with dates, versions and sources),
+  a verification log and a self-verification procedure. Ollama's `/v1`
+  shim verified live 2026-12-25 (v0.40.26): usage always present,
+  reasoning in the `reasoning` field name, tools stream + non-stream,
+  `[DONE]` and `include_usage` honoured - and no `/health` route, so
+  point `health_url` at e.g. `/api/version`.
+
 ## 0.6.21 — 2026-12-25
 
 - **Added: cross-site gate on admin mutations.** `POST`/`PATCH`/`DELETE`

@@ -27,6 +27,10 @@ pinned dependencies, no GPU required on the gateway host.
   restarts; config seeds are priors.
 - **Auto-discovery**: a backend needs only `id`, `name`, `base_url` - models,
   context window, vision, slots and idle-unload window are detected.
+- **Engine awareness**: fingerprinting labels each backend's engine family
+  (dashboard chip) from reports the engine already sends - zero extra
+  requests; a manual pin wins. [compatibility.md](docs/compatibility.md)
+  tracks what is live-verified vs documented, per engine.
 - **OpenAI-compatible proxy**: `/v1/models`, `/v1/chat/completions` with
   streaming; `auto`/`fast`/`best` aliases; per-backend model rename maps.
 - **Adaptive queuing**: deadline derived from observed job lifetimes; sheds
