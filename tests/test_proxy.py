@@ -1913,6 +1913,23 @@ async def test_503_when_no_window_fits_instead_of_queue_shed(fake_launcher,
     await proxy.aclose()
 
 
+async def test_cap_overflow_routes_instead_of_503(fake_launcher, tmp_path):
+    """0.8.1 regression: the prompt fits the window but prompt +
+    max_tokens does not. The engine truncates generation at the limit
+    natively (finish_reason=length), so the request must route - the old
+    gate 503'd this shape while a cap AT the window sailed through."""
+    a = fake_launcher(decode_tps=300)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 300, "max_context": 100},
+    ], default_model=MODEL)
+    body = chat_body(messages=[{"role": "user", "content": "x" * 300}],
+                     max_tokens=50)     # est 75 fits; 75 + 50 > 100
+    res = await proxy.chat(body, {})
+    assert res.status_code == 200
+    assert res.backend_id == "a"
+    await proxy.aclose()
+
+
 def test_offline_fits_excludes_avoid_and_disabled(fake_launcher, tmp_path):
     """offline_fits counts REBOOTS, not config or failover history: a
     disabled backend (owner's choice) and an avoided one (the router would

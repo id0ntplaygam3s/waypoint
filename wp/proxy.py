@@ -510,7 +510,7 @@ class Proxy:
                 out.append(st)
         return out
 
-    def _window_numbers(self, st: BackendState, job: Job, reason: str) -> str:
+    def _window_numbers(self, st: BackendState, job: Job) -> str:
         """The gate's own arithmetic, for the 503 message: the estimate is
         the chars/4 input scaled by the backend's learned token_ratio (the
         same correction context_gate applies), so the client sees the
@@ -518,8 +518,6 @@ class Proxy:
         ctx = st.eff("max_context")
         ratio = self.learner.get(st.id).token_ratio
         est = job.input_tokens * (ratio if ratio > 0 else 1.0)
-        if reason.startswith("prompt + max_tokens"):
-            return f"est {est:.0f} + cap {job.gen_cap:.0f} > window {ctx}"
         return f"est {est:.0f} > window {ctx}"
 
     def _no_capable_detail(self, job: Job) -> tuple[str, bool]:
@@ -529,7 +527,7 @@ class Proxy:
         "box-a: context too large (est 138321 > window 131072); box-b:
         offline"; hint is non-empty when EVERY blocker is the context
         window - the one case the client can act on without new
-        information (compact the conversation or lower max_tokens)."""
+        information (compact the conversation)."""
         parts: list[str] = []
         gate_only = True
         n = 0
@@ -546,18 +544,16 @@ class Proxy:
                 parts.append(f"{b.id}: offline (would fit)")
                 continue
             if reason:
-                if reason.startswith(("context too large",
-                                      "prompt + max_tokens exceed")):
+                if reason.startswith("context too large"):
                     parts.append(f"{b.id}: {reason} "
-                                 f"({self._window_numbers(st, job, reason)})"
+                                 f"({self._window_numbers(st, job)})"
                                  + (", offline" if offline else ""))
                 else:
                     parts.append(f"{b.id}: {reason}"
                                  + (", offline" if offline else ""))
                     gate_only = False
                 n += 1
-        hint = ("compact the conversation or lower max_tokens"
-                if n and gate_only else "")
+        hint = "compact the conversation" if n and gate_only else ""
         return "; ".join(parts), hint
 
     def pick_alias_backend(self, alias: str, job: Job) -> BackendState | None:

@@ -89,25 +89,29 @@ def test_context_gate_scales_by_learned_ratio(tmp_path):
     assert r._backend_eta(st, job).total < INF
 
 
-def test_context_gate_honours_client_cap(tmp_path):
-    """0.6.9: an explicit client max_tokens BELOW the window is a hard
-    promise (the engine counts reasoning tokens against it): prompt + cap
-    must fit. A cap at or above the window is ignored - generation stops
-    at the limit anyway (finish_reason=length) and gating on it would 503
-    requests that are physically fine. No cap: the learned prediction is
-    a typical, not a bound, so it never excludes a box."""
+def test_context_gate_ignores_cap_overflow(tmp_path):
+    """0.8.1: the client's max_tokens no longer gates. Prompt + cap over
+    the window is not a refusal - the engine truncates generation at the
+    limit (finish_reason=length), the same native behaviour a cap AT the
+    window always had - and the learned ratio over-prices prose-heavy
+    prompts, so the old cap term 503'd requests the engine answered with
+    room to spare. The prompt alone decides: est over the window still
+    refuses (the engine would silently drop the oldest tokens)."""
     st = _loaded(mk_state("a", max_context=1000))
     r = mk_router({"a": st}, tmp_path)
-    # 900 + 200 > 1000: the client asked for more than the window leaves
+    # 900 + 200 > 1000: the cap overflows - routes, engine truncates
     assert r._backend_eta(st, mk_job("j", input_tokens=900,
-                                     gen_cap=200)).total == INF
-    # 900 + 100 fits
+                                     gen_cap=200)).total < INF
+    # 900 + 100 fits - unchanged
     assert r._backend_eta(st, mk_job("j2", input_tokens=900,
                                      gen_cap=100)).total < INF
-    # cap >= window: ignored, the prompt alone decides
+    # cap >= window: ignored, the prompt alone decides - unchanged
     assert r._backend_eta(st, mk_job("j3", input_tokens=900,
                                      gen_cap=5000)).total < INF
-    # no cap: a long prediction does not exclude the box
+    # prompt ALONE over the window: still refused (context shift)
+    br = r._backend_eta(st, mk_job("j5", input_tokens=1200))
+    assert br.total == INF and br.reason == "context too large"
+    # no cap: a long prediction does not exclude the box - unchanged
     assert r._backend_eta(st, mk_job("j4", input_tokens=900,
                                      out=5000)).total < INF
 

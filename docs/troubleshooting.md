@@ -31,10 +31,10 @@ No enabled, online backend serves that model (and the model is not an
 alias resolving to one) - or the request fits no context window. Since
 0.7.2 the message carries the per-backend reasons
 (`a: context too large (est 138321 > window 131072); b: disabled`) and,
-when the window is the only blocker, a hint to compact or lower
-`max_tokens`. A request whose only fitting backends are OFFLINE (a reboot
-in progress) queues instead of 503-ing, so a 503 means nothing fits at
-all right now. Check what the fleet actually offers:
+when the window is the only blocker, a hint to compact. A request whose
+only fitting backends are OFFLINE (a reboot in progress) queues instead
+of 503-ing, so a 503 means nothing fits at all right now. Check what
+the fleet actually offers:
 
 ```bash
 curl -s -H 'Authorization: Bearer YOUR_CLIENT_KEY' \
