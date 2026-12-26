@@ -359,6 +359,12 @@ class Settings:
     # the gateway saved itself is byte-tracked, so a dashboard save never
     # re-triggers a reload. 0 = off (restart to apply file edits).
     config_watch_s: float = 5.0
+    # Dashboard tooltips (0.8.2): on/off and how long a tip stays up before
+    # it hides itself - the 2.5 s feed refresh no longer cuts a long tip
+    # short. A duration of 0 keeps a tip until the pointer/focus moves away.
+    # Stored server-side like any setting; the dashboard applies them.
+    tooltips_enabled: bool = True
+    tooltip_duration_s: float = 10.0
 
     def __post_init__(self):
         _coerce_field_types(self)

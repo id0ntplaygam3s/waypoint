@@ -915,7 +915,8 @@ class App:
             staged: dict = {}
             try:
                 for k, v in data.items():
-                    if k in ("best_order", "default_model", "shadow_strategies"):
+                    if k in ("best_order", "default_model", "shadow_strategies",
+                             "tooltips_enabled", "tooltip_duration_s"):
                         staged[k] = _coerce_field(cfg.settings, k, v)
             except ValueError as e:
                 return JSONResponse({"error": str(e)}, status_code=400)

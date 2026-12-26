@@ -3,6 +3,18 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.2 — 2026-12-26
+
+- **Added: tooltip controls in Live settings.** `tooltips_enabled`
+  (default on) hides every hover/focus hint; `tooltip_duration_s`
+  (default `10`) is how long a tip stays up before it hides itself -
+  `0` keeps it until the pointer/focus moves away. Both apply live after
+  Save, for every viewer.
+- **Fixed: the 2.5 s feed refresh no longer kills tooltips mid-read.**
+  Row rebuilds under the cursor used to drop the tip (stale-target
+  pruning); a tip now lives out its window, so the long ones are
+  readable.
+
 ## 0.8.1 — 2026-12-26
 
 - **Changed: the context window gate refuses on the prompt alone.** The

@@ -46,6 +46,8 @@ few overrides.
 | `best_order` | list | `[]` | Backend ids, best quality first; used by the `best` alias |
 | `thermal_interval_s` | float | `20.0` | Temperature poll cadence for every backend (display); the hold is opt-in per backend |
 | `config_watch_s` | float | `5.0` | How often the RUNNING gateway re-reads `config.json` and applies what changed - settings, backend add/remove/edit, component knobs - with no restart; `0` = off (restart to apply) |
+| `tooltips_enabled` | bool | `true` | Dashboard tooltips on; `false` hides every hover/focus hint. Read by the dashboard when a tip shows, so a Save applies at once |
+| `tooltip_duration_s` | float | `10.0` | How long a tooltip stays up before hiding itself (the reading window for long tips); `0` = stay until the pointer/focus moves away |
 
 ## Backend keys
 

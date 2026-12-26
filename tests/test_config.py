@@ -336,3 +336,24 @@ def test_shadow_strategies_normalized_on_load():
     assert cfg.settings.shadow_strategies == ["fixed_priority", "round_robin"]
     # defaults untouched, and they ARE the known-policy set
     assert Settings().shadow_strategies == list(SHADOW_STRATEGIES)
+
+
+# ---------- tooltip prefs: defaults + coercion at the door (0.8.2) ----------
+
+def test_tooltip_prefs_defaults():
+    assert Settings().tooltips_enabled is True
+    assert Settings().tooltip_duration_s == 10.0
+
+
+def test_tooltip_prefs_coerced_on_load():
+    """Hand-edited strings coerce like every other door: "false" -> bool,
+    "25" -> float; garbage is refused at the door, not in the dashboard."""
+    cfg = Config.from_dict({"settings": {
+        "tooltips_enabled": "false", "tooltip_duration_s": "25"},
+        "backends": []})
+    assert cfg.settings.tooltips_enabled is False
+    assert cfg.settings.tooltip_duration_s == 25.0
+    with pytest.raises(ValueError):
+        Settings(tooltips_enabled="maybe")
+    with pytest.raises(ValueError):
+        Settings(tooltip_duration_s="soon")
