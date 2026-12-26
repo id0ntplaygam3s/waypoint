@@ -285,6 +285,24 @@ class Backend:
         return host + "/health"
 
 
+# Policy names the shadow comparison knows about (0.8.0 docs + dashboard
+# tooltips). Extras beyond this list are allowed - they are stored the same
+# way and never routed - so validation is format-level, not a hard set.
+SHADOW_STRATEGIES = ("round_robin", "fixed_priority")
+
+
+def normalize_shadow_strategies(vals) -> list[str]:
+    """Canonical form for shadow_strategies: trim, drop empties, remove
+    duplicates (first mention wins). Every door runs this - the file load,
+    the editor, the dashboard PATCH - so all three store the same list."""
+    out: list[str] = []
+    for v in vals:
+        v = v.strip()
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
 @dataclass
 class Settings:
     listen_host: str = "0.0.0.0"
@@ -334,9 +352,19 @@ class Settings:
     # behavior. Readings older than 3 poll intervals are ignored, so an
     # engine that does not report simply never engages the feature.
     occupancy_interval_s: float = 0.0
+    # Hot config reload (0.8.0): how often the RUNNING gateway re-reads
+    # config.json and applies what changed - settings, backend add/remove/
+    # edit, component knobs - with no restart. Content-polling: any edit
+    # path works (scp, docker cp, the NAS share, an editor), and the file
+    # the gateway saved itself is byte-tracked, so a dashboard save never
+    # re-triggers a reload. 0 = off (restart to apply file edits).
+    config_watch_s: float = 5.0
 
     def __post_init__(self):
         _coerce_field_types(self)
+        # after coercion every element is a str, so normalization is safe
+        self.shadow_strategies = \
+            normalize_shadow_strategies(self.shadow_strategies)
 
 
 @dataclass
@@ -455,11 +483,16 @@ class Config:
         keep = set(REQUIRED_FIELDS) | b._explicit
         return {k: v for k, v in d.items() if k in keep}
 
-    def save(self, path: str) -> None:
+    def save(self, path: str) -> str:
+        """Write config.json atomically; returns the exact text written so
+        callers can byte-track it (the 0.8.0 config watcher must not
+        re-apply what the gateway saved itself)."""
         tmp = path + ".tmp"
+        text = json.dumps(self.to_dict(), indent=2)
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2)
+            f.write(text)
         os.replace(tmp, path)
+        return text
 
     def backend(self, backend_id: str) -> Backend | None:
         return next((b for b in self.backends if b.id == backend_id), None)

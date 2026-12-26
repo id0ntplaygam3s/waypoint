@@ -111,6 +111,7 @@ with `403`. `GET`s and bodyless mutations are exempt from the type rule;
 | `/admin/api/backends` | GET / POST | List backends / add one |
 | `/admin/api/backends/{id}` | PATCH / DELETE | Edit pins or fields / remove |
 | `/admin/api/settings` | PATCH | Whitelisted live keys only: `default_model`, `best_order`, `shadow_strategies` |
+| `/admin/api/config` | GET / POST | Raw `config.json` text (the file itself) / validate, write and apply live |
 | `/admin/api/password` | POST | Change the admin password hash |
 | `/admin/api/test-connection` | POST | Validate a base URL from the dialog - reachability plus an API-key check |
 
@@ -124,6 +125,16 @@ the stored backend named by `backend_id` (direct key or its `api_key_env`).
 only way to learn the key is rejected; any other non-2xx leaves
 `auth.ok=null` (inconclusive), and the key itself never appears in the
 response. Routing state is never touched.
+
+Config editor (0.8.0): `GET /admin/api/config` returns
+`{"config": "<raw file text>"}` - the file itself is the source of truth,
+so an out-of-band edit (scp, `docker cp`, another tab) shows up on the
+next read; before any first save it serialises the in-memory config.
+`POST` takes `{"config": "<new text>"}`, re-validates exactly like the
+file load (`Config.from_dict` - a clean `400`, never a 500, on any bad
+edit), then writes the file and applies it to the running gateway - the
+same path the file watcher would take on its next poll. The answer is
+`{"ok": true, "summary": "..."}`; an empty summary means nothing changed.
 
 Add a backend:
 

@@ -15,6 +15,13 @@ The image itself is stateless: `python:3.12-slim` plus three pinned packages
 (starlette, uvicorn, httpx). Deleting the volume throws away learned speeds
 only - the gateway comes back with seeds and re-learns.
 
+Editing `config/config.json` on disk - over ssh, `docker cp`, the TrueNAS
+share or the dashboard's config editor - is picked up by the RUNNING
+gateway within one `config_watch_s` interval (default 5 s; `0` = off):
+settings, backend add/edit/remove and component knobs apply with no
+restart. A malformed file warns once and the gateway keeps running on the
+last good config. Only the listen socket is startup-bound.
+
 ## Upgrading
 
 ```bash

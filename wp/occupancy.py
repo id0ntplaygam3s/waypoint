@@ -265,6 +265,24 @@ class OccupancyMonitor:
         if self._client:
             await self._client.aclose()
 
+    async def reconfigure(self, *, interval: float | None = None) -> None:
+        """Apply a new cadence from a config reload (0.8.0), including
+        starting or stopping the task when the interval crosses zero.
+        start() bails when interval <= 0 and stop() leaves _stop set, so a
+        restart has to clear the event first. A cadence change while running
+        binds at the next cycle - the sleep in flight is at most one old
+        interval long."""
+        if interval is None or interval == self.interval:
+            return
+        running = self._task is not None and not self._task.done()
+        self.interval = interval
+        if interval <= 0:
+            if running:
+                await self.stop()
+        elif not running:
+            self._stop.clear()
+            self.start()
+
     async def _loop(self) -> None:
         while not self._stop.is_set():
             try:

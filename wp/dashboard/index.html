@@ -319,6 +319,7 @@
   .sfield { margin-top: 16px; }
   .sfield > label { display: block; font-size: 13.5px; margin-bottom: 6px; }
   .sfield .why { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  .why.bad { color: var(--red); }
   .orderlist { display: flex; flex-direction: column; gap: 6px; }
   .orderrow { display: flex; align-items: center; gap: 8px; background: var(--input);
            border: 1px solid var(--border); border-radius: var(--radius-sm);
@@ -541,16 +542,30 @@
           <div class="sfield">
             <label for="s-shadow-extra" data-tip="Comma-separated policy names beyond the checkboxes — stored the same way, never routed.">Extra strategies</label>
             <input id="s-shadow-extra" class="mono" placeholder="comma separated" autocomplete="off">
-            <div class="why">Optional</div>
+            <div class="why" id="s-shadow-why">Optional</div>
           </div>
           <div class="actions" style="margin-top:18px">
             <button class="accent" id="s-save" data-tip="Writes the live settings to config. Unsaved edits survive tab switches; only a reload drops them." disabled>Save changes</button>
           </div>
         </div>
         <div class="spanel">
-          <h3>Startup settings · restart required</h3>
-          <div class="why" style="margin:4px 0 8px">Read-only. Edit config and restart.</div>
+          <h3>Config settings · read-only</h3>
+          <div class="why" style="margin:4px 0 8px">Edit them in the config.json box below (or over ssh): the running gateway applies changes within one watch interval — no restart. Only the listen socket is startup-bound.</div>
           <table class="kv-table" id="startup-table"></table>
+        </div>
+      </div>
+      <div class="spanel" style="margin-top:14px">
+        <h3 data-tip="The raw config file - the source of truth every form on this tab edits through.">config.json</h3>
+        <span class="dirtybadge" id="cfg-dirtybadge">● Unsaved changes</span>
+        <div class="why" style="margin:6px 0 8px">Edit the file directly. Save parses the JSON first, writes config.json and applies it to the running gateway - no restart. Out-of-band edits (scp, docker cp, another tab) show up here too.</div>
+        <textarea id="cfg-text" class="mono" spellcheck="false" rows="16" wrap="off"
+          style="width:100%;resize:vertical" placeholder="config.json not loaded yet"
+          aria-label="config.json raw text"></textarea>
+        <div class="row" style="margin-top:10px">
+          <span class="why" id="cfg-status" style="margin:0;flex:1" role="status"></span>
+          <button id="cfg-revert" disabled data-tip="Discard edits in the box and reload the file as the gateway last saw it.">Revert</button>
+          <button id="cfg-prettify" disabled data-tip="Reformat the JSON with a 2-space indent. Nothing is written until you Save.">Prettify</button>
+          <button class="accent" id="cfg-save" disabled data-tip="Parse, write config.json and apply it live. Stays disabled until the JSON is valid and differs from the file.">Save config</button>
         </div>
       </div>
     </div>
@@ -579,9 +594,16 @@ const CSRF_KEY = "wp.admin_csrf";
 const ADMIN_TABS = ["backends", "learned", "settings"];
 const AUTO_FIELDS = ["models", "vision", "max_context", "slots", "idle_unload_s"];
 const KNOWN_SHADOWS = ["round_robin", "fixed_priority"];
+// what each policy IS and when you would reach for it (0.8.0 owner ask);
+// the row's own "why" line carries the not-simulated caveat
+const SHADOW_TIPS = {
+  round_robin: "Round robin: hands requests to every online backend in even rotation, ignoring load. Use it as the simplest fair-share baseline - what a plain load balancer would do.",
+  fixed_priority: "Fixed priority: always uses the first backend that is online, in priority order. Use it when one machine is known best and should be saturated before any spill-over."
+};
 
 let view = null;            // /_view payload (logged-out feed)
 let viewAdmin = null;       // /admin/api/dashboard slice (signed in, or open mode)
+let cfgSlice = null;        // /admin/api/config raw text (same gate as the slice)
 let status = null;          // /_status payload
 let signedIn = false;
 let csrf = "";
@@ -735,6 +757,10 @@ async function loadAdminSlice() {
   // open mode (login_required=false) serves it to anyone who can reach it
   viewAdmin = (signedIn || !loginRequired)
     ? await fetchJSON("/admin/api/dashboard").catch(() => null)
+    : null;
+  // the raw config text rides the same gate (0.8.0 editor)
+  cfgSlice = viewAdmin
+    ? await fetchJSON("/admin/api/config").catch(() => null)
     : null;
 }
 
@@ -2109,6 +2135,31 @@ function currentSettingsForm() {
            shadow_strategies: [...shadow, ...extra] };
 }
 
+// live validity feedback for the extras field: the server stores the
+// canonical list (trimmed, de-duplicated - wp/config.py); this tells the
+// operator what Save will actually persist before they press it
+function shadowExtrasFeedback() {
+  const why = $("s-shadow-why");
+  const names = $("s-shadow-extra").value.split(",")
+    .map(s => s.trim()).filter(Boolean);
+  if (!names.length) { why.textContent = "Optional"; return; }
+  const counts = {};
+  names.forEach(n => { counts[n] = (counts[n] || 0) + 1; });
+  const notes = [];
+  const inner = Object.keys(counts).filter(n => counts[n] > 1);
+  if (inner.length) notes.push("listed twice - stored once");
+  const checked = [...document.querySelectorAll("#shadow-checks input:checked")]
+    .map(cb => cb.value);
+  const dupes = [...new Set(names)].filter(n => checked.includes(n));
+  if (dupes.length) notes.push("also checked above - stored once");
+  const unknown = [...new Set(names)]
+    .filter(n => !KNOWN_SHADOWS.includes(n));
+  if (unknown.length)
+    notes.push("not a known policy - stored as-is, never routed");
+  why.textContent = notes.length ? notes.join("; ")
+                                  : "stored as-is, never routed";
+}
+
 function setDirty(on) {
   settingsDirty = on;
   $("dirtybadge").classList.toggle("show", on);
@@ -2119,6 +2170,7 @@ function setDirty(on) {
 // listeners attach once - auto-refresh can neither accumulate duplicates nor
 // steal focus from a field being edited
 function settingsEdited() {
+  shadowExtrasFeedback();
   setDirty(JSON.stringify(currentSettingsForm()) !== settingsSnap);
 }
 $("s-default-model").addEventListener("change", settingsEdited);
@@ -2126,6 +2178,8 @@ $("s-shadow-extra").addEventListener("input", settingsEdited);
 $("shadow-checks").addEventListener("change", settingsEdited);
 
 function renderSettings(keepScroll) {
+  cfgSyncFromDisk();      // independent of the form below: runs even when
+  cfgRenderStatus();      // the form has unsaved edits
   if (!view || !view.settings) return;
   const s = view.settings;
   // never clobber unsaved edits
@@ -2150,8 +2204,9 @@ function renderSettings(keepScroll) {
   if (sh.dataset.sig !== shSig) {
     sh.dataset.sig = shSig;
     sh.innerHTML = KNOWN_SHADOWS.map(k =>
-      `<label class="switch"><input type="checkbox" value="${k}" ${vals.includes(k) ? "checked" : ""}> ${k}</label>`).join("");
+      `<label class="switch" data-tip="${esc(SHADOW_TIPS[k] || "")}"><input type="checkbox" value="${k}" ${vals.includes(k) ? "checked" : ""}> ${k}</label>`).join("");
     $("s-shadow-extra").value = vals.filter(v => !KNOWN_SHADOWS.includes(v)).join(", ");
+    shadowExtrasFeedback();
   }
   settingsSnap = JSON.stringify(currentSettingsForm());
   setDirty(false);
@@ -2200,7 +2255,8 @@ function renderBestOrder(order) {
 function renderStartup() {
   const s = view.settings || {};
   const rows = [
-    ["Listen port", s.listen_port ?? "—", "Port Waypoint listens on (WP_PORT). Startup setting: edit config and restart."],
+    ["Listen port", s.listen_port ?? "—", "Port Waypoint listens on (WP_PORT). The one startup-bound setting: a change applies to the config, but the socket only rebinds on restart."],
+    ["Config watch", s.config_watch_s ? fmtS(s.config_watch_s) : "off (restart to apply)", "How often the running gateway re-reads config.json and applies what changed — settings, backends, knobs. Any edit path works."],
     ["Client keys", (s.api_keys && s.api_keys.length) ? "hidden" : "none", "API keys clients present to use the router. Values are never shown; manage them in config."],
     ["Admin password", s.admin_password_hash === "(set)" ? "set" : "unset", "Password for dashboard admin sign-in — set in config, not here."],
     ["Admin login", s.login_required ? "required" : "not required (open)", "Whether signing in is required to reach the admin sections."],
@@ -2226,6 +2282,94 @@ $("s-save").addEventListener("click", async () => {
 // leaving a tab with unsaved edits: keep them (the badge stays); a reload
 // is the only thing that drops them - settings live in config.json only
 // after Save.
+
+/* ============================================================================
+   Config file editor (admin, 0.8.0): the raw config.json text. The file is
+   the source of truth - Save parses it, writes it verbatim and applies it
+   to the running gateway (no restart). Out-of-band file edits fold in on
+   the next render, but never clobber unsaved edits in the box.
+   ========================================================================= */
+
+let cfgBaseline = "";     // the file text as the gateway last saw/saved it
+let cfgReady = false;     // first slice received yet?
+let cfgDiskMoved = false; // file changed on disk while the box was dirty
+
+// JSON.parse with V8's "position N" mapped back to a line/column
+function cfgValidate(text) {
+  try { JSON.parse(text); return { ok: true, msg: "" }; }
+  catch (e) {
+    let msg = e.message || "invalid JSON";
+    const m = /position (\d+)/.exec(msg);
+    if (m) {
+      const pos = Math.min(+m[1], text.length);
+      const line = text.slice(0, pos).split("\n").length;
+      const col = pos - text.lastIndexOf("\n", pos - 1);
+      msg += ` (line ${line}, column ${col})`;
+    }
+    return { ok: false, msg };
+  }
+}
+
+function cfgRenderStatus() {
+  const ta = $("cfg-text");
+  const st = $("cfg-status");
+  const dirty = ta.value !== cfgBaseline;
+  const v = cfgValidate(ta.value);
+  $("cfg-dirtybadge").classList.toggle("show", dirty);
+  $("cfg-revert").disabled = !dirty;
+  $("cfg-prettify").disabled = !cfgReady || !v.ok;
+  $("cfg-save").disabled = !cfgReady || !dirty || !v.ok;
+  st.classList.toggle("bad", cfgReady && !v.ok);
+  if (!cfgReady) st.textContent = "loading config.json…";
+  else if (!v.ok) st.textContent = v.msg;
+  else if (dirty && cfgDiskMoved)
+    st.textContent = "file changed on disk - your edits win until Save or Revert";
+  else if (dirty) st.textContent = "valid JSON - ready to save";
+  else st.textContent = "in sync with config.json";
+}
+
+// fold an out-of-band file change in - but only when the box holds no
+// unsaved edits (the form's dirty guard, mirrored)
+function cfgSyncFromDisk() {
+  if (!viewAdmin || !cfgSlice || typeof cfgSlice.config !== "string") return;
+  const disk = cfgSlice.config;
+  if (disk === cfgBaseline) return;
+  const ta = $("cfg-text");
+  const dirty = ta.value !== cfgBaseline;
+  cfgBaseline = disk;
+  cfgReady = true;
+  if (dirty) cfgDiskMoved = true;
+  else { ta.value = disk; cfgDiskMoved = false; }
+}
+
+$("cfg-text").addEventListener("input", cfgRenderStatus);
+
+$("cfg-revert").addEventListener("click", () => {
+  $("cfg-text").value = cfgBaseline;
+  cfgDiskMoved = false;
+  cfgRenderStatus();
+  toast("reverted to the file as the gateway last saw it");
+});
+
+$("cfg-prettify").addEventListener("click", () => {
+  try {
+    $("cfg-text").value =
+      JSON.stringify(JSON.parse($("cfg-text").value), null, 2);
+    cfgRenderStatus();
+  } catch (e) { toast(e.message, true); }
+});
+
+$("cfg-save").addEventListener("click", async () => {
+  const text = $("cfg-text").value;
+  try {
+    const r = await adminApi("/admin/api/config", "POST", { config: text });
+    cfgBaseline = text;
+    cfgDiskMoved = false;
+    toast(r.summary ? "config saved - " + r.summary : "config saved");
+    cfgRenderStatus();
+    tick();                       // the forms over the same file refresh
+  } catch (e) { toast(e.message, true); }
+});
 
 /* ============================================================================
    wire-up

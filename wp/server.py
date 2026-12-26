@@ -25,6 +25,7 @@ import os
 import secrets
 import time
 from contextlib import asynccontextmanager
+from dataclasses import fields
 from urllib.parse import urlparse
 
 import httpx
@@ -35,7 +36,8 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__
 from .backends import BackendState, Prober
-from .config import AUTO_FIELDS, Backend, Config, _coerce_field
+from .config import (AUTO_FIELDS, Backend, Config, Settings,
+                     _coerce_field, normalize_shadow_strategies)
 from .discovery import Detected, Discoverer
 from .engines import PROFILES as ENGINE_PROFILES, family_from_service
 from .events import EventLog
@@ -252,6 +254,13 @@ class App:
         # operational event ring for the dashboard (0.6.0): state
         # transitions + admin config changes. Runtime-only, secret-free.
         self.events = EventLog()
+        # Hot config reload (0.8.0): content-polling watcher task.
+        # _file_bytes tracks the file as the gateway last saw it - a save
+        # the gateway made itself is byte-identical, so it never
+        # re-triggers a reload (see _save_config / _write_config).
+        self._file_bytes: bytes | None = None
+        self._cfg_stop = asyncio.Event()
+        self._watch_task: asyncio.Task | None = None
         self.app = self._build_app()
 
     def _new_state(self, b: Backend) -> BackendState:
@@ -291,6 +300,176 @@ class App:
         self.learner.record_load(backend_id, load_s, seed_cold_load_s=seed)
         log.info("backend %s: cold load observed %.1fs (prober-timed)",
                  backend_id, load_s)
+
+    # ---------- hot config reload (0.8.0) ----------
+
+    def _save_config(self) -> None:
+        """Config.save + byte-tracking: the watcher must not re-apply what
+        the gateway just wrote (file content == tracked bytes -> no-op)."""
+        text = self.config.save(self._config_path)
+        self._file_bytes = text.encode("utf-8")
+
+    def _write_config(self, text: str) -> None:
+        """Atomic raw-text write + byte-tracking (same no-op guarantee as
+        _save_config; the editor sends the file's exact text back)."""
+        tmp = self._config_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, self._config_path)
+        self._file_bytes = text.encode("utf-8")
+
+    def _start_config_watch(self) -> None:
+        if self.config.settings.config_watch_s <= 0:
+            return                          # watch off: restart to apply
+        if self._watch_task is not None and not self._watch_task.done():
+            return                          # already polling
+        self._cfg_stop.clear()
+        self._watch_task = asyncio.create_task(self._config_watch_loop())
+
+    def _stop_config_watch(self) -> None:
+        self._cfg_stop.set()                # the loop exits at its next wait
+
+    async def _config_watch_loop(self) -> None:
+        """Poll config.json on the configured cadence. The cadence itself is
+        read live every cycle, so editing config_watch_s applies too (0
+        stops the loop; the editor path can restart it via _apply_config)."""
+        while not self._cfg_stop.is_set():
+            interval = self.config.settings.config_watch_s
+            if interval <= 0:
+                return
+            try:
+                await asyncio.wait_for(self._cfg_stop.wait(),
+                                       timeout=interval)
+                return                      # shutdown
+            except asyncio.TimeoutError:
+                pass
+            await self._reload_config_file()
+
+    async def _reload_config_file(self) -> str | None:
+        """Re-read config.json and apply what changed. Returns the change
+        summary, "" = valid file with nothing changed, None = nothing
+        applied. The new content is claimed BEFORE parsing, so one bad
+        file warns once instead of every poll."""
+        try:
+            with open(self._config_path, "rb") as f:
+                raw = f.read()
+        except OSError as e:
+            log.warning("config watch: cannot read %s: %s",
+                        self._config_path, e)
+            return None
+        if raw == self._file_bytes:
+            return None
+        self._file_bytes = raw
+        try:
+            # utf-8-sig: a hand-edited file may carry a Windows BOM
+            new_cfg = Config.from_dict(json.loads(raw.decode("utf-8-sig")))
+        except ValueError as e:
+            # JSONDecodeError and UnicodeDecodeError are ValueError subclasses
+            log.warning("config watch: %s not applied: %s",
+                        self._config_path, e)
+            return None
+        note = new_cfg.apply_env_overrides()
+        if note:
+            log.info("config watch: %s", note)
+        return self._announce(await self._apply_config(new_cfg),
+                              "config reloaded")
+    async def _apply_config(self, new_cfg: Config) -> str:
+        """Diff new_cfg against the live config and apply it IN PLACE (the
+        Settings dataclass is shared by reference - Router, Proxy and the
+        pollers read it live). Knobs copied into components at construction
+        are refreshed through their reconfigure()/attribute paths. Backend
+        add/remove/edit mirrors the dashboard routes. Returns a human
+        summary; "" = nothing changed."""
+        cur = self.config
+        s = cur.settings
+        old_listen = (s.listen_host, s.listen_port)
+        changed_settings: list[str] = []
+        for f in fields(Settings):
+            old, new = getattr(s, f.name), getattr(new_cfg.settings, f.name)
+            if old != new:
+                changed_settings.append(f.name)
+                setattr(s, f.name, new)
+
+        # component knobs: refresh every one - cheap and idempotent, and a
+        # settings diff may have changed any of them
+        self.prober.reconfigure(interval=s.probe_interval_s,
+                                timeout=s.probe_timeout_s,
+                                strikes=s.probe_fail_strikes,
+                                idle_interval=s.probe_idle_interval_s)
+        await self.discoverer.reconfigure(interval=s.discover_interval_s,
+                                          timeout=s.probe_timeout_s)
+        await self.thermal.reconfigure(interval=s.thermal_interval_s)
+        await self.occupancy.reconfigure(interval=s.occupancy_interval_s)
+        r = self.router
+        r.max_queue_wait = s.queue_max_wait_s
+        r.queue_deadline_margin = s.queue_deadline_margin
+        r.queue_ceiling_s = s.queue_ceiling_s
+        r.stall_limit_s = s.queue_stall_limit_s
+        r.divert_wait_s = s.divert_wait_s
+        r.divert_slop = s.divert_slop
+        self.proxy.client.timeout = httpx.Timeout(s.request_timeout_s,
+                                                  connect=5.0)
+
+        # backends: the file is the source of truth. Kept ids swap their
+        # Backend reference (runtime state - probe state, failures,
+        # in-flight handles, detected facts - lives on the BackendState,
+        # never on the Backend). Added/removed mirror the admin routes.
+        old_by_id = {b.id: b for b in cur.backends}
+        new_by_id = {b.id: b for b in new_cfg.backends}
+        added = [bid for bid in new_by_id if bid not in old_by_id]
+        removed = [bid for bid in old_by_id if bid not in new_by_id]
+        edited: list[tuple[str, list[str]]] = []
+        for bid, nb in new_by_id.items():
+            ob = old_by_id.get(bid)
+            if ob is None:
+                continue
+            diff = sorted(f.name for f in fields(Backend)
+                          if getattr(ob, f.name) != getattr(nb, f.name))
+            if diff:
+                edited.append((bid, diff))
+            st = self.states.get(bid)
+            if st is not None:
+                st.backend = nb
+        for bid in removed:
+            self.states.pop(bid, None)
+            self.learner.reset(bid)      # no orphan learned stats
+            self.detected.purge(bid)     # ...or detected facts
+        cur.backends[:] = new_cfg.backends
+        for bid in added:
+            self.states[bid] = self._new_state(new_by_id[bid])
+        if added or removed:
+            self.prober.wake()           # probe/rescan the new fleet now
+            self.discoverer.wake()
+        elif edited:
+            self.discoverer.wake()
+
+        # ---- summary ----
+        parts: list[str] = []
+        if changed_settings:
+            parts.append("settings changed ("
+                         + ", ".join(sorted(changed_settings)) + ")")
+        if added:
+            parts.append("backend added: " + ", ".join(sorted(added)))
+        if removed:
+            parts.append("backend deleted: " + ", ".join(sorted(removed)))
+        for bid, diff in sorted(edited):
+            parts.append(f"backend edited: {bid} ({', '.join(diff)})")
+        if (s.listen_host, s.listen_port) != old_listen:
+            parts.append("listen address changed - restart to rebind")
+        # the watch knob itself may have changed: match the poller to it
+        if s.config_watch_s > 0:
+            self._start_config_watch()
+        else:
+            self._stop_config_watch()
+        return "; ".join(parts)
+
+    def _announce(self, summary: str, prefix: str) -> str | None:
+        """One log line + one event-ring row per applied change."""
+        if not summary:
+            return None
+        log.info("%s: %s", prefix, summary)
+        self.events.add("config", summary)
+        return summary
 
     # ---------- /v1 ----------
     def _check_api_key(self, headers) -> bool:
@@ -652,7 +831,7 @@ class App:
             self.states[b.id] = self._new_state(b)
             self.prober.wake()   # probe the new backend now, not after a slow deadline
             self.discoverer.wake()
-            cfg.save(self._config_path)
+            self._save_config()
             self.events.add("config", f"backend added: {b.id}", backend=b.id)
             return JSONResponse({"ok": True, "id": b.id})
         if path.startswith("backends/") and request.method in ("PATCH", "DELETE"):
@@ -713,7 +892,7 @@ class App:
                 if st is not None and not b.thermal_guard and st.thermal_hold:
                     st.thermal_hold = False
                     log.info("thermal hold released on '%s': guard switched off", bid)
-            cfg.save(self._config_path)
+            self._save_config()
             self.discoverer.wake()
             # events table feed (0.6.0): FIELD NAMES only - a value could
             # be an api_key or any other secret the form carries.
@@ -740,13 +919,48 @@ class App:
                         staged[k] = _coerce_field(cfg.settings, k, v)
             except ValueError as e:
                 return JSONResponse({"error": str(e)}, status_code=400)
+            if "shadow_strategies" in staged:
+                # setattr bypasses Settings.__post_init__: normalize here
+                # so the dashboard form stores the canonical list too
+                staged["shadow_strategies"] = \
+                    normalize_shadow_strategies(staged["shadow_strategies"])
             for k, v in staged.items():
                 setattr(cfg.settings, k, v)
-            cfg.save(self._config_path)
+            self._save_config()
             self.events.add(
                 "config",
                 f"settings changed ({', '.join(sorted(staged)) or 'no fields'})")
             return JSONResponse({"ok": True})
+        if path == "config" and request.method == "GET":
+            # raw file text: the editor's source of truth is the file, not
+            # the in-memory config (an out-of-band edit shows up here too).
+            # Unreadable file (first run before any save): serialize memory.
+            try:
+                with open(self._config_path, encoding="utf-8-sig") as f:
+                    text = f.read()
+            except OSError:
+                text = json.dumps(self.config.to_dict(), indent=2)
+            return JSONResponse({"config": text})
+        if path == "config" and request.method == "POST":
+            # The client already JSON.parse-gated the textarea; the server
+            # re-validates the same way the file load does, so a clean 400
+            # (never a 500) answers every bad edit.
+            data = _as_obj(await request.json())
+            text = data.get("config")
+            if not isinstance(text, str):
+                return JSONResponse({"error": "config must be a string"},
+                                    status_code=400)
+            try:
+                new_cfg = Config.from_dict(json.loads(text))
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, status_code=400)
+            note = new_cfg.apply_env_overrides()
+            if note:
+                log.info("config editor: %s", note)
+            self._write_config(text)
+            summary = self._announce(
+                await self._apply_config(new_cfg), "config saved via editor")
+            return JSONResponse({"ok": True, "summary": summary or ""})
         if path == "password" and request.method == "POST":
             data = _as_obj(await request.json())
             new_pw = data.get("new_password", "")
@@ -762,7 +976,7 @@ class App:
             if stored and not verify_password(cur_pw, stored):
                 return JSONResponse({"error": "current password is wrong"}, status_code=400)
             cfg.settings.admin_password_hash = hash_password(new_pw)
-            cfg.save(self._config_path)
+            self._save_config()
             # every OTHER session is signed out; this browser stays logged in
             my_token = request.cookies.get("wp_session", "")
             for tok in [t for t, exp in self.sessions.items() if t != my_token]:
@@ -932,14 +1146,28 @@ class App:
 
     async def _startup(self):
         self._config_path = getattr(self, "_config_path", "config.json")
+        # byte-track the file as it stands at startup: the watcher then
+        # reacts only to edits made AFTER the gateway came up
+        try:
+            with open(self._config_path, "rb") as f:
+                self._file_bytes = f.read()
+        except OSError:
+            self._file_bytes = None
         self.prober.start()
         self.discoverer.start()
         self.thermal.start()
         self.occupancy.start()
+        self._start_config_watch()
         log.info("waypoint up: %d backends, port %d", len(self.config.backends),
                  self.config.settings.listen_port)
 
     async def _shutdown(self):
+        self._stop_config_watch()
+        if self._watch_task is not None:
+            try:
+                await self._watch_task
+            except asyncio.CancelledError:
+                pass
         await self.discoverer.stop()
         await self.prober.stop()
         await self.thermal.stop()
