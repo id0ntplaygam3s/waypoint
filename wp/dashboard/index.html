@@ -425,7 +425,7 @@
     <div class="filters">
       <select id="rf-backend" data-tip="Show only decisions that went to this backend." aria-label="Filter by backend"><option value="all">Backend: all</option></select>
       <select id="rf-model" data-tip="Show only decisions for this model." aria-label="Filter by model"><option value="all">Model: all</option></select>
-      <select id="rf-outcome" data-tip="Filter by how the request ended — 'shed' means the queue deadline passed and the request got a retryable 429." aria-label="Filter by outcome">
+      <select id="rf-outcome" data-tip="Filter by how the request ended — 'shed' covers queue-deadline 429s and no-capable 503s (nothing could serve the request)." aria-label="Filter by outcome">
         <option value="all">Outcome: all</option>
         <option value="ok">OK</option>
         <option value="error">error</option>
@@ -1532,11 +1532,17 @@ function renderDecisionDetail(boxId) {
     .filter(o => o.rid === d.rid).pop() || stampObs(d);
 
   if (d.shed) {
+    const refused = d.shed_kind === "no-capable";
+    const head = refused ? "No backend could serve this request"
+                         : "Queue refused this request";
+    const tail = d.retry_after_s != null
+      ? ` &mdash; retry after ${esc(fmtS(d.retry_after_s))}.`
+      : ".";
     box.innerHTML = `<div class="dcard" style="grid-column:1/-1">
       <h3 class="mono">${esc(d.rid)}</h3>
       <div class="dsub">shed before dispatch</div>
-      <div>Queue refused this request (<b class="amber-t">${esc(d.shed_kind)}</b>)
-        after ${esc(fmtS(d.waited_s))} — retry after ${esc(fmtS(d.retry_after_s))}.</div>
+      <div>${head} (<b class="amber-t">${esc(d.shed_kind)}</b>)${
+        d.waited_s ? ` after ${esc(fmtS(d.waited_s))}` : ""}${tail}</div>
       <div class="dline" style="margin-top:6px">${esc(d.reason)}</div>
     </div>`;
     return;

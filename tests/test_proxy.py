@@ -1886,7 +1886,9 @@ async def test_503_when_no_window_fits_instead_of_queue_shed(fake_launcher,
     """0.6.9: one small-window backend + a request that cannot fit it.
     Before, the auto path queued until the adaptive deadline and died as a
     429 shed (~120 s); the gate in capable_states now fails it fast like
-    every other incapable request - on the auto path AND the aliases."""
+    every other incapable request - on the auto path AND the aliases.
+    0.7.2: the 503 also NAMES the blocker (per-backend reasons) and the
+    decision row that makes it visible after the fact."""
     a = fake_launcher(decode_tps=300)
     proxy, _ = build(fake_launcher, tmp_path, [
         {"id": "a", "handle": a, "seed_decode_tps": 300, "max_context": 100},
@@ -1896,10 +1898,97 @@ async def test_503_when_no_window_fits_instead_of_queue_shed(fake_launcher,
     assert res.status_code == 503
     assert res.note == "no-capable-backend"
     assert proxy.router.waiting == [], "an unfit request must not queue"
+    msg = json.loads(res.body)["error"]["message"]
+    assert "a: context too large" in msg, "the 503 must say WHO failed WHAT"
+    assert "compact" in msg, "window is the only blocker: say how to fix it"
     fast = chat_body(model="fast",
                      messages=[{"role": "user", "content": "x" * 8000}])
     res2 = await proxy.chat(fast, {})
     assert res2.status_code == 503
+    assert proxy.router.shed_counts.get("no-capable") == 2, \
+        "each refusal gets its own decision row"
+    rows = [d for d in proxy.router.decisions
+            if d.get("shed_kind") == "no-capable"]
+    assert len(rows) == 2 and rows[0]["backend"] is None
+    await proxy.aclose()
+
+
+def test_offline_fits_excludes_avoid_and_disabled(fake_launcher, tmp_path):
+    """offline_fits counts REBOOTS, not config or failover history: a
+    disabled backend (owner's choice) and an avoided one (the router would
+    never dispatch to it again) are not waited behind."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a},
+    ])
+    states["a"].state = State.OFFLINE
+    job = mk_job("j", model=MODEL)
+    assert [st.id for st in proxy.offline_fits(job)] == ["a"]
+    job.avoid.add("a")
+    assert proxy.offline_fits(job) == []
+    job.avoid.discard("a")
+    states["a"].backend.enabled = False
+    assert proxy.offline_fits(job) == []
+
+
+async def test_offline_fit_queues_rides_and_dispatches_on_return(fake_launcher,
+                                                                 tmp_path):
+    """0.7.2 storm fix: the only fitting backend is OFFLINE (a reboot in
+    progress) - the request must QUEUE behind it and dispatch the moment
+    it returns, not 503 until the client says "continue" by hand."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ])
+    states["a"].state = State.OFFLINE
+    task = asyncio.create_task(proxy.chat(chat_body(), {}))
+    while not proxy.router.waiting:
+        await asyncio.sleep(0.01)
+    assert not task.done(), "an offline fit must wait, not answer yet"
+    states["a"].state = State.ONLINE_LOADED
+    await proxy.router.on_event("state_change")
+    res = await asyncio.wait_for(task, timeout=10)
+    assert res.status_code == 200
+    assert res.backend_id == "a"
+    await proxy.aclose()
+
+
+async def test_offline_fit_sheds_429_when_deadline_passes(fake_launcher,
+                                                          tmp_path):
+    """A backend that stays offline PAST the queue deadline sheds like any
+    other waiter: retryable 429 + Retry-After, deadline shed row."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "seed_decode_tps": 100},
+    ], queue_max_wait_s=0.2)
+    states["a"].state = State.OFFLINE
+    res = await proxy.chat(chat_body(), {})
+    assert res.status_code == 429
+    assert "Retry-After" in res.extra_headers
+    assert proxy.router.shed_counts.get("deadline") == 1
+    assert proxy.router.waiting == []
+    await proxy.aclose()
+
+
+async def test_no_capable_503_names_each_blocker(fake_launcher, tmp_path):
+    """0.7.2: the no-capable 503 lists WHY per backend - a gate failure
+    with its numbers, a disabled box as the config choice it is - and
+    stays quiet on the compact hint when the window is not the only
+    blocker."""
+    a = fake_launcher(decode_tps=100)
+    b = fake_launcher(decode_tps=100)
+    proxy, _ = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "max_context": 100},
+        {"id": "b", "handle": b, "enabled": False},
+    ], default_model=MODEL)
+    big = chat_body(messages=[{"role": "user", "content": "x" * 8000}])
+    res = await proxy.chat(big, {})
+    assert res.status_code == 503
+    msg = json.loads(res.body)["error"]["message"]
+    assert "a: context too large (est 2000 > window 100)" in msg
+    assert "b: disabled" in msg
+    assert "compact" not in msg, \
+        "a disabled box is not fixable by compacting: no hint"
     await proxy.aclose()
 
 

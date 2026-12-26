@@ -152,6 +152,28 @@ def context_gate(st: BackendState, job: Job, learner: Learner) -> str:
     return ""
 
 
+def capability_reason(st: BackendState, job: Job, learner: Learner) -> str:
+    """Why this backend cannot serve this request AT ALL - "" when it can.
+
+    ONE filter, every path that asks "can this box serve this?" (ETA
+    routing, the proxy's alias candidates, the no-capable 503
+    diagnostics): disabled / tools / vision / model / context window.
+    Machine state is deliberately NOT part of it - offline or thermal
+    decides WHEN a capable backend can serve, not WHETHER it is capable.
+    """
+    b = st.backend
+    if not b.enabled:
+        return "disabled"
+    if job.needs_tools and not b.tools:
+        return "no tool support"
+    if job.needs_vision and not st.eff("vision"):
+        return "no vision"
+    served = st.client_models()
+    if job.model and served and job.model not in served:
+        return f"does not serve {job.model}"
+    return context_gate(st, job, learner)
+
+
 class Router:
     def __init__(self, config: Config, states: dict[str, BackendState], learner: Learner,
                  *, aging_tau_s: float = 30.0, cache_hit_factor: float = 0.15,
@@ -213,9 +235,12 @@ class Router:
         b = st.backend
         br = EtaBreakdown(backend_id=b.id, total=INF)
 
-        # capability filter
-        if not b.enabled:
-            br.reason = "disabled"
+        # capability filter: ONE filter, every path (capability_reason -
+        # shared with the proxy's alias candidates and the no-capable 503
+        # diagnostics, so a box excluded here is excluded everywhere)
+        reason = capability_reason(st, job, self.learner)
+        if reason:
+            br.reason = reason
             return br
         # thermal hold (0.4.5): the guard latched this box hot; routing
         # skips it until a proven cool reading releases the latch. This is
@@ -224,20 +249,6 @@ class Router:
         if st.thermal_hold:
             t = f"{st.temp_c:.1f} C" if st.temp_c is not None else "temp unknown"
             br.reason = f"thermal hold ({t})"
-            return br
-        if job.needs_tools and not b.tools:
-            br.reason = "no tool support"
-            return br
-        if job.needs_vision and not st.eff("vision"):
-            br.reason = "no vision"
-            return br
-        served = st.client_models()
-        if job.model and served and job.model not in served:
-            br.reason = f"does not serve {job.model}"
-            return br
-        ctx_reason = context_gate(st, job, self.learner)
-        if ctx_reason:
-            br.reason = ctx_reason
             return br
         if b.id in job.avoid:
             br.reason = "avoided (already failed this request)"
@@ -978,6 +989,29 @@ class Router:
                 "eta_s": None, "reason": reason,
                 "waited_s": round(waited, 2),
                 "retry_after_s": round(retry_after_s, 1),
+                "parts": {}, "alternatives": {},
+            })
+            if len(self.decisions) > 200:
+                self.decisions = self.decisions[-200:]
+
+    async def record_no_capable(self, job: Job, reason: str) -> None:
+        """A request NO backend could serve (0.7.2): the bare 503 used to
+        be invisible - no log line, no counter, no decision row, so a
+        fleet-wide window mismatch left no trace. This gives the refusal
+        the observability a shed gets, minus the retry-after: a no-capable
+        refusal is not queue saturation, the client must CHANGE the
+        request (compact, lower max_tokens, pick another model), not just
+        retry it."""
+        self.shed_counts["no-capable"] = self.shed_counts.get("no-capable", 0) + 1
+        self._shed_ts.append(time.time())
+        log.warning("no-capable (%s): %s", job.rid, reason)
+        async with self._dec_lock:
+            self.decisions.append({
+                "ts": time.time(), "rid": job.rid, "model": job.model,
+                "backend": None, "shed": True, "shed_kind": "no-capable",
+                "eta_s": None, "reason": reason,
+                "waited_s": 0.0,
+                "retry_after_s": None,
                 "parts": {}, "alternatives": {},
             })
             if len(self.decisions) > 200:
