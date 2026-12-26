@@ -11,8 +11,9 @@ tuning anything: every setting in
 flowchart LR
   C[client] -->|Bearer client key| A[auth + request shape check]
   A --> R[model / alias resolution]
-  R -->|no capable backend| E[503 no capable backend]
   R --> K[candidate filtering]
+  K -->|fits nowhere, none offline| E[503 no capable backend + per-backend reasons]
+  K -->|only fits are offline| Q[queue behind them; dispatch when one returns]
   K --> S{sticky session?}
   S -->|hit and fresh| D[dispatch]
   S -->|miss| P[ETA score every candidate]
@@ -65,7 +66,11 @@ window fits alongside the prompt. Generation with no explicit cap is not
 gated - the learned output prediction is a typical, not a bound - and a
 backend reporting no window is never excluded. A request that fits nowhere
 fails fast `503` `no capable backend for model=...` instead of queueing
-until it sheds.
+until it sheds - and the 503 names each backend's blocker (with the gate's
+own numbers) so the client knows what to change. One exception: if the
+request fits backends that are merely OFFLINE (a reboot in progress), it
+does not fail fast - it queues behind them and dispatches the moment one
+returns (section 5).
 
 ## 4. ETA scoring
 
@@ -104,6 +109,13 @@ capped by `queue_ceiling_s`. If the fleet shows no sign of life for
 `queue_stall_limit_s` (derived as 2x p90, minimum 90 s, when unset), or the
 deadline passes, waiters are shed with `429` + `Retry-After` - retryable by
 design, never a terminal 502.
+
+The same queue absorbs backend restarts: when the only backends a request
+fits are OFFLINE, the request queues behind them rather than failing fast,
+and the prober's state-change event dispatches it the moment one returns.
+An offline box is a reboot in progress, not a config decision - `disabled`
+does not ride. A backend that stays down past the deadline sheds its
+waiters to the same retryable `429` as any other waiter.
 
 A queued job whose best machine is full does not simply wait behind it.
 Concurrent requests all price the same fast machine lowest, so without an

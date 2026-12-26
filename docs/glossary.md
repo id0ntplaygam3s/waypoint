@@ -28,6 +28,9 @@ Terms used across the docs, in rough order of first importance.
   costed into that backend's ETA.
 - **Shed** - rejecting a queued waiter with `429` + `Retry-After` when the
   adaptive deadline passes or the fleet goes silent. Retryable by design.
+  The `no-capable` kind is its sibling: a request NOTHING could serve
+  answers `503` (with per-backend reasons) and gets a decision row too -
+  retrying alone will not fix it.
 - **Stickiness** - keeping one `x-waypoint-session` on the same backend for
   `stickiness_ttl_s` seconds (KV-cache warmth). The client supplies the
   header; Waypoint never issues one.

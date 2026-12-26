@@ -3,6 +3,29 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.7.2 — 2026-12-26
+
+- **Added: the queue rides through backend restarts.** When the only
+  backends a request fits are OFFLINE (a reboot in progress), the request
+  used to fail fast with a bare `503 no capable backend` - on the live
+  fleet it fired 14 times while the one fitting box rebooted for 91 s,
+  and the client had to say "continue" by hand afterwards. It now queues
+  behind the offline fit on the existing deadline machinery (floor
+  `queue_max_wait_s`) and dispatches the moment the prober brings one
+  back; a backend that stays down past the deadline sheds to the usual
+  retryable `429`. `enabled: false` does not ride - that is a config
+  choice, not an outage.
+- **Added: the no-capable `503` says why.** Per-backend reasons with the
+  gate's own numbers (`a: context too large (est 138321 > window 131072);
+  b: disabled`), a compact / lower-`max_tokens` hint when the window is
+  the only blocker, a gateway-log warning, and a `no-capable` decision
+  row + shed counter - the observability a shed already had. The
+  dashboard's shed card is kind-aware.
+- **Changed: one capability filter.** `capability_reason()` is now the
+  single disabled/tools/vision/model/window gate used by ETA routing, the
+  alias candidates and the 503 diagnostics - a box excluded on one path
+  is excluded on all.
+
 ## 0.7.1 — 2026-12-25
 
 - **Fixed: engine-family badges mislabelled derivative engines.** The
