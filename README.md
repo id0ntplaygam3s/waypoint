@@ -34,7 +34,9 @@ pinned dependencies, no GPU required on the gateway host.
 - **OpenAI-compatible proxy**: `/v1/models`, `/v1/chat/completions` with
   streaming; `auto`/`fast`/`best` aliases; per-backend model rename maps.
 - **Adaptive queuing**: deadline derived from observed job lifetimes; sheds
-  return `429` + `Retry-After`, never a terminal 502.
+  return `429` + `Retry-After`, never a terminal 502. A request that only
+  fits a rebooting backend queues behind it and dispatches when it returns
+  instead of failing fast.
 - **Dashboard**: public live view (KPIs, decisions, learned stats,
   per-box hardware facts: GPU temp, VRAM, CPU, RAM) plus
   admin editing of backends and live settings.

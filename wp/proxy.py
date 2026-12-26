@@ -30,7 +30,7 @@ import httpx
 
 from .backends import BackendState, InFlightHandle, State
 from .config import Config
-from .router import Job, QueueShed, Router, context_gate
+from .router import Job, QueueShed, Router, capability_reason
 from .stats import Learner, median
 
 log = logging.getLogger("waypoint.proxy")
@@ -483,25 +483,82 @@ class Proxy:
         return requested, None
 
     def capable_states(self, job: Job) -> list[BackendState]:
+        """Backends that could serve this request RIGHT NOW: enabled, not
+        offline, tools/vision/model capable, and passing the window gate.
+        ONE filter - capability_reason, shared with ETA routing, so a box
+        excluded here is excluded on every path."""
+        return [st for st in self.states.values()
+                if st.state != State.OFFLINE
+                and not capability_reason(st, job, self.learner)]
+
+    def offline_fits(self, job: Job) -> list[BackendState]:
+        """Backends the request FITS but are merely OFFLINE right now.
+
+        The queue-ride case (0.7.2): OFFLINE is a reboot in progress, not
+        a config decision - enabled=False is the owner's choice and does
+        not count. When the only fitting backends are offline, the
+        request queues behind them on the existing deadline machinery and
+        dispatches the moment the prober brings one back. Avoided ids are
+        excluded: the router would never dispatch to them even after they
+        return, so queueing behind one would burn the deadline for
+        nothing."""
         out = []
         for st in self.states.values():
-            b = st.backend
-            if not b.enabled or st.state == State.OFFLINE:
+            if st.state != State.OFFLINE or st.id in job.avoid:
                 continue
-            if job.needs_tools and not b.tools:
-                continue
-            if job.needs_vision and not st.eff("vision"):
-                continue
-            served = st.client_models()
-            if job.model and served and job.model not in served:
-                continue
-            # the same window gate ETA routing applies: a request that
-            # cannot fit this box's context must not become an alias
-            # candidate either (mixed fleets: the small box stays out)
-            if context_gate(st, job, self.learner):
-                continue
-            out.append(st)
+            if not capability_reason(st, job, self.learner):
+                out.append(st)
         return out
+
+    def _window_numbers(self, st: BackendState, job: Job, reason: str) -> str:
+        """The gate's own arithmetic, for the 503 message: the estimate is
+        the chars/4 input scaled by the backend's learned token_ratio (the
+        same correction context_gate applies), so the client sees the
+        numbers the verdict was built on."""
+        ctx = st.eff("max_context")
+        ratio = self.learner.get(st.id).token_ratio
+        est = job.input_tokens * (ratio if ratio > 0 else 1.0)
+        if reason.startswith("prompt + max_tokens"):
+            return f"est {est:.0f} + cap {job.gen_cap:.0f} > window {ctx}"
+        return f"est {est:.0f} > window {ctx}"
+
+    def _no_capable_detail(self, job: Job) -> tuple[str, bool]:
+        """Per-backend why-not for the no-capable 503 (0.7.2): the bare
+        message used to send 14 retries of a 100k-token request with no
+        hint of WHO failed WHAT. Returns (detail, hint): detail is
+        "box-a: context too large (est 138321 > window 131072); box-b:
+        offline"; hint is non-empty when EVERY blocker is the context
+        window - the one case the client can act on without new
+        information (compact the conversation or lower max_tokens)."""
+        parts: list[str] = []
+        gate_only = True
+        n = 0
+        for st in self.states.values():
+            b = st.backend
+            if not b.enabled:
+                parts.append(f"{b.id}: disabled")
+                gate_only = False
+                n += 1
+                continue
+            reason = capability_reason(st, job, self.learner)
+            offline = st.state == State.OFFLINE
+            if offline and not reason:
+                parts.append(f"{b.id}: offline (would fit)")
+                continue
+            if reason:
+                if reason.startswith(("context too large",
+                                      "prompt + max_tokens exceed")):
+                    parts.append(f"{b.id}: {reason} "
+                                 f"({self._window_numbers(st, job, reason)})"
+                                 + (", offline" if offline else ""))
+                else:
+                    parts.append(f"{b.id}: {reason}"
+                                 + (", offline" if offline else ""))
+                    gate_only = False
+                n += 1
+        hint = ("compact the conversation or lower max_tokens"
+                if n and gate_only else "")
+        return "; ".join(parts), hint
 
     def pick_alias_backend(self, alias: str, job: Job) -> BackendState | None:
         cands = [st for st in self.capable_states(job) if st.id not in job.avoid]
@@ -571,27 +628,66 @@ class Proxy:
         last_err = ""
         try:
             for attempt in range(MAX_RETRIES + 1):
-                if not any(st.id not in job.avoid for st in self.capable_states(job)):
-                    if attempt == 0:
+                live = [st for st in self.capable_states(job)
+                        if st.id not in job.avoid]
+                ride = False
+                if not live:
+                    offline = self.offline_fits(job)
+                    if offline:
+                        # Queue-ride (0.7.2 storm fix): the only backends
+                        # that fit are merely OFFLINE - a reboot in
+                        # progress, not a config decision. Fall through to
+                        # router.submit below: the job waits on the
+                        # existing deadline machinery (floor
+                        # queue_max_wait_s) and the prober's state_change
+                        # re-pump dispatches it the moment one returns.
+                        # The old bare 503 made the client say
+                        # "continue" by hand after every backend restart.
+                        ride = True
+                        if attempt == 0:
+                            log.warning(
+                                "no capable backend for model=%s: %s "
+                                "offline (would fit) - queueing behind them",
+                                model,
+                                ", ".join(st.id for st in offline))
+                    elif attempt == 0:
+                        detail, hint = self._no_capable_detail(job)
+                        msg = f"no capable backend for model={model}"
+                        if detail:
+                            msg += f": {detail}"
+                        if hint:
+                            msg += f" - try: {hint}"
+                        await self.router.record_no_capable(job, msg)
                         return ProxyResult(503, json.dumps({"error": {
-                            "message": f"no capable backend for model={model}",
-                            "type": "server_error"}}).encode(), note="no-capable-backend")
-                    # Terminal client-visible failure (0.6.0): the last
-                    # attempt's finish() already ran with the handle
-                    # detached, so the observation ring gets its error row
-                    # here. backend_id is bound to that last attempt -
-                    # attempt > 0 implies at least one dispatch happened.
-                    self.router.record_outcome_error(job.rid, job.model,
-                                                     backend_id)
-                    return ProxyResult(502, json.dumps({"error": {
-                        "message": f"all backends failed pre-output: {last_err}",
-                        "type": "server_error"}}).encode(), note="exhausted-retries")
-                if alias and alias != "auto":
+                            "message": msg,
+                            "type": "server_error"}}).encode(),
+                            note="no-capable-backend")
+                    else:
+                        # Terminal client-visible failure (0.6.0): the last
+                        # attempt's finish() already ran with the handle
+                        # detached, so the observation ring gets its error row
+                        # here. backend_id is bound to that last attempt -
+                        # attempt > 0 implies at least one dispatch happened.
+                        self.router.record_outcome_error(job.rid, job.model,
+                                                         backend_id)
+                        return ProxyResult(502, json.dumps({"error": {
+                            "message": f"all backends failed pre-output: {last_err}",
+                            "type": "server_error"}}).encode(),
+                            note="exhausted-retries")
+                if not ride and alias and alias != "auto":
                     st = self.pick_alias_backend(alias, job)
                     if st is None:
+                        detail, hint = self._no_capable_detail(job)
+                        msg = f"no capable backend for '{alias}' (model={model})"
+                        if detail:
+                            msg += f": {detail}"
+                        if hint:
+                            msg += f" - try: {hint}"
+                        await self.router.record_no_capable(job, msg)
                         return ProxyResult(503, json.dumps({"error": {
-                            "message": f"no capable backend for '{alias}' (model={model})",
-                            "type": "server_error"}}).encode(), note="no-capable-backend")
+                            "message": msg,
+                            "type": "server_error"}}).encode(),
+                            note="no-capable-backend")
                     handle = InFlightHandle(rid=job.rid, dispatched_at=time.time(), eta_total_s=60.0)
                     st.active.append(handle)
                     job.handle = handle

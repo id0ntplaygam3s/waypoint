@@ -62,7 +62,10 @@ snapshotted, so a busy ring evicting the row cannot make it vanish
 mid-read). It closes only on a deliberate click: the row again, or anywhere
 outside the rows, the open cards and interactive controls (tabs, buttons,
 filters) - on this tab and on the overview. Switching tabs keeps the
-selection alive.
+selection alive. Shed rows open a shed card instead - and it is
+kind-aware: queue sheds show the wait and the retry-after, while
+`no-capable` rows show the per-backend reasons nothing could serve the
+request (no retry-after: the request must change, not just be retried).
 
 ![Routing tab: decision rows with predicted vs actual run times](screenshot-decision.png)
 
