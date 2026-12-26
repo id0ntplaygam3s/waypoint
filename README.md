@@ -40,6 +40,10 @@ pinned dependencies, no GPU required on the gateway host.
 - **Dashboard**: public live view (KPIs, decisions, learned stats,
   per-box hardware facts: GPU temp, VRAM, CPU, RAM) plus
   admin editing of backends and live settings.
+- **Hot config reload**: edit `config.json` on disk - over ssh, the NAS
+  share or the dashboard's own config editor - and the running gateway
+  applies settings, backend changes and knobs within one poll interval;
+  no restart. A malformed file warns once and the gateway keeps running.
 - **Ops guards**: health probing with strike-based offline detection,
   optional GPU thermal guard, optional engine-reported occupancy polling,
   session stickiness.

@@ -42,9 +42,10 @@ few overrides.
 | `stickiness_ttl_s` | float | `900.0` | How long an `x-waypoint-session` keeps hitting the same backend |
 | `output_len_default` | int | `400` | Assumed output length until the learner observes better |
 | `request_timeout_s` | float | `600.0` | Upstream request timeout (frozen at 600 s by project policy) |
-| `shadow_strategies` | list | `["round_robin", "fixed_priority"]` | Policies simulated beside the real router (dashboard only) |
+| `shadow_strategies` | list | `["round_robin", "fixed_priority"]` | Comparison policies stored for a future comparison pass (dashboard only); trimmed and de-duplicated on every save |
 | `best_order` | list | `[]` | Backend ids, best quality first; used by the `best` alias |
 | `thermal_interval_s` | float | `20.0` | Temperature poll cadence for every backend (display); the hold is opt-in per backend |
+| `config_watch_s` | float | `5.0` | How often the RUNNING gateway re-reads `config.json` and applies what changed - settings, backend add/remove/edit, component knobs - with no restart; `0` = off (restart to apply) |
 
 ## Backend keys
 

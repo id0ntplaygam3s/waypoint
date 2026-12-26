@@ -1067,6 +1067,33 @@ async def test_settings_patch_is_all_or_nothing(fake_launcher, waypoint_launcher
         assert on_disk["settings"]["best_order"] == ["a"]
 
 
+async def test_settings_patch_normalizes_shadow_strategies(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """The PATCH path setattr's straight onto Settings, bypassing
+    __post_init__ - so it must run the same canonicalization the file
+    load does: trim, drop empties, de-duplicate (0.8.0 extras validity)."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        r = await c.patch("/admin/api/settings",
+                          json={"shadow_strategies":
+                                [" fixed_priority ", "", "round_robin",
+                                 "fixed_priority"]},
+                          headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
+        assert appobj.config.settings.shadow_strategies == \
+            ["fixed_priority", "round_robin"]
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["shadow_strategies"] == \
+            ["fixed_priority", "round_robin"]
+
+
 # ---------- robustness against admin actions mid-request (hunter finding B) ----------
 
 async def test_delete_backend_midflight_still_serves(fake_launcher, waypoint_launcher, tmp_path):

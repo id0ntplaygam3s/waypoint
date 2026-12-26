@@ -35,8 +35,9 @@ Terms used across the docs, in rough order of first importance.
   `stickiness_ttl_s` seconds (KV-cache warmth). The client supplies the
   header; Waypoint never issues one.
 - **Shadow strategy** - an alternative policy (round robin, fixed priority)
-  simulated beside the real router for comparison in the dashboard.
-  Traffic never follows it.
+  stored in `shadow_strategies` for a future comparison pass. Nothing
+  simulates or routes with them today; the list is trimmed and
+  de-duplicated on every save.
 - **Probe / strikes** - periodic `/health` polls; `probe_fail_strikes`
   consecutive failures flip a backend to `offline`.
 - **Discovery** - background polling of `/props` and `/v1/models` to fill

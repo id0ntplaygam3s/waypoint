@@ -166,9 +166,12 @@ Backend states you will see in `/_status` and the dashboard:
 
 ## 8. Shadow strategies
 
-`shadow_strategies` simulates alternative policies (round robin, fixed
-priority) beside the real router so the dashboard can show what they would
-have done. Traffic never follows them - comparison only.
+`shadow_strategies` names the comparison policies Waypoint stores - round
+robin and fixed priority by default. They are stored for a future
+comparison pass; today nothing routes or compares with them and traffic
+never follows them. Every door (file load, dashboard form, config editor)
+stores the list in canonical form - trimmed, de-duplicated, first mention
+wins - so hand-added names survive a round trip.
 
 ## Next steps
 

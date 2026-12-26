@@ -3,6 +3,39 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.0 — 2026-12-26
+
+- **Added: `config.json` hot reload.** The RUNNING gateway re-reads the
+  config file every `config_watch_s` seconds (default `5.0`; `0` = off)
+  and applies whatever changed - settings, component knobs (probe and
+  discovery cadences, queue policy, timeouts), backend add/edit/remove -
+  with no restart, for ANY edit path (scp, `docker cp`, the TrueNAS
+  share). All-or-nothing: a malformed file warns once per distinct
+  content and the gateway keeps running on the last good config; env
+  overrides are re-applied before the diff. The one exception:
+  `listen_host`/`listen_port` apply to the config, but the socket only
+  rebinds on restart (the log says so).
+- **Added: the config editor on the dashboard.** The Settings tab gains a
+  raw `config.json` panel behind the same admin gate: the client parses
+  before Save (a syntax error names the line and column), the server
+  re-validates like the file load and answers a clean 400, then writes
+  the file and applies it live. Revert and Prettify included; out-of-band
+  edits appear whenever the box is not dirty. The API equivalent is
+  `GET`/`POST /admin/api/config`.
+- **Added: shadow-strategy clarity.** Per-policy tooltips (what each
+  policy does, when to reach for it) and live feedback on the extras
+  field (duplicates, overlap with the checkboxes, unknown names - all
+  stored as-is, never routed). The list is now canonicalised on every
+  door - file load, editor, dashboard PATCH: trimmed, de-duplicated,
+  first mention wins.
+- **Changed: the docs describe the code.** Shadow strategies were claimed
+  "simulated beside the real router" in concepts/glossary/config example
+  with no simulation code behind them; they are stored for a future
+  comparison pass and nothing routes or compares with them today.
+- **Changed: `config.example.json` trimmed to the slim style** - keys at
+  their defaults stay out (the live fleet's config did the same);
+  `docs/config-reference.md` remains the full key list.
+
 ## 0.7.2 — 2026-12-26
 
 - **Added: the queue rides through backend restarts.** When the only

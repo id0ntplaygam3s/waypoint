@@ -93,15 +93,36 @@ volume.
 
 ## Settings tab
 
-The tab is split into two groups, deliberately:
+The tab is split into three panels:
 
-- **Live settings** - editable now, applied without restart: `default_model`,
-  `best_order` and `shadow_strategies`. Saved through a whitelist; other
-  keys sent to the same endpoint are ignored.
-- **Startup settings** - shown read-only with a "restart required" hint:
-  listen port, probe and discovery cadences, queue policy, timeouts. These
-  come from `config/config.json` and the environment; change them there and
-  recreate the container.
+- **Live settings** - editable now, applied as soon as you Save:
+  `default_model`, `best_order` and `shadow_strategies`. Saved through a
+  whitelist; other keys sent to the same endpoint are ignored. Each shadow
+  policy carries a tooltip (what it does, when to reach for it), and the
+  extras field gives live feedback before you press Save - duplicates,
+  overlap with the checkboxes, unknown names. Whatever you store is
+  trimmed and de-duplicated on every door.
+- **Config settings** - read-only summary: listen port, client keys, admin
+  login, queue deadline, stickiness TTL, probe pace, request timeout and
+  the watch cadence below.
+- **config.json editor** - the raw file, behind the same admin gate as the
+  rest of the tab. Edit it directly: Save parses the JSON first (a syntax
+  error names the line and column), writes the file and applies it to the
+  running gateway - no restart. Revert reloads the file as the gateway
+  last saw it; Prettify reformats with a 2-space indent and writes nothing
+  until you Save. Out-of-band edits (scp, `docker cp`, another tab) appear
+  here whenever the box is not dirty.
+
+### Hot reload
+
+The running gateway re-reads `config/config.json` every
+`config_watch_s` seconds (default `5.0`; `0` = off) and applies whatever
+changed - settings, component knobs, backend add/edit/remove - with no
+restart, for ANY edit path. A malformed file warns once per distinct
+content and the gateway keeps running on the last good config; env
+overrides are re-applied to the new config before the diff. The one
+exception: `listen_host`/`listen_port` apply to the config, but the socket
+only rebinds on restart (the log says so).
 
 ## Admin login
 

@@ -222,6 +222,30 @@ class Prober:
         effect immediately instead of waiting out a slow deadline."""
         self._wake.set()
 
+    def reconfigure(self, *, interval: float | None = None,
+                    timeout: float | None = None, strikes: int | None = None,
+                    idle_interval: float | None = None) -> None:
+        """Apply new knob values from a config reload (0.8.0). The loop reads
+        interval/idle_interval live every cycle; what needs touching is the
+        derived state: the client's timeout and the failure cap. A cadence
+        change also clears the existing probe deadlines - they were paced
+        with the old values - and wakes the loop, so the new pace binds now
+        instead of at the next horizon."""
+        if interval is not None:
+            self.interval = interval
+        if idle_interval is not None:
+            self.idle_interval = idle_interval
+        if timeout is not None:
+            self.timeout = timeout
+            if self._client is not None:
+                self._client.timeout = httpx.Timeout(timeout)
+        if strikes is not None:
+            self.strikes = strikes
+            self.fail_cap = max(99, strikes + 1)
+        if (interval is not None or idle_interval is not None) and self._next:
+            self._next.clear()
+            self.wake()
+
     async def stop(self) -> None:
         self._stop.set()
         if self._task:

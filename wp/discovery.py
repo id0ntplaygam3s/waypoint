@@ -317,6 +317,29 @@ class Discoverer:
     def wake(self) -> None:
         self._wake.set()
 
+    async def reconfigure(self, *, interval: float | None = None,
+                          timeout: float | None = None) -> None:
+        """Apply new values from a config reload (0.8.0), including starting
+        or stopping the task when the interval crosses zero. start() bails
+        out when interval <= 0 and stop() leaves _stop set, so a restart has
+        to clear the event first."""
+        if timeout is not None:
+            self.timeout = timeout
+            if self._client is not None:
+                self._client.timeout = httpx.Timeout(timeout)
+        if interval is None or interval == self.interval:
+            return
+        running = self._task is not None and not self._task.done()
+        self.interval = interval
+        if interval <= 0:
+            if running:
+                await self.stop()
+        elif not running:
+            self._stop.clear()
+            self.start()
+        else:
+            self.wake()      # rescan now at the new cadence
+
     async def stop(self) -> None:
         self._stop.set()
         if self._task:

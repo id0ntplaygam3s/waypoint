@@ -10,7 +10,9 @@ from dataclasses import MISSING, fields
 
 import pytest
 
-from wp.config import AUTO_FIELDS, BACKEND_DEFAULTS, Backend, Config, Settings
+from wp.config import (AUTO_FIELDS, BACKEND_DEFAULTS, Backend, Config,
+                       SHADOW_STRATEGIES, Settings,
+                       normalize_shadow_strategies)
 
 
 def test_present_is_manual_absent_is_auto():
@@ -311,3 +313,26 @@ def test_login_required_env_override(monkeypatch):
     monkeypatch.setenv("WP_LOGIN_REQUIRED", "maybe")
     with pytest.raises(ValueError, match="WP_LOGIN_REQUIRED"):
         cfg.apply_env_overrides()
+
+
+# ---------- shadow_strategies: canonical form on every door (0.8.0) ----------
+
+def test_normalize_shadow_strategies():
+    assert normalize_shadow_strategies(
+        [" x ", "x", "", "  ", "round_robin", "x"]) == ["x", "round_robin"]
+    assert normalize_shadow_strategies([]) == []
+    # order is kept (first mention wins) - the list has meaning to humans
+    assert normalize_shadow_strategies(["b", "a", "b"]) == ["b", "a"]
+
+
+def test_shadow_strategies_normalized_on_load():
+    """A hand-edited config.json with padding, empties or duplicates
+    stores the canonical list - the file, the editor and the dashboard
+    form all run the same normalization."""
+    cfg = Config.from_dict({"settings": {
+        "shadow_strategies": [" fixed_priority ", "", "round_robin",
+                              "fixed_priority"]},
+        "backends": []})
+    assert cfg.settings.shadow_strategies == ["fixed_priority", "round_robin"]
+    # defaults untouched, and they ARE the known-policy set
+    assert Settings().shadow_strategies == list(SHADOW_STRATEGIES)
