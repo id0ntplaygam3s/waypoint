@@ -544,6 +544,16 @@
             <input id="s-shadow-extra" class="mono" placeholder="comma separated" autocomplete="off">
             <div class="why" id="s-shadow-why">Optional</div>
           </div>
+          <div class="sfield">
+            <label data-tip="Hover/focus hints across the whole dashboard. Off: no tooltips anywhere.">Tooltips</label>
+            <label class="switch"><input type="checkbox" id="s-tooltips" checked> Show tooltips</label>
+            <div class="why">On by default</div>
+          </div>
+          <div class="sfield">
+            <label for="s-tooltip-dur" data-tip="How long a tooltip stays up before it hides itself - the reading window for the long ones. 0 = stay until you move away.">Tooltip duration (s)</label>
+            <input id="s-tooltip-dur" class="mono" type="number" min="0" step="1" style="width:96px" autocomplete="off">
+            <div class="why">Default 10; 0 = no auto-hide</div>
+          </div>
           <div class="actions" style="margin-top:18px">
             <button class="accent" id="s-save" data-tip="Writes the live settings to config. Unsaved edits survive tab switches; only a reload drops them." disabled>Save changes</button>
           </div>
@@ -886,7 +896,6 @@ function renderActive(keepScroll) {
     case "learned": renderLearned(keepScroll); break;
     case "settings": renderSettings(keepScroll); break;
   }
-  pruneTip();   // tables/cards rebuild every tick; drop stale tooltips
 }
 
 // sign-in prompt shown inside admin tabs for visitors
@@ -1071,11 +1080,26 @@ $("overlay").addEventListener("click", e => { if (e.target === $("overlay") && d
 
 let toastTimer = null;
 // ---------- hover tooltips: any element carrying data-tip ----------
+// 0.8.2: operator-tunable from Live settings - tooltips_enabled (default
+// on) and tooltip_duration_s (default 10): a tip shows for at most that
+// long, then hides itself; a duration of 0 keeps it until the pointer/
+// focus moves away. The 2.5 s feed refresh rebuilds rows under the cursor;
+// that used to kill the tip mid-read (stale-target pruning) - a tip now
+// lives out its window instead.
 const tipEl = document.createElement("div");
 tipEl.id = "tip";
 document.body.appendChild(tipEl);
 let tipTarget = null;
+let tipTimer = null;
+function tipPrefs() {
+  const s = (view && view.settings) || {};
+  let dur = Number(s.tooltip_duration_s);
+  if (!Number.isFinite(dur) || dur < 0) dur = 10;
+  return { on: s.tooltips_enabled !== false, ms: dur * 1000 };
+}
 function showTip(t) {
+  const prefs = tipPrefs();
+  if (!prefs.on) { hideTip(); return; }
   const txt = t.getAttribute("data-tip");
   if (!txt) return;
   // while a modal is open, tips belong to the panel only - a trigger behind
@@ -1092,9 +1116,15 @@ function showTip(t) {
   if (y < 8) y = Math.min(r.bottom + 8, innerHeight - tr.height - 8);   // flip below
   tipEl.style.left = x + "px";
   tipEl.style.top = y + "px";
+  clearTimeout(tipTimer);
+  if (prefs.ms > 0) tipTimer = setTimeout(hideTip, prefs.ms);
 }
-function hideTip() { tipTarget = null; tipEl.style.display = "none"; }
-function pruneTip() { if (tipTarget && !document.contains(tipTarget)) hideTip(); }
+function hideTip() {
+  tipTarget = null;
+  tipEl.style.display = "none";
+  clearTimeout(tipTimer);
+  tipTimer = null;
+}
 document.addEventListener("mouseover", e => {
   const t = e.target.closest && e.target.closest("[data-tip]");
   if (t) { if (t !== tipTarget) showTip(t); }
@@ -2132,7 +2162,9 @@ function currentSettingsForm() {
   const order = [...document.querySelectorAll("#best-order .orderrow")].map(r => r.dataset.bid);
   return { default_model: $("s-default-model").value,
            best_order: order,
-           shadow_strategies: [...shadow, ...extra] };
+           shadow_strategies: [...shadow, ...extra],
+           tooltips_enabled: $("s-tooltips").checked,
+           tooltip_duration_s: Math.max(0, Number($("s-tooltip-dur").value) || 0) };
 }
 
 // live validity feedback for the extras field: the server stores the
@@ -2176,6 +2208,8 @@ function settingsEdited() {
 $("s-default-model").addEventListener("change", settingsEdited);
 $("s-shadow-extra").addEventListener("input", settingsEdited);
 $("shadow-checks").addEventListener("change", settingsEdited);
+$("s-tooltips").addEventListener("change", settingsEdited);
+$("s-tooltip-dur").addEventListener("input", settingsEdited);
 
 function renderSettings(keepScroll) {
   cfgSyncFromDisk();      // independent of the form below: runs even when
@@ -2208,6 +2242,11 @@ function renderSettings(keepScroll) {
     $("s-shadow-extra").value = vals.filter(v => !KNOWN_SHADOWS.includes(v)).join(", ");
     shadowExtrasFeedback();
   }
+  // tooltip prefs (0.8.2): this block only runs while the form is clean
+  // (the dirty guard above), so writing the server values here is a no-op
+  // while the operator is mid-edit
+  $("s-tooltips").checked = s.tooltips_enabled !== false;
+  $("s-tooltip-dur").value = s.tooltip_duration_s ?? 10;
   settingsSnap = JSON.stringify(currentSettingsForm());
   setDirty(false);
   renderStartup();

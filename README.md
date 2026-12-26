@@ -39,7 +39,8 @@ pinned dependencies, no GPU required on the gateway host.
   instead of failing fast.
 - **Dashboard**: public live view (KPIs, decisions, learned stats,
   per-box hardware facts: GPU temp, VRAM, CPU, RAM) plus
-  admin editing of backends and live settings.
+  admin editing of backends and live settings; the tooltips are
+  tunable from the same panel (on/off, how long a tip stays up).
 - **Hot config reload**: edit `config.json` on disk - over ssh, the NAS
   share or the dashboard's own config editor - and the running gateway
   applies settings, backend changes and knobs within one poll interval;

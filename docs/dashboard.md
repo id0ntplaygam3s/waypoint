@@ -96,8 +96,11 @@ volume.
 The tab is split into three panels:
 
 - **Live settings** - editable now, applied as soon as you Save:
-  `default_model`, `best_order` and `shadow_strategies`. Saved through a
-  whitelist; other keys sent to the same endpoint are ignored. Each shadow
+  `default_model`, `best_order`, `shadow_strategies` and the dashboard
+  tooltip prefs (`tooltips_enabled`, `tooltip_duration_s` - on by
+  default; duration is how long a tip stays up, `0` = until you move
+  away). Saved through a whitelist; other keys sent to the same endpoint
+  are ignored. Each shadow
   policy carries a tooltip (what it does, when to reach for it), and the
   extras field gives live feedback before you press Save - duplicates,
   overlap with the checkboxes, unknown names. Whatever you store is

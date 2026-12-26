@@ -527,6 +527,20 @@ async def test_admin_login_and_csrf(fake_launcher, waypoint_launcher, tmp_path):
         assert r.status_code == 200
         on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
         assert on_disk["settings"]["best_order"] == ["a"]
+        # tooltip prefs (0.8.2) ride the same whitelist door
+        r = await c.patch("/admin/api/settings",
+                          json={"tooltips_enabled": False,
+                                "tooltip_duration_s": 5},
+                          headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 200
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["tooltips_enabled"] is False
+        assert on_disk["settings"]["tooltip_duration_s"] == 5
+        # garbage is refused at the door, nothing mutated
+        r = await c.patch("/admin/api/settings",
+                          json={"tooltips_enabled": "yes-please"},
+                          headers={"X-CSRF-Token": csrf})
+        assert r.status_code == 400
         # delete
         r = await c.delete("/admin/api/backends/s9", headers={"X-CSRF-Token": csrf})
         assert r.status_code == 200
