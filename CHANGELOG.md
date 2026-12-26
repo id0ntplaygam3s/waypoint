@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.1 — 2026-12-26
+
+- **Changed: the context window gate refuses on the prompt alone.** The
+  client's `max_tokens` no longer gates: a request whose prompt fits but
+  whose prompt + cap exceeds the window now routes - the engine truncates
+  generation at the limit (`finish_reason=length`), the same native
+  behaviour a cap at the window always had. The old rule was
+  inconsistent (a cap one token below the window refused, a cap at it
+  routed) and 503'd requests that physically fit, because the prompt
+  estimate is the chars/4 count scaled by the fleet's learned average
+  token ratio - an EWMA of denser traffic that over-prices prose-heavy
+  conversations. The no-capable 503 hint is now "compact the
+  conversation": lowering `max_tokens` no longer changes the verdict.
+
 ## 0.8.0 — 2026-12-26
 
 - **Added: `config.json` hot reload.** The RUNNING gateway re-reads the

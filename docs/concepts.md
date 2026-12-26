@@ -61,8 +61,10 @@ never land there. Engines that context-shift instead of erroring answer 200
 with the oldest tokens silently dropped - no error anywhere - so the only
 defense is not routing it there. A request fits when the prompt estimate
 (chars/4, scaled by the learned `token_ratio` because structured prompts
-undercount) fits the window, and an explicit client `max_tokens` below the
-window fits alongside the prompt. Generation with no explicit cap is not
+undercount) fits the window. The client's `max_tokens` does not gate:
+when prompt + cap exceed the window the engine truncates generation at
+the limit (`finish_reason=length`) - the same native behaviour a cap at
+the window always had. Generation with no explicit cap is likewise not
 gated - the learned output prediction is a typical, not a bound - and a
 backend reporting no window is never excluded. A request that fits nowhere
 fails fast `503` `no capable backend for model=...` instead of queueing

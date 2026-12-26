@@ -123,18 +123,20 @@ def context_gate(st: BackendState, job: Job, learner: Learner) -> str:
     with the oldest tokens silently dropped - no error anywhere - so the
     only defense is not routing it there.
 
-    1. The PROMPT must fit. job.input_tokens is the chars/4 estimate, which
-       undercounts on structured prompts (JSON tools/args): it is scaled by
-       the learned token_ratio, the same correction the prefill ETA uses.
-    2. An explicit client max_tokens BELOW the window must fit too (prompt
-       + cap): the engine counts reasoning tokens against it, so the cap is
-       a hard promise. A cap at or above the window is ignored - generation
-       stops at the limit anyway (finish_reason=length) and gating on it
-       would 503 requests that are physically fine.
+    The PROMPT must fit. job.input_tokens is the chars/4 estimate, which
+    undercounts on structured prompts (JSON tools/args): it is scaled by
+    the learned token_ratio, the same correction the prefill ETA uses.
 
-    Generation with no explicit cap is NOT gated: the learned output
-    prediction is a typical, not a bound, and gating on it would refuse
-    requests the engine would answer.
+    The client's max_tokens does NOT gate (0.8.1). When prompt + cap
+    exceed the window the engine truncates generation at the limit
+    (finish_reason=length) - the same native behaviour a cap AT the window
+    always had - so refusing would 503 requests the engine answers with
+    room to spare: the learned ratio is an EWMA of the fleet's denser
+    traffic and over-prices prose-heavy prompts. The old rule was also
+    inconsistent - a cap one token below the window refused while a cap
+    AT it routed. The prompt alone decides now. Generation with no
+    explicit cap is likewise not gated: the learned output prediction is
+    a typical, not a bound.
 
     Unknown window (0): no gate - the AUTO-field contract; pin it manually
     or let detection fill it.
@@ -146,9 +148,6 @@ def context_gate(st: BackendState, job: Job, learner: Learner) -> str:
     est = job.input_tokens * (ratio if ratio > 0 else 1.0)
     if est > ctx:
         return "context too large"
-    cap = job.gen_cap
-    if 0 < cap < ctx and est + cap > ctx:
-        return "prompt + max_tokens exceed context"
     return ""
 
 
@@ -160,6 +159,8 @@ def capability_reason(st: BackendState, job: Job, learner: Learner) -> str:
     diagnostics): disabled / tools / vision / model / context window.
     Machine state is deliberately NOT part of it - offline or thermal
     decides WHEN a capable backend can serve, not WHETHER it is capable.
+    The window gate judges the prompt alone (0.8.1): a client cap that
+    overflows truncates generation natively, never a refusal.
     """
     b = st.backend
     if not b.enabled:
@@ -1000,8 +1001,7 @@ class Router:
         fleet-wide window mismatch left no trace. This gives the refusal
         the observability a shed gets, minus the retry-after: a no-capable
         refusal is not queue saturation, the client must CHANGE the
-        request (compact, lower max_tokens, pick another model), not just
-        retry it."""
+        request (compact, pick another model), not just retry it."""
         self.shed_counts["no-capable"] = self.shed_counts.get("no-capable", 0) + 1
         self._shed_ts.append(time.time())
         log.warning("no-capable (%s): %s", job.rid, reason)
