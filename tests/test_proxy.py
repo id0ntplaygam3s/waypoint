@@ -619,6 +619,85 @@ async def test_idle_dispatch_kill_does_not_teach_prefill(fake_launcher,
     await proxy.aclose()
 
 
+async def test_swap_dispatch_kill_does_not_teach_prefill(fake_launcher,
+                                                         tmp_path,
+                                                         http_client):
+    """0.8.3: a model-swap dispatch is priced cold (evict + reload before
+    the first token), so its watchdog kill conflates the swap with prefill
+    exactly like an idle backend's - warm dispatches only."""
+    a = fake_launcher(decode_tps=100)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a},
+    ], request_timeout_s=8.0)
+    states["a"].residency_known = True
+    states["a"].loaded_model = "some-other-model"   # wire mismatch -> swap
+    proxy.learner.get("a").prefill_tps = 1500.0
+    await a.lever(http_client, stall=True)
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 502, "single backend, killed, then avoided"
+    assert "overrun" in res.body.decode()
+    assert proxy.learner.get("a").prefill_tps == 1500.0, "swap kill must not teach"
+    await proxy.aclose()
+
+
+async def test_idle_wake_attributes_cold_to_resident_model(fake_launcher,
+                                                           tmp_path,
+                                                           http_client):
+    """0.8.3: on a residency-reporting engine, a cold wake observed through
+    a dispatched request is attributed to the wire model that got loaded,
+    so the NEXT swap to this model is priced with its own evidence."""
+    a = fake_launcher(decode_tps=100, cold_load_s=0.3, start_loaded=False)
+    proxy, states = build(fake_launcher, tmp_path, [
+        {"id": "a", "handle": a, "state": State.ONLINE_IDLE},
+    ])
+    states["a"].residency_known = True
+    res = await proxy.chat(chat_body(stream=True), {})
+    assert res.status_code == 200
+    await collect(res.stream)
+    assert proxy.learner.get("a").cold_load_s > 0         # scalar (blended)
+    assert proxy.learner.model_cold_s("a", MODEL) > 0     # per-model prior
+    await proxy.aclose()
+
+
+async def test_prober_residency_prices_second_model_cold(fake_launcher,
+                                                         tmp_path,
+                                                         http_client):
+    """0.8.3 integration shape: the prober ingests the resident model from
+    /health; a request for a DIFFERENT model is priced with the cold prior
+    through the real router path. The engine still answers (the fake never
+    swaps) - the charge is the routing truth, and the request must survive
+    the wider TTFT window it buys."""
+    a = fake_launcher(decode_tps=100, model="resident-x")
+    st = mk_state("a", base_url=a.base_url + "/v1", models=[MODEL],
+                  seed_decode_tps=100, seed_cold_load_s=75)
+    st.state = State.ONLINE_LOADED
+    states = {"a": st}
+    prober = Prober(states, interval=0.1, timeout=0.9, strikes=2)
+    prober.start()
+    proxy = None
+    try:
+        deadline = time.time() + 5.0
+        while not st.residency_known and time.time() < deadline:
+            await asyncio.sleep(0.05)
+        assert st.residency_known and st.loaded_model == "resident-x", \
+            "prober never ingested residency from /health"
+        cfg = Config(settings=Settings(), backends=[st.backend])
+        learner = Learner(str(tmp_path / "stats.db"))
+        router = Router(cfg, states, learner)
+        br = router._backend_eta(st, mk_job("j1", model=MODEL, out=50))
+        assert br.load_wait == pytest.approx(75.0)   # seed prior, no samples
+        assert br.model_swap
+        from wp.proxy import Proxy
+        proxy = Proxy(cfg, states, router, learner, prober=prober)
+        res = await proxy.chat(chat_body(stream=True), {})
+        assert res.status_code == 200
+        await collect(res.stream)
+    finally:
+        if proxy is not None:
+            await proxy.aclose()
+        await prober.stop()
+
+
 async def test_retry_waits_for_slot_instead_of_reusing_stale_dispatch(
         fake_launcher, tmp_path, http_client):
     """Regression (live 03:05 cascade + queue deadlock): when the best
