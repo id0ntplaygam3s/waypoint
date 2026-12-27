@@ -377,6 +377,17 @@ class Learner:
             if "n_floor_obs" not in cols:
                 self.db.execute("ALTER TABLE stats ADD COLUMN "
                                 "n_floor_obs INTEGER DEFAULT 0")
+            # 0.8.3: per-model cold-load priors. One scalar cold prior per
+            # box prices a second model's wake with the first model's
+            # learned time; this table keys the observation by (backend,
+            # model) so routing prices the wake of EACH model with its own
+            # evidence. Additive - existing stats rows are untouched, and
+            # the scalar stays the blended fallback (dashboard + models
+            # never observed per-model).
+            self.db.execute("CREATE TABLE IF NOT EXISTS model_cold ("
+                            "backend_id TEXT, model TEXT, "
+                            "cold_load_s REAL, n_cold_obs INTEGER, "
+                            "PRIMARY KEY (backend_id, model))")
             self.db.execute("COMMIT")
         except BaseException:
             try:
@@ -386,6 +397,8 @@ class Learner:
             raise
         self.db.isolation_level = ""
         self._cache: dict[str, BackendStats] = {}
+        # per-model cold priors (0.8.3): (backend_id, model) -> (seconds, n)
+        self._model_cold: dict[tuple[str, str], tuple[float, int]] = {}
         # column order MUST match BackendStats field order (dataclass is positional)
         for row in self.db.execute("SELECT backend_id, decode_tps, prefill_tps, cold_load_s, "
                                    "out_mean, out_var, n, last_seen, total_requests, "
@@ -407,9 +420,39 @@ class Learner:
             st.prefill_floor_s = 0.0 if row[-2] is None else row[-2]
             st.n_floor_obs = 0 if row[-1] is None else row[-1]
             self._cache[row[0]] = st
+        for bid, model, cold_s, n in self.db.execute(
+                "SELECT backend_id, model, cold_load_s, n_cold_obs "
+                "FROM model_cold"):
+            self._model_cold[(bid, model)] = (
+                0.0 if cold_s is None else cold_s,
+                0 if n is None else n)
 
     def get(self, backend_id: str) -> BackendStats:
         return self._cache.setdefault(backend_id, BackendStats())
+
+    def model_cold_s(self, backend_id: str, model: str) -> float:
+        """Learned cold-load seconds for `model` on this backend (0.8.3).
+        0.0 = never observed per-model: callers fall back to the backend
+        scalar (blended across models) and then the user seed."""
+        if not model:
+            return 0.0
+        ent = self._model_cold.get((backend_id, model))
+        return ent[0] if ent else 0.0
+
+    def record_model_cold(self, backend_id: str, model: str, load_s: float,
+                          seed_cold_load_s: float = 0.0) -> None:
+        """Attribute one wake observation to (backend, model). Same EWMA
+        semantics as the backend scalar: the first sample sets the estimate
+        (seed-blended), later samples decay toward it."""
+        if not model or load_s <= 0:
+            return
+        key = (backend_id, model)
+        old, n = self._model_cold.get(key, (0.0, 0))
+        val = self._ewma(old, load_s, n, seed_cold_load_s)
+        self._model_cold[key] = (val, n + 1)
+        self.db.execute("INSERT OR REPLACE INTO model_cold "
+                        "VALUES (?, ?, ?, ?)", (backend_id, model, val, n + 1))
+        self.db.commit()
 
     def _ewma(self, old: float, new: float, n_prior: int, seed: float = 0.0) -> float:
         """n_prior = number of samples seen BEFORE this one. The first sample
@@ -431,7 +474,8 @@ class Learner:
                        seed_cold_load_s: float = 0.0,
                        visible_tokens: int | None = None,
                        cached_tokens: int | None = None,
-                       prompt_ratio: float | None = None) -> None:
+                       prompt_ratio: float | None = None,
+                       cold_model: str = "") -> None:
         """Record a completed request. cold_load_s=None means the model was already loaded.
         seed_* are the config priors for this backend (0 = no prior).
 
@@ -536,6 +580,13 @@ class Learner:
             st.cold_load_s = self._ewma(st.cold_load_s, cold_load_s,
                                         st.n_cold_obs, seed_cold_load_s)
             st.n_cold_obs += 1
+            if cold_model:
+                # (0.8.3) ALSO attribute the wake to the per-model prior:
+                # the scalar stays the blended fallback (dashboard, models
+                # never observed per-model), the per-model table is what
+                # routing prices the next wake of THIS model with.
+                self.record_model_cold(backend_id, cold_model, cold_load_s,
+                                       seed_cold_load_s)
         # Length means are gated like the decode rate: probe-sized completions
         # (1-10 tokens) would drag the predicted length - and with it every
         # ETA - toward noise. The per-metric counter keeps the "first
@@ -695,11 +746,14 @@ class Learner:
         self._persist(backend_id)
 
     def record_load(self, backend_id: str, load_s: float,
-                    seed_cold_load_s: float = 0.0) -> None:
+                    seed_cold_load_s: float = 0.0, model: str = "") -> None:
         st = self.get(backend_id)
         st.cold_load_s = self._ewma(st.cold_load_s, load_s,
                                     st.n_cold_obs, seed_cold_load_s)
         st.n_cold_obs += 1
+        if model:
+            # (0.8.3) prober-timed wake the engine named: attribute per-model too
+            self.record_model_cold(backend_id, model, load_s, seed_cold_load_s)
         self._persist(backend_id)
 
     def cache_remainder(self, backend_id: str, *, prior: float,
@@ -761,22 +815,29 @@ class Learner:
         return w * median(st.len_window) + (1.0 - w) * fallback
 
     def reset(self, backend_id: str) -> bool:
-        """Forget everything learned about one backend (cache + DB row).
-        Config seeds take over again: the next observation sets estimates
-        outright (blending with the seed as prior), so re-learning starts
-        clean. Returns True if there was anything to forget."""
+        """Forget everything learned about one backend (cache + DB row +
+        per-model cold priors). Config seeds take over again: the next
+        observation sets estimates outright (blending with the seed as
+        prior), so re-learning starts clean. Returns True if there was
+        anything to forget."""
         had = self._cache.pop(backend_id, None) is not None
+        for key in [k for k in self._model_cold if k[0] == backend_id]:
+            del self._model_cold[key]
         cur = self.db.execute("DELETE FROM stats WHERE backend_id = ?",
                               (backend_id,))
+        cur2 = self.db.execute("DELETE FROM model_cold WHERE backend_id = ?",
+                               (backend_id,))
         self.db.commit()
-        return had or cur.rowcount > 0
+        return had or cur.rowcount > 0 or cur2.rowcount > 0
 
     def reset_all(self) -> int:
         """Forget everything learned about every backend; rows removed."""
         self._cache.clear()
+        self._model_cold.clear()
         cur = self.db.execute("DELETE FROM stats")
+        cur2 = self.db.execute("DELETE FROM model_cold")
         self.db.commit()
-        return cur.rowcount
+        return cur.rowcount + cur2.rowcount
 
     def _persist(self, backend_id: str) -> None:
         st = self.get(backend_id)

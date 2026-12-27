@@ -56,6 +56,14 @@ answers HTTP 503 while loading (stock llama.cpp replies
 `{"error":{"message":"Loading model"}}`) counts as a failed probe, so a
 mid-load box simply stops receiving routing until the load finishes.
 
+Report `loaded` together with `model` and Waypoint also prices model
+swaps: a request whose model differs from the resident one is charged
+the cold prior (the engine must evict and reload before the first
+token), and cold wakes are learned per model. The comparison is on wire
+ids - what the engine is asked to load (the `serves` map's values, else
+the model names). Engines that do not report load state keep warm
+pricing; nothing is ever charged as a swap for them.
+
 Verified empirically against stock llama.cpp `llama-server` b13595 (2026-12):
 streaming and non-streaming completions relay correctly; `/health` is
 non-waking and timer-neutral; with `--api-key`, `/health` stays auth-exempt

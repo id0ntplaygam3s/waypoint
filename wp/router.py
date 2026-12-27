@@ -40,7 +40,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 
-from .backends import BackendState, InFlightHandle, State
+from .backends import BackendState, InFlightHandle, State, needs_swap
 from .config import Config
 from .occupancy import busy_now
 from .stats import Learner
@@ -112,6 +112,10 @@ class EtaBreakdown:
     # prefill"). cache_remainder is None when no credit was granted.
     out_pred: float = 0.0
     cache_remainder: float | None = None
+    # 0.8.3: load_wait is a model-evict+reload (engine resident on a
+    # different model), not an idle-box wake. Diagnostic only - the charge
+    # itself is the same cold prior.
+    model_swap: bool = False
 
 
 def context_gate(st: BackendState, job: Job, learner: Learner) -> str:
@@ -257,7 +261,13 @@ class Router:
 
         # machine state -> load wait
         stats = self.learner.get(b.id)
-        cold = stats.cold_load_s or b.seed_cold_load_s
+        # per-model cold prior (0.8.3): the wake being priced loads the
+        # REQUEST's wire model, so its own learned time prices it best;
+        # the backend scalar (blended across models) and the user seed
+        # are the fallbacks.
+        wire = st.client_models().get(job.model, job.model) if job.model else ""
+        cold = ((self.learner.model_cold_s(b.id, wire) if wire else 0.0)
+                or stats.cold_load_s or b.seed_cold_load_s)
         if st.state == State.OFFLINE:
             br.reason = "offline"
             return br
@@ -282,6 +292,14 @@ class Router:
                 last = st.last_busy if st.last_busy is not None else st.last_change
                 if now - last >= iu:
                     br.load_wait = cold
+            # Model residency (0.8.3): the engine is resident on a DIFFERENT
+            # model than this request's wire id - serving it means evict +
+            # cold-load, not the warm TTFT the state promises. Charge the
+            # same cold prior the idle path uses. The phantom hedge above
+            # wins when both apply: one charge, not two.
+            if br.load_wait == 0.0 and needs_swap(st, job.model):
+                br.load_wait = cold
+                br.model_swap = True
 
         # queue residue: single/multi-slot engines process serially per slot.
         # Each active request has a predicted finish (dispatched_at + eta).
@@ -374,7 +392,9 @@ class Router:
         br.total = br.load_wait + br.queue_wait + br.prefill + br.decode - br.cache_discount
         parts = []
         if br.load_wait:
-            parts.append(f"cold load {br.load_wait:.0f}s")
+            parts.append(f"model swap + cold load {br.load_wait:.0f}s"
+                         if br.model_swap else
+                         f"cold load {br.load_wait:.0f}s")
         if br.queue_wait:
             parts.append(f"queue {br.queue_wait:.1f}s")
         if br.cache_discount >= 0.05:

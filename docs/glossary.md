@@ -11,6 +11,10 @@ Terms used across the docs, in rough order of first importance.
 - **Cold load** - the time an engine needs to load a model that was
   unloaded (often minutes on real hardware). Predicted per request and
   learned as an EWMA (`seed_cold_load_s` is the prior).
+- **Model swap** - a request for a model the engine is not resident on:
+  the engine must evict and cold-load it, so routing charges the cold
+  prior even though the box reads warm. Requires the engine to name its
+  resident model in `/health` (`loaded` + `model`); learned per model.
 - **Decode (tps)** - generated tokens per second, measured from real
   completions and smoothed per backend.
 - **Prefill (tps)** - prompt-processing tokens per second; the first stage

@@ -28,7 +28,7 @@ import uuid
 
 import httpx
 
-from .backends import BackendState, InFlightHandle, State
+from .backends import BackendState, InFlightHandle, State, needs_swap
 from .config import Config
 from .router import Job, QueueShed, Router, capability_reason
 from .stats import Learner, median
@@ -50,7 +50,8 @@ class _PreOutputError(Exception):
     a TTFT-watchdog kill sets window_s to the deadline window it tripped on
     and was_idle to whether the backend was cold at dispatch, so chat() can
     teach the learner from censored overruns (warm dispatches only - an
-    idle backend's kill conflates cold load with prefill). Every other
+    idle backend's kill conflates cold load with prefill; since 0.8.3 a
+    model-swap dispatch counts as cold for the same reason). Every other
     pre-output failure leaves window_s at 0: nothing to learn."""
 
     def __init__(self, message: str, window_s: float = 0.0,
@@ -733,10 +734,11 @@ class Proxy:
                         # backend's prefill speed from above. The kill was
                         # information the old code threw away - the poisoned
                         # priors never self-corrected because killed attempts
-                        # never reach record_request. Idle dispatches are
-                        # excluded: their window conflates cold load with
-                        # prefill, so a wake-slow kill must not teach a
-                        # prefill rate. prompt_tokens is the chars/4 estimate
+                        # never reach record_request. Idle dispatches (and,
+                        # since 0.8.3, model-swap dispatches) are excluded:
+                        # their window conflates cold load with prefill, so
+                        # a wake-slow kill must not teach a prefill rate.
+                        # prompt_tokens is the chars/4 estimate
                         # (job.input_tokens): the engine never answered, so
                         # its real count is unknowable - the estimate is
                         # learner-corrected over time like every prediction.
@@ -799,7 +801,11 @@ class Proxy:
             headers["Authorization"] = f"Bearer {key}"
         payload = dict(body)
         payload["model"] = st.client_models().get(job.model, job.model)
-        was_idle = st.state == State.ONLINE_IDLE
+        # A dispatch into a box resident on a DIFFERENT model is cold too
+        # (0.8.3): the engine must evict + load before the first token, so
+        # a TTFT kill there conflates swap time with prefill - it is
+        # excluded from overrun learning exactly like an idle dispatch.
+        was_idle = st.state == State.ONLINE_IDLE or needs_swap(st, job.model)
 
         streaming = bool(body.get("stream"))
         try:
@@ -1175,6 +1181,12 @@ class Proxy:
                 visible_tokens=visible,
                 cached_tokens=cached_tokens,
                 prompt_ratio=ratio_hint,
+                # (0.8.3) attribute the wake sample to the model that was
+                # actually loaded: residency-reporting engines name it, so
+                # routing learns per-model cold priors. The scalar still
+                # takes the sample (blended fallback + dashboard).
+                cold_model=(st.client_models().get(job.model, job.model)
+                            if st.residency_known and job.model else ""),
             )
             # Dashboard observation extras (0.6.0): router.finish() picks
             # these up off the handle for the terminal observation row -

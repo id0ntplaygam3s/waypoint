@@ -20,11 +20,13 @@ pinned dependencies, no GPU required on the gateway host.
 
 ## Features
 
-- **Predictive routing** (ETA = queue + cold load + prefill + generation)
-  with failover, instead of round robin or least-connections.
+- **Predictive routing** (ETA = queue + cold load + prefill + generation,
+  model swaps charged as cold loads) with failover, instead of round
+  robin or least-connections.
 - **Learning from traffic**: per-backend EWMA decode/prefill speeds, the
-  fixed per-request prefill floor and cold loads, persisted across
-  restarts; config seeds are priors.
+  fixed per-request prefill floor and cold loads (per model where the
+  engine names its resident model), persisted across restarts; config
+  seeds are priors.
 - **Auto-discovery**: a backend needs only `id`, `name`, `base_url` - models,
   context window, vision, slots and idle-unload window are detected.
 - **Engine awareness**: fingerprinting labels each backend's engine family

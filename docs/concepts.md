@@ -83,8 +83,11 @@ end, and picks the lowest:
   backend's free slots.
 - **Cold prior** - if the engine has the model unloaded, the learned cold
   load time (EWMA from real wakes, seeded by `seed_cold_load_s`) is added.
-  A cold box that answers `503 model is loading` mid-dispatch is put on the
-  avoid list and the request fails over to the next candidate.
+  The same charge covers a **model swap**: an engine that names its
+  resident model in `/health` is charged a cold load when the request
+  asks for a different one - the engine must evict and reload, not answer
+  warm. A cold box that answers `503 model is loading` mid-dispatch is
+  put on the avoid list and the request fails over to the next candidate.
 - **Prefill** - prompt work divided by the learned prefill speed
   (`seed_prefill_tps` prior) plus a learned fixed per-request floor
   (scheduling, cache lookup) that the speed is net of. The stickiness
@@ -134,7 +137,10 @@ timer, then takes whatever is free. The slop bound keeps the escape honest
 
 Real completions feed the learner: observed decode and prefill speeds and
 cold-load durations become per-backend EWMAs in the state database
-(`wp-data` volume), surviving restarts. Prefill speed is learned net of a
+(`wp-data` volume), surviving restarts. Cold loads are attributed per
+model too, when the engine names its resident model: each model's next
+wake is priced with its own learned time (the per-backend scalar stays
+the blended fallback). Prefill speed is learned net of a
 fixed per-request floor: each sample is attributed by its predicted work
 share - floor-dominated samples teach the floor, work-dominated samples
 teach the rate, and the ambiguous middle teaches nothing rather than

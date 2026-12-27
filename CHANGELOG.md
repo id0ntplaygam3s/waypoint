@@ -3,6 +3,25 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.3 — 2026-12-27
+
+- **Added: model-residency-aware routing.** Engines that name their
+  resident model in `/health` (`loaded` + `model`) are now charged the
+  cold-load prior when a request asks for a DIFFERENT model: the old
+  pricing promised a warm first token while the engine had to evict and
+  reload. The swap charge flows into the TTFT watchdog window too, so a
+  slow swap is no longer killed as a prefill overrun. Engines without
+  load-state reporting keep warm pricing (conservative by construction).
+- **Added: per-model cold-load learning.** Cold wakes are recorded per
+  (backend, model) in a new `model_cold` table; routing prices each
+  model's next wake with its own learned time (per-model prior, then the
+  backend scalar, then `seed_cold_load_s`). The per-backend scalar keeps
+  updating as the blended fallback and dashboard stat.
+- **Fixed: swap dispatches no longer poison prefill learning.** A
+  TTFT-watchdog kill of a model-swap dispatch conflates the swap with
+  prefill; it is now excluded from overrun learning exactly like an
+  idle dispatch's kill.
+
 ## 0.8.2 — 2026-12-26
 
 - **Added: tooltip controls in Live settings.** `tooltips_enabled`

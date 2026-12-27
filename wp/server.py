@@ -292,14 +292,19 @@ class App:
         log.debug("occupancy %s: %d busy (%s)", backend_id, busy, state)
         await self.router.on_event("occupancy_change", f"{backend_id}:{busy}")
 
-    def _on_cold_load(self, backend_id: str, load_s: float) -> None:
+    def _on_cold_load(self, backend_id: str, load_s: float,
+                      model: str = "") -> None:
         """Prober timed an idle->loaded wake it did not dispatch itself
-        (external client, scheduler, manual use): feed it to the learner."""
+        (external client, scheduler, manual use): feed it to the learner.
+        model = the wire id the engine now reports resident ("": engine
+        does not name it); the learner attributes the sample per-model
+        when it has one (0.8.3)."""
         st = self.states.get(backend_id)
         seed = st.backend.seed_cold_load_s if st else 0.0
-        self.learner.record_load(backend_id, load_s, seed_cold_load_s=seed)
-        log.info("backend %s: cold load observed %.1fs (prober-timed)",
-                 backend_id, load_s)
+        self.learner.record_load(backend_id, load_s, seed_cold_load_s=seed,
+                                 model=model)
+        log.info("backend %s: cold load observed %.1fs (prober-timed)%s",
+                 backend_id, load_s, f" model={model}" if model else "")
 
     # ---------- hot config reload (0.8.0) ----------
 

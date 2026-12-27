@@ -117,6 +117,14 @@ class BackendState:
     # reports no active work; serve it through occupancy.live_now(),
     # which gates on reading age like busy_now() does.
     occ_live: dict | None = None
+    # Model residency (0.8.3): engines that report load state in /health
+    # (a "loaded" key) also name the resident model ("model"). The router
+    # charges a cold load when a request's wire model differs from the
+    # resident one - the engine must evict and reload, not answer warm.
+    # residency_known stays False for engines with no load-state signal
+    # (stock llama.cpp), which keep warm pricing. Runtime-only.
+    residency_known: bool = False
+    loaded_model: str | None = None
 
     @property
     def id(self) -> str:
@@ -154,6 +162,20 @@ class BackendState:
     @property
     def usable(self) -> bool:
         return self.state in (State.ONLINE_LOADED, State.ONLINE_IDLE, State.ONLINE_LOADING)
+
+
+def needs_swap(st: BackendState, model: str) -> bool:
+    """True when st's engine is resident on a DIFFERENT model than the
+    request's wire id for `model` (0.8.3).
+
+    Comparison is on WIRE ids: `model` is the client-facing name and the
+    serves map may rename it (the live fleet's engines name the same model
+    differently). Conservative by construction: engines without load-state
+    reporting (residency_known False) or that do not name the resident
+    model keep warm pricing."""
+    if not model or not st.residency_known or not st.loaded_model:
+        return False
+    return st.loaded_model != st.client_models().get(model, model)
 
 
 class InFlightHandle:
@@ -199,7 +221,7 @@ class Prober:
         # idle_interval instead of interval; 0 (or <= interval) disables it
         self.idle_interval = idle_interval
         self.on_event = on_event          # callback(backend_id, old_state, new_state); sync or async
-        self.on_cold_load = on_cold_load  # callback(backend_id, load_s): timed wake observation
+        self.on_cold_load = on_cold_load  # callback(backend_id, load_s, model): timed wake observation
         # optional wp.discovery.Detected store: routing-relevant /health facts
         # (max_context, vision, idle_unload_s) also land there, so the fast
         # health feed doubles as a discovery source for free
@@ -399,7 +421,11 @@ class Prober:
             if t_idle is not None and not st.active:
                 load_s = now - t_idle
                 if load_s >= MIN_WAKE_OBS_S:
-                    self.on_cold_load(st.id, round(load_s, 2))
+                    # model = the wire id the engine now reports resident
+                    # ("" when it does not name it): the learner attributes
+                    # the wake per-model when it can (0.8.3)
+                    self.on_cold_load(st.id, round(load_s, 2),
+                                      st.loaded_model or "")
         elif new in (State.OFFLINE, State.UNKNOWN):
             # a gap invalidates the wake window (restart, cable pull, ...)
             self._idle_at.pop(st.id, None)
@@ -426,6 +452,15 @@ class Prober:
             v = body.get(key)
             if isinstance(v, str) and v:
                 obs[key] = v
+        # residency (0.8.3): engines that report load state get the flag;
+        # loaded_model tracks the wire id of the resident model (None when
+        # unloaded, or when the engine does not name it). The router prices
+        # a model swap as a cold load - see needs_swap().
+        if "loaded" in body:
+            st.residency_known = True
+            m = body.get("model")
+            st.loaded_model = (m if body.get("loaded")
+                               and isinstance(m, str) and m else None)
         mc = self._num(body.get("max_context"))
         if mc is not None and mc > 0:
             obs["max_context"] = int(mc)

@@ -67,7 +67,7 @@ few overrides.
 | `slots` | int | `1` | Auto field: parallel inference slots |
 | `seed_decode_tps` | float | `0.0` | Prior decode speed, replaced by learned EWMA |
 | `seed_prefill_tps` | float | `0.0` | Prior prompt-processing speed |
-| `seed_cold_load_s` | float | `0.0` | Prior seconds to load an unloaded model |
+| `seed_cold_load_s` | float | `0.0` | Prior seconds to load an unloaded model; also the fallback prior for a model swap |
 | `idle_unload_s` | float | `0.0` | Auto field: engine unloads the model after this idle time; `0` = never |
 | `health_url` | string | `""` | Non-waking probe URL; default derives `<base host>/health` |
 | `thermal_guard` | bool | `false` | Opt-in GPU temperature guard: hold out while hot (temperature display covers every backend; this gates enforcement only) |

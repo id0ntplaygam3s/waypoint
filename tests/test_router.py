@@ -11,7 +11,7 @@ import time
 import pytest
 
 from conftest import mk_job, mk_router, mk_state
-from wp.backends import InFlightHandle, State
+from wp.backends import InFlightHandle, State, needs_swap
 from wp.router import INF, QueueShed
 from wp.stats import LEN_WINDOW_N
 
@@ -141,6 +141,61 @@ def test_cold_load_charged_to_idle_backend(tmp_path):
     br_cold = r._backend_eta(states["cold"], mk_job("j", out=200))
     assert br_cold.load_wait == pytest.approx(75)
     assert br_cold.total > br_warm.total
+
+
+# ---------- model residency (0.8.3) ----------
+
+def test_model_swap_charged_as_cold(tmp_path):
+    """A loaded engine resident on a DIFFERENT model than the request's
+    wire id is priced as a cold load: the engine must evict and reload
+    before the first token."""
+    st = _loaded(mk_state("a", seed_decode_tps=100, seed_cold_load_s=75))
+    st.residency_known = True
+    st.loaded_model = "other-model"          # wire id differs from job's "m"
+    r = mk_router({"a": st}, tmp_path)
+    br = r._backend_eta(st, mk_job("j", out=200))
+    assert br.load_wait == pytest.approx(75)  # seed as the fallback prior
+    assert br.model_swap
+    assert "model swap" in br.reason
+    # same model resident: warm, no charge
+    st.loaded_model = "m"
+    br2 = r._backend_eta(st, mk_job("j2", out=200))
+    assert br2.load_wait == 0.0 and not br2.model_swap
+    # engine without load-state reporting: never swap-priced (conservative)
+    st.loaded_model = "other-model"
+    st.residency_known = False
+    br3 = r._backend_eta(st, mk_job("j3", out=200))
+    assert br3.load_wait == 0.0 and not br3.model_swap
+
+
+def test_model_swap_uses_per_model_prior(tmp_path):
+    """Pricing order for the swap charge: per-model learned prior beats
+    the backend scalar, which beats the user seed."""
+    st = _loaded(mk_state("a", seed_decode_tps=100, seed_cold_load_s=75))
+    st.residency_known = True
+    st.loaded_model = "other-model"
+    r = mk_router({"a": st}, tmp_path)
+    r.learner.record_load("a", 40.0)              # scalar -> 40 (first sample)
+    assert r._backend_eta(st, mk_job("j", out=200)).load_wait == pytest.approx(40.0)
+    r.learner.record_model_cold("a", "m", 20.0)   # per-model prior -> 20
+    assert r._backend_eta(st, mk_job("j", out=200)).load_wait == pytest.approx(20.0)
+
+
+def test_needs_swap_compares_wire_ids():
+    """The serves map renames client -> wire; residency compares WIRE ids
+    (the live fleet's engines name the same model differently)."""
+    st = mk_state("a", models=["client-name"], serves={"client-name": "wire-id"})
+    st.residency_known = True
+    st.loaded_model = "wire-id"
+    assert not needs_swap(st, "client-name")     # same model, renamed
+    st.loaded_model = "other"
+    assert needs_swap(st, "client-name")
+    # model the serves map does not know: compared against itself, so any
+    # different resident model is a swap
+    st.loaded_model = "whatever"
+    assert needs_swap(st, "client-name")
+    # no request model: never a swap
+    assert not needs_swap(st, "")
 
 
 def test_mission_scenario_fast_cold_beats_slow_warm_on_long_jobs(tmp_path):

@@ -1493,3 +1493,79 @@ def test_legacy_row_migrates_with_zero_floor(tmp_path):
     assert st.decode_tps == pytest.approx(50.0)
     assert st.prefill_tps == pytest.approx(2500.0)      # 1000 tok / 0.4 s
     l2.close()
+
+
+# ---------- 0.8.3: per-model cold priors ----------
+
+def test_model_cold_priors_keyed_by_model(tmp_path):
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_model_cold("b", "aaa", 20.0)
+    assert l.model_cold_s("b", "aaa") == pytest.approx(20.0)
+    # other models and other backends are independent
+    assert l.model_cold_s("b", "bbb") == 0.0
+    assert l.model_cold_s("other", "aaa") == 0.0
+    # EWMA across samples of the same model
+    l.record_model_cold("b", "aaa", 40.0)
+    assert 20.0 < l.model_cold_s("b", "aaa") < 40.0
+
+
+def test_model_cold_ignores_empty_model_and_junk(tmp_path):
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # empty model name, zero and negative durations: nothing recorded
+    l.record_model_cold("b", "", 20.0)
+    l.record_model_cold("b", "aaa", 0.0)
+    l.record_model_cold("b", "aaa", -5.0)
+    assert l.model_cold_s("b", "") == 0.0
+    assert l.model_cold_s("b", "aaa") == 0.0
+
+
+def test_record_request_attributes_cold_per_model(tmp_path):
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=10, output_tokens=10,
+                     prefill_s=0.01, decode_s=0.1, cold_load_s=80.0,
+                     cold_model="aaa")
+    # both the scalar (blended fallback) and the per-model prior take it
+    assert l.get("b").cold_load_s == pytest.approx(80.0)
+    assert l.model_cold_s("b", "aaa") == pytest.approx(80.0)
+    # no cold_model (engine does not name it): scalar only, per-model untouched
+    l.record_request("b", prompt_tokens=10, output_tokens=10,
+                     prefill_s=0.01, decode_s=0.1, cold_load_s=40.0)
+    assert l.model_cold_s("b", "aaa") == pytest.approx(80.0)
+
+
+def test_record_load_attributes_per_model(tmp_path):
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_load("b", 30.0, model="aaa")
+    assert l.get("b").cold_load_s == pytest.approx(30.0)
+    assert l.model_cold_s("b", "aaa") == pytest.approx(30.0)
+    l.record_load("b", 60.0)   # unnamed wake: scalar only
+    assert l.model_cold_s("b", "aaa") == pytest.approx(30.0)
+
+
+def test_model_cold_persists_across_restart(tmp_path):
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    l.record_model_cold("b", "aaa", 25.0)
+    l.record_model_cold("b", "bbb", 90.0)
+    l.close()
+    l2 = Learner(p)
+    assert l2.model_cold_s("b", "aaa") == pytest.approx(25.0)
+    assert l2.model_cold_s("b", "bbb") == pytest.approx(90.0)
+    l2.close()
+
+
+def test_reset_clears_model_cold(tmp_path):
+    """Reset means reset: per-model priors go with the backend row."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    l.record_model_cold("b", "aaa", 25.0)
+    l.record_model_cold("c", "aaa", 30.0)
+    assert l.reset("b")
+    assert l.model_cold_s("b", "aaa") == 0.0
+    assert l.model_cold_s("c", "aaa") == pytest.approx(30.0)
+    l.close()
+    l2 = Learner(p)   # and it really left the DB
+    assert l2.model_cold_s("b", "aaa") == 0.0
+    l2.reset_all()
+    assert l2.model_cold_s("c", "aaa") == 0.0
+    l2.close()

@@ -292,7 +292,7 @@ async def test_prober_times_external_wake(fake_launcher, probe_client):
     st = _mk(h.base_url)
     got = []
     p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2,
-               on_cold_load=lambda bid, s: got.append((bid, s)))
+               on_cold_load=lambda bid, s, m: got.append((bid, s, m)))
     p.start()
     try:
         assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
@@ -303,8 +303,11 @@ async def test_prober_times_external_wake(fake_launcher, probe_client):
         h.engine.loading_until = time.time() + 0.6
         assert await _wait_until(lambda: len(got) == 1, timeout=3), \
             f"wake never timed: {got}"
-        bid, load_s = got[0]
+        bid, load_s, model = got[0]
         assert bid == "b"
+        # the fake engine names its resident model on /health, so the
+        # wake observation carries the wire id for per-model attribution
+        assert model == "fake-model"
         # true window 0.6 s; over-estimate bounded by one probe interval
         assert 0.4 <= load_s <= 1.5, f"measured {load_s}s vs true 0.6s"
     finally:
@@ -315,7 +318,7 @@ def test_wake_timing_discriminators():
     """Flaps, gaps and proxy-dispatched wakes must not be recorded."""
     st = mk_state("b")
     got = []
-    p = Prober({"b": st}, on_cold_load=lambda bid, s: got.append((bid, s)))
+    p = Prober({"b": st}, on_cold_load=lambda bid, s, m: got.append((bid, s, m)))
 
     # proxy-dispatched wake (in-flight handle present): the proxy attributes
     # it precisely from request timing, so the prober must not double-count
@@ -425,6 +428,35 @@ def test_note_health_discriminators():
     p._note_health(st, {"model": 42, "images": "yes"})
     assert "model" not in st.observed
     assert "vision" not in st.observed
+
+
+def test_note_health_residency():
+    """0.8.3: a \"loaded\" key flips residency_known; the resident model is
+    tracked only while loaded. Engines without load-state reporting keep
+    warm pricing (residency_known stays False)."""
+    st = mk_state("b")
+    p = Prober({"b": st})
+
+    # stock llama.cpp shape: no load-state keys at all
+    p._note_health(st, {"status": "ok"})
+    assert not st.residency_known
+    assert st.loaded_model is None
+
+    # loaded engine naming the resident model
+    p._note_health(st, {"loaded": True, "model": "aaa"})
+    assert st.residency_known and st.loaded_model == "aaa"
+
+    # mid-swap: engine loaded but does not name the model yet
+    p._note_health(st, {"loaded": True})
+    assert st.residency_known and st.loaded_model is None
+
+    # engine reports a different resident model (swap in progress or done)
+    p._note_health(st, {"loaded": True, "model": "bbb"})
+    assert st.loaded_model == "bbb"
+
+    # unloaded: residency stays known but nothing is resident
+    p._note_health(st, {"loaded": False, "model": "bbb"})
+    assert st.residency_known and st.loaded_model is None
 
 
 # ---------- stock-engine health bodies (no load-state keys) ----------
