@@ -1,8 +1,7 @@
 # Waypoint documentation
 
 Task-first guides for running and operating Waypoint, the predictive LLM
-load balancer. Every page applies to the code and Docker image tagged
-v0.7.0 unless stated otherwise.
+load balancer.
 
 | Page | What it covers |
 | --- | --- |
