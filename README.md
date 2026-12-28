@@ -103,6 +103,13 @@ The dashboard lives at `http://localhost:4010/`. Full guide:
 | [Architecture](docs/architecture.md) | Module map, limits, benchmark, contributing |
 | [Glossary](docs/glossary.md) | Jargon, defined |
 
+## Companion apps
+
+- **[Waypoint Pocket](https://github.com/id0ntplaygam3s/waypoint-pocket)** -
+  an Android shell around the live dashboard: saved server profiles,
+  automatic sign-in, pull-to-refresh - the fleet's dashboard in your
+  pocket. Debug-signed APKs come from its releases page.
+
 ## Development
 
 ```bash
