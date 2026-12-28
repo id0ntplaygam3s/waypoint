@@ -315,7 +315,10 @@ async def test_prober_times_external_wake(fake_launcher, probe_client):
 
 
 def test_wake_timing_discriminators():
-    """Flaps, gaps and proxy-dispatched wakes must not be recorded."""
+    """Flaps and proxy-dispatched wakes must not be recorded. Gap
+    invalidation (outage, disablement) is driven through the real probe
+    path in the tests below - the teacher never sees OFFLINE/UNKNOWN
+    itself (it only runs on probe success)."""
     st = mk_state("b")
     got = []
     p = Prober({"b": st}, on_cold_load=lambda bid, s, m: got.append((bid, s, m)))
@@ -336,13 +339,6 @@ def test_wake_timing_discriminators():
     p._note_load_window(st, State.ONLINE_LOADED)
     assert got == [], "state flap recorded as a wake"
 
-    # a gap (offline) invalidates the window
-    p._note_load_window(st, State.ONLINE_IDLE)
-    p._idle_at["b"] -= 5.0
-    p._note_load_window(st, State.OFFLINE)
-    p._note_load_window(st, State.ONLINE_LOADED)
-    assert got == [], "wake across an offline gap recorded"
-
     # loaded with no prior idle observation: nothing to time
     p._note_load_window(st, State.ONLINE_LOADED)
     assert got == []
@@ -353,6 +349,70 @@ def test_wake_timing_discriminators():
     p._note_load_window(st, State.ONLINE_LOADING)
     p._note_load_window(st, State.ONLINE_LOADED)
     assert len(got) == 1 and 4.5 <= got[0][1] <= 6.0
+
+
+async def test_outage_does_not_poison_wake_window(fake_launcher, probe_client):
+    """A backend that goes down while IDLE-stamped and comes back loaded
+    must not teach a cold load spanning the outage: any failed probe
+    breaks wake-window continuity, so the return records nothing - and a
+    later clean wake still does (the teacher must survive its own
+    conservatism)."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    got = []
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2,
+               on_cold_load=lambda bid, s, m: got.append((bid, s, m)))
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        # engine drains: the prober stamps the wake window
+        await h.lever(probe_client, load=False)
+        assert await _wait_until(lambda: st.state == State.ONLINE_IDLE)
+        # outage well past the minimum observation threshold
+        await h.lever(probe_client, offline=True)
+        assert await _wait_until(lambda: st.state == State.OFFLINE)
+        await asyncio.sleep(0.5)
+        # box returns with the engine loaded: nothing may be recorded
+        await h.lever(probe_client, offline=False)
+        await h.lever(probe_client, load=True)
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await asyncio.sleep(0.3)
+        assert got == [], f"wake across an outage recorded: {got}"
+        # teacher still works: a clean wake after the outage is timed
+        await h.lever(probe_client, load=False)
+        assert await _wait_until(lambda: st.state == State.ONLINE_IDLE)
+        h.engine.loaded = True
+        h.engine.loading_until = time.time() + 0.6
+        assert await _wait_until(lambda: len(got) == 1, timeout=3), \
+            f"clean wake after outage never timed: {got}"
+    finally:
+        await p.stop()
+
+
+async def test_disable_breaks_wake_window(fake_launcher, probe_client):
+    """Disabling a backend while IDLE-stamped must not let a later
+    re-enable time a wake across the disabled period: the engine is
+    unobserved while disabled, so the window is invalid on re-enable."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    got = []
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2,
+               on_cold_load=lambda bid, s, m: got.append((bid, s, m)))
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await h.lever(probe_client, load=False)
+        assert await _wait_until(lambda: st.state == State.ONLINE_IDLE)
+        st.backend.enabled = False
+        assert await _wait_until(lambda: st.state == State.DISABLED)
+        await asyncio.sleep(0.5)
+        st.backend.enabled = True
+        await h.lever(probe_client, load=True)
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        await asyncio.sleep(0.3)
+        assert got == [], f"wake across a disabled gap recorded: {got}"
+    finally:
+        await p.stop()
 
 
 # ---------- config sync: engine-reported facts ----------

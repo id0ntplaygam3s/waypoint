@@ -341,6 +341,9 @@ class Prober:
             # Disabled is a fact, not an inference: report it instead of
             # leaving the last live state on the dashboard (a box switched
             # off while unhealthy would otherwise keep showing "offline").
+            # While disabled the engine is unobserved, so any IDLE stamp
+            # predating the disablement must not time a wake across it.
+            self._idle_at.pop(st.id, None)
             self._set_state(st, State.DISABLED)
             return
         url = st.backend.effective_health_url()
@@ -362,6 +365,12 @@ class Prober:
             st.last_latency_ms = round((time.time() - t0) * 1000, 1)
             st.failures = min(st.failures + 1, self.fail_cap)
             st.last_error = f"{type(e).__name__}: {e}"[:200]
+            # A failed probe breaks wake-window continuity: the engine may
+            # have drained and reloaded unseen during the gap, so a later
+            # LOADED observation must not time across it. Conservative by
+            # construction - lose at most one wake sample, never record a
+            # gap that spans an outage.
+            self._idle_at.pop(st.id, None)
             if st.failures >= self.strikes:
                 self._set_state(st, State.OFFLINE)
 
@@ -409,6 +418,12 @@ class Prober:
         it. This feeds cold-load learning for wakes waypoint did not dispatch
         itself (external client, scheduler, someone using the box directly),
         which the proxy-side attribution cannot see.
+
+        The window is only valid while probes keep observing the engine.
+        Invalidation lives where gaps actually occur - the probe-failure and
+        disabled paths in _probe() pop the stamp - because this method only
+        ever runs on probe success, and _state_from_health() can never
+        return OFFLINE/UNKNOWN here.
         """
         now = time.monotonic()
         if new == State.ONLINE_IDLE:
@@ -426,9 +441,6 @@ class Prober:
                     # the wake per-model when it can (0.8.3)
                     self.on_cold_load(st.id, round(load_s, 2),
                                       st.loaded_model or "")
-        elif new in (State.OFFLINE, State.UNKNOWN):
-            # a gap invalidates the wake window (restart, cable pull, ...)
-            self._idle_at.pop(st.id, None)
 
     # ---------- config sync (engine-reported facts) ----------
     @staticmethod
