@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.4 — 2026-12-28
+
+- **Fixed: an outage could poison the cold-load prior.** The prober's
+  wake teacher stamped the time of the last IDLE observation, but only
+  probe success ever reached the teacher - and the branch meant to
+  invalidate the stamp on a gap (OFFLINE/UNKNOWN) is unreachable there,
+  because a successful probe never reports those states. A backend that
+  went offline while IDLE-stamped kept its stamp: when it came back with
+  the engine loaded, the whole outage was timed as one "cold load" (seen
+  in the wild: a ~5.6 h shutdown recorded as a 20166.6 s wake). The
+  poisoned prior then priced the box out of every race until enough
+  clean samples decayed it - which never arrives, because a priced-out
+  box wins no traffic to sample. A failed probe (or a disablement) now
+  breaks wake-window continuity where the gap actually occurs: at most
+  one wake sample is lost, never a poisoned one.
+
 ## 0.8.3 — 2026-12-27
 
 - **Added: model-residency-aware routing.** Engines that name their
