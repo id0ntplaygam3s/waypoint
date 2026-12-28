@@ -3,6 +3,17 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.5 — 2026-12-28
+
+- **Fixed: a connection-level request failure could leave the wake window
+  open.** 0.8.4 breaks the window on failed probes and disablements; a
+  connect/refused/timeout/unreachable request failure takes the backend
+  offline ahead of the probe clock but did not touch the stamp, so a wake
+  completing across that gap could still be timed from a pre-failure IDLE
+  observation. The stamp is now popped on that path too. Server-side
+  errors (500 etc) deliberately do not break the window: the engine
+  answered, so probes keep observing.
+
 ## 0.8.4 — 2026-12-28
 
 - **Fixed: an outage could poison the cold-load prior.** The prober's
