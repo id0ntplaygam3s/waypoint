@@ -415,6 +415,44 @@ async def test_disable_breaks_wake_window(fake_launcher, probe_client):
         await p.stop()
 
 
+async def test_connection_failure_breaks_wake_window(fake_launcher, probe_client):
+    """A connection-level request failure takes the backend offline ahead of
+    the probe clock; the engine may reload unseen during that gap, so the
+    wake stamp must not survive it. The engine here stays up (probes keep
+    succeeding) and goes from loading straight to loaded, so no idle
+    observation re-stamps the window: the return must record nothing. A
+    server-side error (500 etc) is the opposite case - the engine answered,
+    probes keep observing - and deliberately does NOT break the window."""
+    h = fake_launcher()
+    st = _mk(h.base_url)
+    got = []
+    p = Prober({"b": st}, interval=0.1, timeout=0.5, strikes=2,
+               on_cold_load=lambda bid, s, m: got.append((bid, s, m)))
+    p.start()
+    try:
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED)
+        # engine drains: the prober stamps the wake window
+        await h.lever(probe_client, load=False)
+        assert await _wait_until(lambda: st.state == State.ONLINE_IDLE)
+        # engine starts loading again; the teacher ignores LOADING, so the
+        # stamp stays. Mid-load the proxy's request to this backend is
+        # refused at connect level: immediate OFFLINE, beating the probe
+        # clock - the window must break here too.
+        h.engine.loaded = True
+        h.engine.loading_until = time.time() + 1.0
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADING)
+        p.note_request_failure("b", "ConnectionRefusedError: connect refused")
+        assert st.state == State.OFFLINE
+        # the load completes while the engine stays up: probes succeed and
+        # see LOADED; nothing may be recorded across the connection failure
+        assert await _wait_until(lambda: st.state == State.ONLINE_LOADED,
+                                 timeout=3)
+        await asyncio.sleep(0.3)
+        assert got == [], f"wake across a connection failure recorded: {got}"
+    finally:
+        await p.stop()
+
+
 # ---------- config sync: engine-reported facts ----------
 
 

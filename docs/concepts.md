@@ -142,8 +142,9 @@ model too, when the engine names its resident model: each model's next
 wake is priced with its own learned time (the per-backend scalar stays
 the blended fallback). The prober also times wakes it observes directly
 (idle->loaded transitions between health probes), but only while it keeps
-observing: a failed probe or a disabled backend breaks the window, so an
-outage is never timed as one long cold load. Prefill speed is learned net of a
+observing: a failed probe, a disabled backend, or a connection-level
+request failure breaks the window, so an outage is never timed as one
+long cold load. Prefill speed is learned net of a
 fixed per-request floor: each sample is attributed by its predicted work
 share - floor-dominated samples teach the floor, work-dominated samples
 teach the rate, and the ambiguous middle teaches nothing rather than

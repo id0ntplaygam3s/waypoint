@@ -510,7 +510,13 @@ class Prober:
         st.last_error = error[:200]
         if isinstance(error, str) and ("connect" in error.lower() or "refused" in error.lower()
                                        or "timeout" in error.lower() or "unreachable" in error.lower()):
+            # Connection-level failure: the engine (or the path to it) is
+            # unobserved from here on, and this beats the probe clock - so
+            # the wake window breaks here exactly as a failed probe breaks
+            # it. The server-error branch below deliberately does NOT: the
+            # engine answered, probes keep observing, the window stays valid.
             st.failures = max(st.failures, self.strikes)
+            self._idle_at.pop(st.id, None)
             self._set_state(st, State.OFFLINE)
         else:
             # server-side error (500 etc): counts as a strike; the probe
