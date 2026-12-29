@@ -567,7 +567,7 @@
       <div class="spanel" style="margin-top:14px">
         <h3 data-tip="The raw config file - the source of truth every form on this tab edits through.">config.json</h3>
         <span class="dirtybadge" id="cfg-dirtybadge">● Unsaved changes</span>
-        <div class="why" style="margin:6px 0 8px">Edit the file directly. Save parses the JSON first, writes config.json and applies it to the running gateway - no restart. Out-of-band edits (scp, docker cp, another tab) show up here too.</div>
+        <div class="why" style="margin:6px 0 8px">Edit the file directly. Save parses the JSON first, writes config.json and applies it to the running gateway - no restart. Out-of-band edits (scp, docker cp, another tab) show up here too. API keys are shown redacted: saving restores the stored keys, and a redacted placeholder that matches no saved backend rejects the save (type the key, or edit config.json on disk).</div>
         <textarea id="cfg-text" class="mono" spellcheck="false" rows="16" wrap="off"
           style="width:100%;resize:vertical" placeholder="config.json not loaded yet"
           aria-label="config.json raw text"></textarea>
@@ -983,7 +983,13 @@ async function adminApi(path, method, body) {
     lockAdmin();
     throw new Error("session expired — sign in again");
   }
-  if (!r.ok) throw new Error(data.error || "HTTP " + r.status);
+  if (!r.ok) {
+    // carry the parsed body: some 400s are machine-readable (e.g. the
+    // key/URL tie rule's code + offending backend ids drive a confirm flow)
+    const e = new Error(data.error || "HTTP " + r.status);
+    e.data = data;
+    throw e;
+  }
   return data;
 }
 
@@ -1833,14 +1839,15 @@ async function openBackendForm(bid) {
            <input id="f_base_url" class="mono" value="${esc(g("base_url", ""))}" placeholder="http://host:port/v1" autocomplete="off"></div>
          <div class="field"><span data-tip="Probe URL for health checks — must not wake a sleeping model. Empty derives the base host plus /health.">health URL</span>
            <input id="f_health_url" class="mono" value="${esc(g("health_url", ""))}" placeholder="default: base_url host + /health" autocomplete="off"></div>
-         <div class="field"><span data-tip="Bearer token sent to this engine. Blank when editing keeps the stored key.">API key</span>
+         <div class="field"><span data-tip="Bearer token sent to this engine. Blank when editing keeps the stored key - but a stored key never rides an edit to a DIFFERENT URL: point the base URL elsewhere and you must type a new key, tick clear stored key, or (signed in) confirm the move.">API key</span>
            <input id="f_api_key" type="password" autocomplete="new-password"
-             placeholder="${b ? "keep existing — blank leaves it unchanged" : "optional"}"></div>
+             placeholder="${b ? "keep existing — blank leaves it unchanged" : "optional"}">
+            ${b ? `<label class="autochk" data-tip="Deletes the stored key on save. A blank key field alone means keep-existing, so this is the way to genuinely clear a stored key."><input type="checkbox" id="f_clear_key"> clear stored key</label>` : ""}</div>
          <div class="field"><span data-tip="Name of the environment variable holding this engine's key (e.g. WP_KEY_BOX1) — preferred over pasting the key itself.">API key env var</span>
            <input id="f_api_key_env" class="mono" value="${esc(g("api_key_env", ""))}" placeholder="e.g. WP_KEY_S1" autocomplete="off"></div>
        </div>
        <div class="row" style="margin-top:10px">
-         <button class="small" id="f-test" data-tip="Probes the base URL and asks the engine for its models — reports only, nothing is saved. A typed key is used for the test; blank tests the stored one.">Test connection</button>
+         <button class="small" id="f-test" data-tip="Probes the base URL and asks the engine for its models — reports only, nothing is saved. A typed key is used for the test; a blank field tests the stored one only while the URL still matches the saved backend's (a stored key is never sent to a different URL).">Test connection</button>
          <span id="testconn-result" class="muted"></span>
        </div>
      </fieldset>
@@ -1985,7 +1992,13 @@ async function openBackendForm(bid) {
         // 401 every routed request with a wrong one (0.6.12)
         const a = r.auth || {};
         let tag = "";
-        if (a.checked && a.ok === false)
+        if (a.stored_key_withheld)
+          // the tie rule kept the stored key home: the probe ran keyless,
+          // so nothing here says anything about the saved key
+          tag = a.checked && a.ok === false
+            ? " — stored key withheld (URL changed); the engine rejected the keyless probe"
+            : " — stored key withheld (URL changed): the probe ran without it";
+        else if (a.checked && a.ok === false)
           tag = ` — API key rejected (HTTP ${a.status_code}); routed requests would fail`;
         else if (a.checked && a.ok === true && a.key_sent) tag = " — key OK";
         else if (a.checked && a.ok === true) tag = " — no key required";
@@ -2042,6 +2055,9 @@ function collectForm(bid) {
   };
   const key = $("f_api_key").value;
   if (key) body.api_key = key;                 // blank = keep existing
+  else if (bid && $("f_clear_key") && $("f_clear_key").checked)
+    body.api_key = "";                         // explicit clear: blank alone
+                                               // means keep (tie-rule escape)
   for (const line of v("f_serves").split("\n")) {
     const [k, w] = line.split("=").map(s => (s || "").trim());
     if (k && w) body.serves[k] = w;
@@ -2060,7 +2076,26 @@ async function saveBackend(bid) {
     closeModal();
     toast(bid ? "backend saved" : "backend added");
     tick();
-  } catch (e) { $("m-err").textContent = e.message; }
+  } catch (e) {
+    // key/URL tie rule: the stored key would ride an edit to a different
+    // URL. A signed-in operator can confirm the move explicitly; the
+    // server ignores the confirm flag without a session, so only offer
+    // it when signed in.
+    if (bid && e.data && e.data.code === "key_source_confirmation_required"
+        && signedIn
+        && confirm(e.message + "\n\nSend the stored key to the new URL anyway?")) {
+      try {
+        await adminApi("/admin/api/backends/" + encodeURIComponent(bid),
+                       "PATCH",
+                       Object.assign({}, body, { confirm_key_source: true }));
+        closeModal();
+        toast("backend saved");
+        tick();
+        return;
+      } catch (e2) { $("m-err").textContent = e2.message; return; }
+    }
+    $("m-err").textContent = e.message;
+  }
 }
 
 /* ============================================================================
@@ -2400,14 +2435,38 @@ $("cfg-prettify").addEventListener("click", () => {
 
 $("cfg-save").addEventListener("click", async () => {
   const text = $("cfg-text").value;
+  const send = async (confirmIds) => {
+    const body = { config: text };
+    if (confirmIds) body.confirm_key_source = confirmIds;
+    return adminApi("/admin/api/config", "POST", body);
+  };
   try {
-    const r = await adminApi("/admin/api/config", "POST", { config: text });
+    const r = await send(null);
     cfgBaseline = text;
     cfgDiskMoved = false;
     toast(r.summary ? "config saved - " + r.summary : "config saved");
     cfgRenderStatus();
     tick();                       // the forms over the same file refresh
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    // key/URL tie rule: named backends would move a stored key to a new
+    // URL. Signed-in operators can confirm those moves; the server
+    // ignores the flag without a session, so only offer it then.
+    if (e.data && e.data.code === "key_source_confirmation_required"
+        && Array.isArray(e.data.backends) && e.data.backends.length
+        && signedIn
+        && confirm(e.message + "\n\nSend the stored keys to the new URLs anyway?")) {
+      try {
+        const r = await send(e.data.backends);
+        cfgBaseline = text;
+        cfgDiskMoved = false;
+        toast(r.summary ? "config saved - " + r.summary : "config saved");
+        cfgRenderStatus();
+        tick();
+        return;
+      } catch (e2) { toast(e2.message, true); return; }
+    }
+    toast(e.message, true);
+  }
 });
 
 /* ============================================================================

@@ -118,22 +118,66 @@ with `403`. `GET`s and bodyless mutations are exempt from the type rule;
 Test connection takes `{"base_url": "...", "health_url"?: "...", "api_key"?: "...", "backend_id"?: "..."}`
 and answers `{"ok": ..., "status_code": ..., "latency_ms": ..., "detail": ..., "auth": {...}}`.
 `ok`/`status_code` describe the health probe; `auth` is an additive block
-(`checked`, `ok`, `key_sent`, `status_code`, `detail`) from a follow-up GET
-of `{base_url}/models` with the resolved key - a typed `api_key` wins, else
-the stored backend named by `backend_id` (direct key or its `api_key_env`).
-`/health` stays open on keyed engines, so `auth.ok=false` (a 401/403) is the
+(`checked`, `ok`, `key_sent`, `stored_key_withheld`, `status_code`, `detail`)
+from a follow-up GET of `{base_url}/models` with the resolved key - a typed
+`api_key` wins, else the stored backend named by `backend_id` (direct key or
+its `api_key_env`) - but only while the submitted `base_url` still matches
+the stored backend's (normalized; see the tie rule below). If it does not,
+the stored key is WITHHELD: the probe runs unauthenticated,
+`auth.stored_key_withheld` is true and a top-level `note` says so, so the
+UI never reports "no key required" for a URL that was never tested with a
+key. `/health` stays open on keyed engines, so `auth.ok=false` (a 401/403) is the
 only way to learn the key is rejected; any other non-2xx leaves
 `auth.ok=null` (inconclusive), and the key itself never appears in the
 response. Routing state is never touched.
+
+### Key/URL tie rule (0.8.6)
+
+A stored engine key was declared for one URL; edits must not carry it to a
+different one. "Changed" compares `base_url` and `temp_url` (the thermal
+poll sends the Bearer there too) normalized - trimmed, trailing slashes
+stripped. `health_url` is exempt: it is probed keyless. When a URL changes
+and the edit leaves a resolvable key in place (an unchanged `api_key`, or
+an `api_key_env` that still resolves), the edit is refused with `400` and
+`{"code": "key_source_confirmation_required", "backends"?: [...]}` unless
+one of these holds:
+
+- a DIFFERENT non-empty `api_key` literal, or a DIFFERENT non-empty
+  `api_key_env` name, is submitted - a fresh declaration (typing the stored
+  value back does not count; the dashboard form always resubmits the
+  stored env name, so an unchanged name is not a declaration either);
+- the key is explicitly cleared (`"api_key": ""`) or ends up unresolvable;
+- the request carries `confirm_key_source` AND a valid admin session.
+
+The confirm flag is a pseudo-field, never written to the config file:
+`PATCH /admin/api/backends/{id}` takes `confirm_key_source: true`;
+`POST /admin/api/config` takes `confirm_key_source: ["backend-id", ...]`
+(the ids the editor's refusal listed). Without a session the flag is
+IGNORED - an open-mode caller cannot move a stored key at all; the refusal
+message points at signing in, typing a new key, or clearing it (for an
+env-var key: sign in or edit `config.json` on disk).
 
 Config editor (0.8.0): `GET /admin/api/config` returns
 `{"config": "<raw file text>"}` - the file itself is the source of truth,
 so an out-of-band edit (scp, `docker cp`, another tab) shows up on the
 next read; before any first save it serialises the in-memory config.
-`POST` takes `{"config": "<new text>"}`, re-validates exactly like the
+Since 0.8.6 the view is REDACTED: every non-empty `backends[].api_key`
+becomes `***REDACTED***` and `settings.api_keys` collapses to
+`["***REDACTED***"]` (list positions cannot identify individual client
+keys). A malformed file cannot be parsed for redaction; a best-effort
+regex pass still strips canonical `"api_key": "..."` lines.
+`POST` takes `{"config": "<new text>"}`, restores the redacted values from
+the live config (backend keys by id, client keys as the whole stored
+list) and re-validates exactly like the
 file load (`Config.from_dict` - a clean `400`, never a 500, on any bad
 edit), then writes the file and applies it to the running gateway - the
-same path the file watcher would take on its next poll. The answer is
+same path the file watcher would take on its next poll. A placeholder
+that matches no saved backend (unknown id, keyless backend, a sentinel
+mixed into other entries, or no stored client keys) rejects the save -
+the placeholder string never reaches the file. Saves that restore
+something are re-serialized as canonical JSON (`indent=2`); keyless saves
+keep the operator's text verbatim. The tie rule runs per backend against
+the live config before anything is applied. The answer is
 `{"ok": true, "summary": "..."}`; an empty summary means nothing changed.
 
 Add a backend:

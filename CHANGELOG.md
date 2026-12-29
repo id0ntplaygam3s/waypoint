@@ -3,6 +3,38 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.6 — 2026-12-29
+
+- **Added: key/URL tie rule.** A stored engine key never rides an edit to
+  a different URL. Changing `base_url` or `temp_url` (normalized compare;
+  `health_url` is exempt - it is probed keyless) of a keyed backend is
+  refused unless the edit re-declares the credential (a different typed
+  key or a different `api_key_env` name - an unchanged env name resubmitted
+  by the dashboard form does NOT count), clears the key (`api_key: ""`),
+  or carries an explicit confirm. The confirm pseudo-field
+  (`confirm_key_source` on the backend PATCH; an id list on the config
+  editor POST) is honoured only with a valid admin session - without one
+  it is ignored, so an open-mode caller cannot move a stored key at all.
+  Refusals answer `400` with
+  `code: key_source_confirmation_required`.
+- **Added: test connection withholds the stored key on a changed URL.** A
+  blank key field falls back to the stored backend's key only while the
+  submitted base URL still matches the saved one; otherwise the probe runs
+  keyless, `auth.stored_key_withheld` is set and a top-level `note` says
+  so, so the UI never reports "no key required" for an untested URL. A
+  typed key always wins.
+- **Added: config editor key redaction.** `GET /admin/api/config` shows
+  backend key literals as `***REDACTED***` and collapses `settings.api_keys`
+  to the placeholder alone; saving restores the stored values (backend
+  keys by id, client keys as a whole list) and a placeholder that matches
+  no saved backend rejects the save - the placeholder never reaches the
+  file. Restoring saves write canonical JSON; keyless saves stay verbatim.
+  A malformed file gets best-effort regex redaction (documented gap).
+- **Dashboard:** the backend dialog gains a "clear stored key" checkbox
+  (a blank key field alone means keep-existing) and a confirm-and-resend
+  prompt for the tie rule when signed in; test connection reports the
+  withheld-key case instead of a green "no key required".
+
 ## 0.8.5 — 2026-12-28
 
 - **Fixed: a connection-level request failure could leave the wake window

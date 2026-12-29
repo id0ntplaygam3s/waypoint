@@ -71,12 +71,23 @@ not correctness.
 ## Exposure and login
 
 Keep the gateway on a private network when `login_required` is false
-(default): anyone who can reach the page can edit the fleet - and editing
-includes pointing a backend at a server you control, which makes Waypoint
-send your configured engine keys there on the next probe. **Anyone who can
-reach the dashboard can obtain your engine keys.** There is no TLS and no
-rate limiting - put a reverse proxy in front before exposing the gateway
-anywhere else. For anything exposed, set `WP_LOGIN_REQUIRED=true`
+(default): anyone who can reach the page can edit the fleet. Since 0.8.6
+the key/URL tie rule (see [api.md](api.md#keyurl-tie-rule-086)) closes the
+casual exfiltration paths - a stored key no longer rides a backend edit to
+a different URL, the config editor shows keys redacted, and test
+connection withholds the stored key on a changed URL. What remains open:
+an attacker who can edit can still ADD a backend pointing at a server they
+control and name any `api_key_env` - if the gateway's environment holds
+that variable, the key is sent there on the next probe. Naming an env var
+is treated as a deliberate declaration on purpose: there is no
+`key_env_allowlist`, because an allowlist would have to be maintained per
+deployment and the declaration rule already forces the act into the open
+(a new name, a new backend, an explicit confirm when signed in). `health_url`
+is exempt from the tie rule because the health probe never carries a key.
+Still: **anyone who can reach the dashboard can manipulate your fleet, and
+the editor's redaction of a malformed file is best-effort.** There is no
+TLS and no rate limiting - put a reverse proxy in front before exposing
+the gateway anywhere else. For anything exposed, set `WP_LOGIN_REQUIRED=true`
 plus an `admin_password_hash` (see [dashboard.md](dashboard.md#admin-login)).
 Client API keys still gate the `/v1/*` surface either way. Cross-site
 pages cannot drive the admin API at all: mutations under `/admin` require
