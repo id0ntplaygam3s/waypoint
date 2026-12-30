@@ -9,9 +9,10 @@ import logging
 
 import httpx
 
-from test_server import MODEL, H, _client, _wait_until, make_config
+from test_server import API_KEY, MODEL, H, _client, _wait_until, make_config
 
 from wp.backends import Prober
+from wp.server import KEY_PLACEHOLDER
 
 
 def write_cfg(path, cfg):
@@ -253,17 +254,23 @@ async def test_editor_get_post_roundtrip(
         assert r.status_code == 200
         text = r.json()["config"]
         assert json.loads(text)["settings"]["default_model"] == MODEL
-
-        # valid edit: applied immediately + written verbatim
+        # 0.8.6: the view is redacted - client keys arrive as the placeholder
         d = json.loads(text)
+        assert d["settings"]["api_keys"] == [KEY_PLACEHOLDER]
+        assert API_KEY not in text
+
+        # valid edit: applied immediately; the placeholder is restored on
+        # save, so the file gets canonical JSON with the real keys back
         d["settings"]["probe_interval_s"] = 0.9
-        new_text = json.dumps(d, indent=2)
-        r = await c.post("/admin/api/config", json={"config": new_text})
+        r = await c.post("/admin/api/config",
+                         json={"config": json.dumps(d, indent=2)})
         assert r.status_code == 200 and r.json()["ok"] is True
         assert "probe_interval_s" in r.json()["summary"]
         assert appobj.config.settings.probe_interval_s == 0.9
+        expected = json.loads(json.dumps(d))
+        expected["settings"]["api_keys"] = [API_KEY]
         with open(path, encoding="utf-8") as f:
-            assert f.read() == new_text
+            assert f.read() == json.dumps(expected, indent=2)
 
         # malformed JSON -> clean 400, nothing applied or written
         r = await c.post("/admin/api/config", json={"config": "{oops"})
@@ -277,7 +284,7 @@ async def test_editor_get_post_roundtrip(
         assert r.status_code == 400
         # the file still holds the last good save
         with open(path, encoding="utf-8") as f:
-            assert f.read() == new_text
+            assert f.read() == json.dumps(expected, indent=2)
 
 
 async def test_editor_applies_with_watch_off_and_can_turn_it_on(

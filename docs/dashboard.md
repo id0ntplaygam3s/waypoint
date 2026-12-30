@@ -78,10 +78,22 @@ idle-unload window, engine family), or delete one. Edits write
 straight to `config/config.json` on the host and apply immediately - no
 restart. The dialog's "Test connection" button checks more than reach:
 after the health probe it calls the engine's model list with the key
-(typed in the dialog, or the stored one when editing), so a wrong key on
-a keyed engine shows an amber "API key rejected" flag instead of a green
-"reachable" - keyed engines answer `/health` without auth, so reach
-says nothing about the key.
+(typed in the dialog, or - only while the URL still matches the saved
+backend's - the stored one), so a wrong key on a keyed engine shows an
+amber "API key rejected" flag instead of a green "reachable" - keyed
+engines answer `/health` without auth, so reach says nothing about the
+key.
+
+A stored key never rides an edit to a different URL (the key/URL tie
+rule, see [api.md](api.md#keyurl-tie-rule-086)): change the base URL of a
+keyed backend and the save is refused unless you type a new key, tick
+**clear stored key** (a blank key field alone means keep-existing), or -
+when signed in - confirm the move in the dialog that follows the refusal.
+Without a login there is no confirm button: type a new key, clear it, or
+edit `config.json` on disk. Test connection follows the same rule: with a
+changed URL and a blank key field the stored key is withheld, the probe
+runs keyless, and the result says "stored key withheld" instead of
+claiming the URL needs no key.
 
 ## Learned stats tab
 
@@ -114,7 +126,12 @@ The tab is split into three panels:
   running gateway - no restart. Revert reloads the file as the gateway
   last saw it; Prettify reformats with a 2-space indent and writes nothing
   until you Save. Out-of-band edits (scp, `docker cp`, another tab) appear
-  here whenever the box is not dirty.
+  here whenever the box is not dirty. API keys show redacted
+  (`***REDACTED***`): saving restores the stored keys, and a placeholder
+  that matches no saved backend rejects the save - type the key or edit
+  `config.json` on disk instead. The tie rule applies here too: a keyed
+  backend whose URL changed in the editor is refused until you retype its
+  key or (signed in) confirm the listed moves.
 
 ### Hot reload
 

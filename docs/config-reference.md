@@ -80,6 +80,11 @@ few overrides.
 `models`, `vision`, `max_context`, `slots` and `idle_unload_s` are the auto
 fields. Everything else is manual-only.
 
+The stored `api_key` / `api_key_env` are tied to the URL they were
+declared for (0.8.6): edits that change `base_url` or `temp_url` must
+re-declare, clear or confirm the key - see
+[api.md](api.md#keyurl-tie-rule-086).
+
 ## Environment variables
 
 | Variable | Where | What it does |

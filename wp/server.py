@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -119,6 +120,109 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
         d["occ_seen"] = st.occ_seen
         d["occ_median_s"] = st.occ_median_s
     return d
+
+
+# ---------- key/URL tie rule + editor redaction (0.8.6) ----------
+
+# The config editor's GET swaps stored key material for this placeholder; a
+# save that still carries it restores the stored value (backend keys by id,
+# client keys as a whole list). The placeholder never reaches the file.
+KEY_PLACEHOLDER = "***REDACTED***"
+
+
+def _norm_url(u) -> str:
+    """Comparison form for 'did the URL change': trimmed, trailing slashes
+    gone. 'http://gpu-box-1:8080/v1' and the same URL with a stray '/' are
+    the same place as far as carrying a key goes."""
+    return u.strip().rstrip("/") if isinstance(u, str) else ""
+
+
+def _key_url_tie_error(live: Backend, new: dict, confirmed: bool,
+                       authed: bool) -> str | None:
+    """The key/URL tie rule (0.8.6): a stored key must not ride an edit to a
+    different URL without a fresh declaration or an authenticated confirm.
+
+    `live` is the stored backend; `new` carries the POST-EDIT value of every
+    field the rule reads (base_url, temp_url, api_key, api_key_env) - the
+    caller resolves "absent" per its own semantics (PATCH: absent keeps the
+    stored value; the editor: absent is the dataclass default). Returns None
+    when the edit is fine, else the error message.
+
+    A fresh declaration is a literal key different from the stored one, or an
+    env-var NAME different from the stored one - the dashboard form always
+    submits the stored env name, so an unchanged name is not a declaration.
+    `confirmed` skips the check entirely; callers must AND the request's
+    confirm flag with a valid session, so an open-mode caller without one
+    cannot move a stored key at all."""
+    changed = []
+    if _norm_url(new["base_url"]) != _norm_url(live.base_url):
+        changed.append("base_url")
+    if _norm_url(new["temp_url"]) != _norm_url(live.temp_url):
+        changed.append("temp_url")
+    if not changed:
+        return None                          # same URL: no key moves
+    if confirmed:
+        return None
+    lit = new["api_key"] if isinstance(new["api_key"], str) else ""
+    env = new["api_key_env"] if isinstance(new["api_key_env"], str) else ""
+    # key still resolves after the edit? nothing to move -> fine
+    if not (lit.strip() or (env.strip() and os.environ.get(env.strip(), ""))):
+        return None
+    # fresh declaration? a different literal typed, or a different env name
+    if lit.strip() and lit.strip() != (live.api_key or "").strip():
+        return None
+    if env.strip() and env.strip() != (live.api_key_env or "").strip():
+        return None
+    msg = (f"{' and '.join(changed)} changed - the stored key would be sent "
+           f"to the new URL without a fresh declaration")
+    if authed:
+        return (msg + ". Confirm to send it anyway, or type a new key or "
+                "clear the key")
+    # no session: the confirm flag is deliberately ignored, so point at the
+    # ways out (an env-keyed backend has no literal to retype - say so)
+    return (msg + ". Sign in to confirm, or type a new key or clear the key"
+            + ("; for an env-var key, sign in or edit config.json on disk"
+               if env.strip() and not lit.strip() else ""))
+
+
+def _redact_config_text(text: str) -> str:
+    """Editor GET (0.8.6): the raw file view must not carry key material.
+    Backend api_key literals -> KEY_PLACEHOLDER (a save restores them by
+    id); settings.api_keys -> the placeholder as the list's ONLY entry (a
+    save restores the whole stored list - list positions cannot identify
+    individual keys). Text with nothing to redact is returned untouched, so
+    the common keyless round-trip keeps the file's formatting. A malformed
+    file cannot be parsed: best-effort regex pass so a key on a canonical
+    "api_key": "..." line still never reaches the browser."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        changed = False
+        b_raw = parsed.get("backends")
+        if isinstance(b_raw, list):
+            for entry in b_raw:
+                if (isinstance(entry, dict)
+                        and isinstance(entry.get("api_key"), str)
+                        and entry["api_key"].strip()):
+                    entry["api_key"] = KEY_PLACEHOLDER
+                    changed = True
+        s_raw = parsed.get("settings")
+        if isinstance(s_raw, dict):
+            keys = s_raw.get("api_keys")
+            if (isinstance(keys, list)
+                    and any(isinstance(k, str) and k.strip() for k in keys)):
+                s_raw["api_keys"] = [KEY_PLACEHOLDER]
+                changed = True
+        return json.dumps(parsed, indent=2) if changed else text
+    # malformed JSON: best effort only - exotic placements inside a broken
+    # file cannot be found without a parse (documented gap)
+    text = re.sub(r'("api_key"\s*:\s*")[^"]*(")',
+                  lambda m: m.group(1) + KEY_PLACEHOLDER + m.group(2), text)
+    text = re.sub(r'("api_keys"\s*:\s*)\[[^\]]*\]',
+                  lambda m: m.group(1) + '["' + KEY_PLACEHOLDER + '"]', text)
+    return text
 
 
 class _BadBody(ValueError):
@@ -876,6 +980,26 @@ class App:
                             "thermal_resume_c must be below thermal_disable_c")
                 except ValueError as e:
                     return JSONResponse({"error": str(e)}, status_code=400)
+                # key/URL tie rule (0.8.6), validated BEFORE anything is
+                # applied (same contract as the coercion above). "Absent"
+                # keeps the stored value - PATCH semantics. The confirm flag
+                # only counts with a valid session (the wrapper has already
+                # enforced CSRF for authenticated mutations): an open-mode
+                # caller without one cannot move a stored key.
+                authed = self._admin_authed(request)
+                tie = _key_url_tie_error(
+                    b,
+                    {"base_url": coerced.get("base_url", b.base_url),
+                     "temp_url": coerced.get("temp_url", b.temp_url),
+                     "api_key": coerced.get("api_key", b.api_key),
+                     "api_key_env": coerced.get("api_key_env", b.api_key_env)},
+                    confirmed=data.get("confirm_key_source") is True and authed,
+                    authed=authed)
+                if tie:
+                    return JSONResponse(
+                        {"error": tie,
+                         "code": "key_source_confirmation_required"},
+                        status_code=400)
                 for k, v in data.items():
                     if k not in Backend.__dataclass_fields__:
                         continue
@@ -946,20 +1070,107 @@ class App:
                     text = f.read()
             except OSError:
                 text = json.dumps(self.config.to_dict(), indent=2)
-            return JSONResponse({"config": text})
+            # key material never rides this view (0.8.6): the placeholders
+            # are restored on save (backend keys by id, client keys whole)
+            return JSONResponse({"config": _redact_config_text(text)})
         if path == "config" and request.method == "POST":
             # The client already JSON.parse-gated the textarea; the server
             # re-validates the same way the file load does, so a clean 400
-            # (never a 500) answers every bad edit.
+            # (never a 500) answers every bad edit. Redaction placeholders
+            # (0.8.6) are restored from the live config first; a placeholder
+            # that matches no stored key rejects the save - the placeholder
+            # string itself never reaches the file.
             data = _as_obj(await request.json())
             text = data.get("config")
             if not isinstance(text, str):
                 return JSONResponse({"error": "config must be a string"},
                                     status_code=400)
             try:
-                new_cfg = Config.from_dict(json.loads(text))
+                parsed = json.loads(text)
             except ValueError as e:
                 return JSONResponse({"error": str(e)}, status_code=400)
+            if not isinstance(parsed, dict):
+                return JSONResponse(
+                    {"error": f"Config: expected a JSON object, got "
+                              f"{type(parsed).__name__}"}, status_code=400)
+            restored = False
+            # backends[].api_key: placeholder -> the stored literal by id
+            b_raw = parsed.get("backends")
+            if isinstance(b_raw, list):
+                for entry in b_raw:
+                    if not (isinstance(entry, dict)
+                            and entry.get("api_key") == KEY_PLACEHOLDER):
+                        continue
+                    bid = entry.get("id")
+                    live_b = (self.config.backend(bid)
+                              if isinstance(bid, str) else None)
+                    if live_b is None or not live_b.api_key:
+                        return JSONResponse(
+                            {"error": f"the redacted key placeholder for "
+                                      f"backend '{bid}' matches no saved key "
+                                      f"- retype the key or edit config.json "
+                                      f"on disk"}, status_code=400)
+                    entry["api_key"] = live_b.api_key
+                    restored = True
+            # settings.api_keys: the placeholder must be the list's only
+            # entry; a save restores the whole stored list
+            s_raw = parsed.get("settings")
+            if isinstance(s_raw, dict):
+                keys = s_raw.get("api_keys")
+                if (isinstance(keys, list)
+                        and any(k == KEY_PLACEHOLDER for k in keys)):
+                    if keys != [KEY_PLACEHOLDER]:
+                        return JSONResponse(
+                            {"error": "the redacted client-keys placeholder "
+                                      "must be the only entry in "
+                                      "settings.api_keys - replace the whole "
+                                      "list"}, status_code=400)
+                    live_keys = self.config.settings.api_keys
+                    if not live_keys:
+                        return JSONResponse(
+                            {"error": "the redacted client-keys placeholder "
+                                      "matches no saved client keys - type "
+                                      "the new list or edit config.json on "
+                                      "disk"}, status_code=400)
+                    s_raw["api_keys"] = list(live_keys)
+                    restored = True
+            try:
+                new_cfg = Config.from_dict(parsed)
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, status_code=400)
+            # key/URL tie rule per backend (0.8.6), checked against the
+            # parsed-and-restored values. The confirm list only counts with
+            # a valid session (CSRF is wrapper-enforced for those).
+            authed = self._admin_authed(request)
+            confirm_ids = data.get("confirm_key_source")
+            confirm_ids = ({i for i in confirm_ids if isinstance(i, str)}
+                           if isinstance(confirm_ids, list) else set())
+            tied = []
+            for b_new in new_cfg.backends:
+                live_b = self.config.backend(b_new.id)
+                if live_b is None:
+                    continue      # new backend: no stored key to move
+                tie = _key_url_tie_error(
+                    live_b,
+                    {"base_url": b_new.base_url, "temp_url": b_new.temp_url,
+                     "api_key": b_new.api_key,
+                     "api_key_env": b_new.api_key_env},
+                    confirmed=b_new.id in confirm_ids and authed,
+                    authed=authed)
+                if tie:
+                    tied.append((b_new.id, tie))
+            if tied:
+                return JSONResponse(
+                    {"error": "; ".join(f"'{bid}': {msg}"
+                                        for bid, msg in tied),
+                     "code": "key_source_confirmation_required",
+                     "backends": [bid for bid, _ in tied]},
+                    status_code=400)
+            if restored:
+                # placeholders were in the text: write canonical JSON with
+                # the stored keys restored (formatting normalizes on this
+                # path only; keyless saves stay verbatim)
+                text = json.dumps(parsed, indent=2)
             note = new_cfg.apply_env_overrides()
             if note:
                 log.info("config editor: %s", note)
@@ -1045,7 +1256,17 @@ class App:
         # backend's key (direct or via its env var) when the caller names
         # one. No key at all -> probe unauthenticated on purpose: an open
         # engine must pass, a keyed one must flag.
+        #
+        # key/URL tie rule (0.8.6): the fallback only counts while the form
+        # still names the STORED backend's base_url. A stored key was
+        # declared for that URL; if the form points somewhere else, the
+        # stored key is WITHHELD - the probe runs unauthenticated (same
+        # open-passes/keyed-flags contract) and the response says so, so
+        # the UI never reports "no key required" for a URL that was never
+        # tested with a key. Only base_url is compared: temp_url is not
+        # probed here. A typed key always wins over all of this.
         key = ""
+        withheld = False
         typed = data.get("api_key")
         if isinstance(typed, str) and typed.strip():
             key = typed.strip()
@@ -1054,9 +1275,18 @@ class App:
             if isinstance(bid, str) and bid:
                 stored = self.config.backend(bid)
                 if stored:
-                    key = stored.resolved_key()
+                    sk = stored.resolved_key()
+                    if (sk and _norm_url(base_url)
+                            != _norm_url(stored.base_url)):
+                        withheld = True
+                    else:
+                        key = sk
         skipped = {"checked": False, "ok": None, "key_sent": bool(key),
+                   "stored_key_withheld": withheld,
                    "status_code": None, "detail": "skipped"}
+        note = ("stored key withheld - the form's base_url differs from the "
+                "saved backend's, so the stored key was NOT sent to it"
+                if withheld else "")
         t0 = time.time()
         try:
             # trust_env=False: LAN-direct like every other outbound client
@@ -1069,6 +1299,8 @@ class App:
                        "latency_ms": round((time.time() - t0) * 1000),
                        "detail": f"HTTP {resp.status_code}",
                        "auth": dict(skipped)}
+                if note:
+                    out["note"] = note
                 if not resp.is_success:
                     return JSONResponse(out)
                 # key check: the same endpoint discovery trusts (OpenAI
@@ -1085,6 +1317,7 @@ class App:
                     # is inconclusive, not "unreachable"
                     out["auth"] = {"checked": True, "ok": None,
                                    "key_sent": bool(key),
+                                   "stored_key_withheld": withheld,
                                    "status_code": None,
                                    "detail": "probe failed"}
                     return JSONResponse(out)
@@ -1096,16 +1329,20 @@ class App:
                     a_ok = None
                 out["auth"] = {"checked": True, "ok": a_ok,
                                "key_sent": bool(key),
+                               "stored_key_withheld": withheld,
                                "status_code": m.status_code,
                                "detail": f"HTTP {m.status_code}"}
                 return JSONResponse(out)
         except (httpx.HTTPError, OSError, httpx.InvalidURL) as e:
             # InvalidURL is a ValueError subclass, not HTTPError: a typo'd
             # port in the form field must answer ok=false, never a 500
-            return JSONResponse({"ok": False, "status_code": None,
-                                 "latency_ms": round((time.time() - t0) * 1000),
-                                 "detail": f"{type(e).__name__}: {e}",
-                                 "auth": dict(skipped)})
+            out = {"ok": False, "status_code": None,
+                   "latency_ms": round((time.time() - t0) * 1000),
+                   "detail": f"{type(e).__name__}: {e}",
+                   "auth": dict(skipped)}
+            if note:
+                out["note"] = note
+            return JSONResponse(out)
 
     async def dashboard(self, _request):
         idx = os.path.join(DASHBOARD_DIR, "index.html")
