@@ -140,7 +140,8 @@ def _fleet_capacity(specs: list[MachineSpec]) -> float:
 
 
 def gen_traffic(rng: random.Random, profile: str, n: int, scale: float,
-                specs: list[MachineSpec] | None = None, burst_pause_s: float = 0.0):
+                specs: list[MachineSpec] | None = None, burst_pause_s: float = 0.0,
+                burst_size: int = 4, intra_gap_s: float = 0.0):
     """Seeded traffic: list of (input_tokens, out_tokens, arrival_offset_real_s).
 
     Arrival pacing is CAPACITY-AWARE: with specs, every profile targets
@@ -152,8 +153,9 @@ def gen_traffic(rng: random.Random, profile: str, n: int, scale: float,
 
     mixed:        personal-use shape - 80% short chat (32-128 tok), 20% long
                   essays/reasoning (512-2048 tok), exponential inter-arrival.
-    burst:        groups of 4 arrive simultaneously (the Phase-B pattern),
-                  then a pause sized so the group rate = TARGET_LOAD x cap.
+    burst:        groups of `burst_size` arrive `intra_gap_s` apart (0 =
+                  simultaneously, the Phase-B pattern), then a pause sized
+                  so the group rate = TARGET_LOAD x cap (or `burst_pause_s`).
     sequential:   one at a time, no contention; with burst_pause_s > 0 a
                   jittered gap separates consecutive jobs (gap-regime knob).
     """
@@ -166,11 +168,11 @@ def gen_traffic(rng: random.Random, profile: str, n: int, scale: float,
         burst_pause = 4.0 / lam                          # 4 jobs per interval
     while len(jobs) < n:
         if profile == "burst":
-            k = min(4, n - len(jobs))
-            for _ in range(k):
+            k = min(burst_size, n - len(jobs))
+            for j in range(k):
                 jobs.append((rng.randint(100, 800),
                              _out_len(rng),
-                             t))
+                             t + j * intra_gap_s))
                 i += 1
             if specs is not None:
                 if burst_pause_s > 0:
@@ -454,11 +456,13 @@ class RunResult:
 
 async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float,
                   seed: int, repeat: int, wake_after: int = 0,
-                  burst_pause_s: float = 0.0) -> RunResult:
+                  burst_pause_s: float = 0.0, burst_size: int = 4,
+                  intra_gap_s: float = 0.0) -> RunResult:
     specs = SCENARIOS[scenario]
     spec_map = {m.id: m for m in specs}
     traffic = gen_traffic(random.Random(seed), profile, n, scale, specs,
-                          burst_pause_s=burst_pause_s)
+                          burst_pause_s=burst_pause_s, burst_size=burst_size,
+                          intra_gap_s=intra_gap_s)
 
     # backend configs: seeds = truth (what a well-configured admin would set)
     backends = [Backend(id=m.id, name=m.id, base_url=f"http://{m.id}.invalid/v1",
@@ -743,7 +747,9 @@ async def main_async(args):
                 t0 = time.time()
                 r = await run_one(pol, scenario, profile, args.requests, args.scale, seed, rep,
                                   wake_after=args.wake_after,
-                                  burst_pause_s=args.burst_pause_s)
+                                  burst_pause_s=args.burst_pause_s,
+                                  burst_size=args.burst_size,
+                                  intra_gap_s=args.intra_gap_s)
                 done += 1
                 err = f" ERRORS={r.errors}" if r.errors else ""
                 print(f"[{done}/{total}] {scenario}/{profile} {pol} rep{rep}: "
@@ -784,6 +790,11 @@ def main():
                     help="fixed sim-second pause between burst groups, or "
                          "between sequential jobs; 0 = derive from TARGET_LOAD "
                          "(dense bursts) / no gap (sequential)")
+    ap.add_argument("--burst-size", type=int, default=4,
+                    help="requests per burst group (burst profile)")
+    ap.add_argument("--intra-gap-s", type=float, default=0.0,
+                    help="sim-second spacing between requests inside a burst "
+                         "group (0 = simultaneous)")
     ap.add_argument("--out", default=os.path.join(_ROOT, "verify", "bench_router.md"))
     ap.add_argument("--json-out", default=os.path.join(_ROOT, "verify", "bench_router.json"))
     ap.add_argument("--quick", action="store_true",
