@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
-## [Unreleased]
+## 0.8.8 — 2026-12-30
 
 - **Added: background-wake a faster cold box.** The sequential cold-load
   lock-in is fixed: when a box much faster than the one being dispatched
