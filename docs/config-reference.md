@@ -104,5 +104,8 @@ Start from it - see [quickstart.md](quickstart.md).
 ## Next steps
 
 - Which knobs matter for routing: [concepts.md](concepts.md)
-- Live-editable subset from the dashboard: [dashboard.md](dashboard.md#settings-tab)
+- Live-editable subset from the dashboard: [dashboard.md](dashboard.md#settings-tab) -
+  every settings key except the denylist (`api_keys`, `admin_password_hash`:
+  dedicated admin endpoints) is editable through `PATCH /admin/api/settings`
+  and the dashboard panels; unknown keys are refused
 - Fleet management: [backends.md](backends.md)

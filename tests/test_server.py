@@ -527,7 +527,7 @@ async def test_admin_login_and_csrf(fake_launcher, waypoint_launcher, tmp_path):
         assert r.status_code == 200
         on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
         assert on_disk["settings"]["best_order"] == ["a"]
-        # tooltip prefs (0.8.2) ride the same whitelist door
+        # tooltip prefs (0.8.2) ride the same settings door
         r = await c.patch("/admin/api/settings",
                           json={"tooltips_enabled": False,
                                 "tooltip_duration_s": 5},
@@ -1106,6 +1106,144 @@ async def test_settings_patch_normalizes_shadow_strategies(
         on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
         assert on_disk["settings"]["shadow_strategies"] == \
             ["fixed_priority", "round_robin"]
+
+
+async def test_settings_patch_accepts_any_non_deny_key(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """The settings door used to be a five-key whitelist; the dashboard's
+    Advanced panel edits every Settings key except the denylist. Two
+    promises ride together: a key that used to be silently dropped now
+    applies AND persists, and a knob copied into a component at
+    construction (probe pace, queue bounds, request timeout) takes effect
+    through its reconfigure()/attribute path - a bare setattr would not."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])          # probe_interval_s=0.3
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        h = {"X-CSRF-Token": csrf}
+        # component knob, numeric-string coercion at the same door
+        r = await c.patch("/admin/api/settings",
+                          json={"probe_interval_s": "1.5"}, headers=h)
+        assert r.status_code == 200
+        assert appobj.config.settings.probe_interval_s == 1.5
+        assert appobj.prober.interval == 1.5        # effective, not just stored
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["probe_interval_s"] == 1.5
+        # router + proxy knobs through the same refresh path
+        r = await c.patch("/admin/api/settings",
+                          json={"queue_deadline_margin": 2.0,
+                                "request_timeout_s": 30}, headers=h)
+        assert r.status_code == 200
+        assert appobj.router.queue_deadline_margin == 2.0
+        assert appobj.proxy.client.timeout.read == 30.0
+        # a startup-bound key: saved, and the event says restart
+        r = await c.patch("/admin/api/settings",
+                          json={"listen_port": 4011}, headers=h)
+        assert r.status_code == 200
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["listen_port"] == 4011
+        texts = [e["text"] for e in appobj.events.recent(100)]
+        assert any("listen_port" in t and "restart to rebind" in t
+                   for t in texts)
+
+
+async def test_settings_patch_rejects_unknown_and_deny_keys(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """The whitelist is gone, but the door is not: an unknown key is a
+    typo that must never pass silently, and the denylist (api_keys,
+    admin_password_hash) keeps its dedicated endpoints. All-or-nothing
+    still holds across the whole widened body."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])          # probe_interval_s=0.3
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        h = {"X-CSRF-Token": csrf}
+        # unknown key next to a valid one: 400, and the valid key did NOT
+        # apply (memory and file keep the old value)
+        r = await c.patch("/admin/api/settings",
+                          json={"probe_interval_s": 2.0, "nope": 1},
+                          headers=h)
+        assert r.status_code == 400
+        assert "unknown setting: nope" in r.json()["error"]
+        assert appobj.config.settings.probe_interval_s == 0.3
+        # denylist: refused here, pointed at the dedicated flow
+        r = await c.patch("/admin/api/settings",
+                          json={"api_keys": ["x"]}, headers=h)
+        assert r.status_code == 400
+        assert "own endpoint" in r.json()["error"]
+        r = await c.patch("/admin/api/settings",
+                          json={"admin_password_hash": "x"}, headers=h)
+        assert r.status_code == 400
+        assert "own endpoint" in r.json()["error"]
+        # bad type named at the door, nothing applied
+        r = await c.patch("/admin/api/settings",
+                          json={"listen_port": "abc"}, headers=h)
+        assert r.status_code == 400
+        assert "listen_port" in r.json()["error"]
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["listen_port"] == 4010
+        # the stored keys survived the refused attempts untouched
+        assert appobj.config.settings.api_keys == [API_KEY]
+        assert appobj.config.settings.admin_password_hash
+
+
+async def test_settings_schema_route(fake_launcher, waypoint_launcher,
+                                     tmp_path):
+    """The Advanced panel's metadata rides an admin-gated route: the
+    auto-treatment fields with control types, never the rich keys (they
+    have hand-built controls) and never the denylist. Gated exactly like
+    the rest of the admin API."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        r = await c.get("/admin/api/settings/schema")
+        assert r.status_code == 200
+        schema = r.json()["schema"]
+        keys = [f["key"] for sec in schema for f in sec["fields"]]
+        assert "probe_interval_s" in keys and "listen_port" in keys
+        assert "default_model" not in keys       # rich: hand-built control
+        assert "api_keys" not in keys            # deny: dedicated flow
+        assert "admin_password_hash" not in keys
+        # every schema field is editable through the settings door
+        from wp.config import SETTINGS_DENY
+        from dataclasses import fields as dc_fields
+        editable = {f.name for f in dc_fields(Settings)} - SETTINGS_DENY
+        assert set(keys) <= editable
+        # restart flags land on exactly the startup-bound listener keys
+        restarts = {f["key"] for sec in schema for f in sec["fields"]
+                    if f["restart"]}
+        assert restarts == {"listen_host", "listen_port"}
+
+
+async def test_settings_schema_route_gated_when_login_required(
+        fake_launcher, waypoint_launcher, tmp_path):
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)], login_required=True)
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        r = await c.get("/admin/api/settings/schema")
+        assert r.status_code == 401
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        assert r.status_code == 200
+        r = await c.get("/admin/api/settings/schema")
+        assert r.status_code == 200
 
 
 # ---------- robustness against admin actions mid-request (hunter finding B) ----------

@@ -38,8 +38,9 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__
 from .backends import BackendState, Prober
-from .config import (AUTO_FIELDS, Backend, Config, Settings,
-                     _coerce_field, normalize_shadow_strategies)
+from .config import (AUTO_FIELDS, Backend, Config, SETTINGS_DENY, Settings,
+                     _coerce_field, normalize_shadow_strategies,
+                     settings_ui_schema)
 from .discovery import Detected, Discoverer
 from .engines import PROFILES as ENGINE_PROFILES, family_from_service
 from .events import EventLog
@@ -514,23 +515,7 @@ class App:
 
         # component knobs: refresh every one - cheap and idempotent, and a
         # settings diff may have changed any of them
-        self.prober.reconfigure(interval=s.probe_interval_s,
-                                timeout=s.probe_timeout_s,
-                                strikes=s.probe_fail_strikes,
-                                idle_interval=s.probe_idle_interval_s)
-        await self.discoverer.reconfigure(interval=s.discover_interval_s,
-                                          timeout=s.probe_timeout_s)
-        await self.thermal.reconfigure(interval=s.thermal_interval_s)
-        await self.occupancy.reconfigure(interval=s.occupancy_interval_s)
-        r = self.router
-        r.max_queue_wait = s.queue_max_wait_s
-        r.queue_deadline_margin = s.queue_deadline_margin
-        r.queue_ceiling_s = s.queue_ceiling_s
-        r.stall_limit_s = s.queue_stall_limit_s
-        r.divert_wait_s = s.divert_wait_s
-        r.divert_slop = s.divert_slop
-        self.proxy.client.timeout = httpx.Timeout(s.request_timeout_s,
-                                                  connect=5.0)
+        await self._apply_settings_knobs()
 
         # backends: the file is the source of truth. Kept ids swap their
         # Backend reference (runtime state - probe state, failures,
@@ -578,12 +563,38 @@ class App:
             parts.append(f"backend edited: {bid} ({', '.join(diff)})")
         if (s.listen_host, s.listen_port) != old_listen:
             parts.append("listen address changed - restart to rebind")
+        return "; ".join(parts)
+
+    async def _apply_settings_knobs(self) -> None:
+        """Refresh the knobs that components copied from Settings at
+        construction, and match the config watcher's cadence to the live
+        value. Cheap and idempotent: every path that mutates Settings -
+        the hot-reload diff above, the dashboard settings PATCH - runs
+        this once the values have landed, so a bare setattr can never
+        leave a component serving a stale knob."""
+        s = self.config.settings
+        self.prober.reconfigure(interval=s.probe_interval_s,
+                                timeout=s.probe_timeout_s,
+                                strikes=s.probe_fail_strikes,
+                                idle_interval=s.probe_idle_interval_s)
+        await self.discoverer.reconfigure(interval=s.discover_interval_s,
+                                          timeout=s.probe_timeout_s)
+        await self.thermal.reconfigure(interval=s.thermal_interval_s)
+        await self.occupancy.reconfigure(interval=s.occupancy_interval_s)
+        r = self.router
+        r.max_queue_wait = s.queue_max_wait_s
+        r.queue_deadline_margin = s.queue_deadline_margin
+        r.queue_ceiling_s = s.queue_ceiling_s
+        r.stall_limit_s = s.queue_stall_limit_s
+        r.divert_wait_s = s.divert_wait_s
+        r.divert_slop = s.divert_slop
+        self.proxy.client.timeout = httpx.Timeout(s.request_timeout_s,
+                                                  connect=5.0)
         # the watch knob itself may have changed: match the poller to it
         if s.config_watch_s > 0:
             self._start_config_watch()
         else:
             self._stop_config_watch()
-        return "; ".join(parts)
 
     def _announce(self, summary: str, prefix: str) -> str | None:
         """One log line + one event-ring row per applied change."""
@@ -1047,32 +1058,63 @@ class App:
                     f"({', '.join(sorted(changed_fields)) or 'no fields changed'})",
                     backend=bid)
             return JSONResponse({"ok": True})
+        if path == "settings/schema" and request.method == "GET":
+            # metadata for the dashboard's Advanced settings panel: the
+            # auto-treatment fields with their control types, derived from
+            # the SETTINGS_UI sets in wp/config.py - the same sets that
+            # gate the PATCH door below, so the panel can never offer a key
+            # the door rejects. Admin-gated like the rest of this API;
+            # carries no values - the panel reads current values from the
+            # /_view settings feed.
+            return JSONResponse({"schema": settings_ui_schema()})
         if path == "settings" and request.method == "PATCH":
             data = _as_obj(await request.json())
-            # same contract as the backend PATCH above: coerce EVERY value
-            # first, apply only if the whole body is valid. A 400 mid-loop
-            # would leave earlier keys mutated in memory while the saved file
-            # keeps the old ones - and the next unrelated save (password
-            # change, backend edit) would persist the half-applied body.
+            # contract: every Settings key EXCEPT the denylist (api_keys,
+            # admin_password_hash - they have dedicated endpoints below) is
+            # editable here; unknown keys are refused so a typo can never
+            # pass silently. Same all-or-nothing rule as the backend PATCH
+            # above: coerce EVERY value first, apply only if the whole body
+            # is valid. A 400 mid-loop would leave earlier keys mutated in
+            # memory while the saved file keeps the old ones - and the next
+            # unrelated save (password change, backend edit) would persist
+            # the half-applied body.
+            editable = {f.name for f in fields(Settings)} - SETTINGS_DENY
             staged: dict = {}
-            try:
-                for k, v in data.items():
-                    if k in ("best_order", "default_model", "shadow_strategies",
-                             "tooltips_enabled", "tooltip_duration_s"):
-                        staged[k] = _coerce_field(cfg.settings, k, v)
-            except ValueError as e:
-                return JSONResponse({"error": str(e)}, status_code=400)
+            errors: list[str] = []
+            for k, v in data.items():
+                if k not in editable:
+                    if k in SETTINGS_DENY:
+                        errors.append(f"{k}: has its own endpoint, "
+                                      "not this one")
+                    else:
+                        errors.append(f"unknown setting: {k}")
+                    continue
+                try:
+                    staged[k] = _coerce_field(cfg.settings, k, v)
+                except ValueError as e:
+                    errors.append(str(e))
+            if errors:
+                return JSONResponse({"error": "; ".join(errors)},
+                                    status_code=400)
             if "shadow_strategies" in staged:
                 # setattr bypasses Settings.__post_init__: normalize here
                 # so the dashboard form stores the canonical list too
                 staged["shadow_strategies"] = \
                     normalize_shadow_strategies(staged["shadow_strategies"])
+            old_listen = (cfg.settings.listen_host, cfg.settings.listen_port)
             for k, v in staged.items():
                 setattr(cfg.settings, k, v)
+            # knobs copied into components at construction (probe pace,
+            # queue bounds, request timeout, watch cadence) only take
+            # effect through their reconfigure()/attribute paths
+            await self._apply_settings_knobs()
             self._save_config()
-            self.events.add(
-                "config",
-                f"settings changed ({', '.join(sorted(staged)) or 'no fields'})")
+            note = (f"settings changed "
+                    f"({', '.join(sorted(staged)) or 'no fields'})")
+            if (cfg.settings.listen_host,
+                    cfg.settings.listen_port) != old_listen:
+                note += "; listen address changed - restart to rebind"
+            self.events.add("config", note)
             return JSONResponse({"ok": True})
         # ---- client keys: per-key write-only management (settings.api_keys) ----
         # Same contract as backend keys: the plaintext is never returned.

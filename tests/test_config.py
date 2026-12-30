@@ -11,8 +11,9 @@ from dataclasses import MISSING, fields
 import pytest
 
 from wp.config import (AUTO_FIELDS, BACKEND_DEFAULTS, Backend, Config,
-                       SHADOW_STRATEGIES, Settings,
-                       normalize_shadow_strategies)
+                        SETTINGS_DENY, SETTINGS_RICH, SETTINGS_READONLY,
+                        SETTINGS_UI, SHADOW_STRATEGIES, Settings,
+                        normalize_shadow_strategies, settings_ui_schema)
 
 
 def test_present_is_manual_absent_is_auto():
@@ -357,3 +358,63 @@ def test_tooltip_prefs_coerced_on_load():
         Settings(tooltips_enabled="maybe")
     with pytest.raises(ValueError):
         Settings(tooltip_duration_s="soon")
+
+
+# ---------- Settings panel treatments + schema (dashboard metadata) ----------
+
+def test_every_settings_field_has_exactly_one_treatment():
+    """The dashboard Settings panel and the settings PATCH door are both
+    derived from these sets. A field in none would ship invisible (or be
+    silently rejected); a field in two would be ambiguous - the sum must
+    equal the field count, which also proves disjointness."""
+    names = {f.name for f in fields(Settings)}
+    covered = (SETTINGS_RICH | SETTINGS_READONLY | SETTINGS_DENY
+               | set(SETTINGS_UI))
+    assert covered == names
+    assert (len(SETTINGS_RICH) + len(SETTINGS_READONLY) + len(SETTINGS_DENY)
+            + len(SETTINGS_UI)) == len(names)
+    # the denylist is exactly the fields with dedicated admin flows
+    assert SETTINGS_DENY == {"api_keys", "admin_password_hash"}
+
+
+def test_settings_ui_schema_shape_and_order():
+    """The schema the Advanced panel renders: every field carries label,
+    tip, a control type and the restart flag; section and field order
+    survive from SETTINGS_UI."""
+    schema = settings_ui_schema()
+    assert schema
+    seen_sections = [sec["section"] for sec in schema]
+    assert seen_sections == list(dict.fromkeys(
+        m["section"] for m in SETTINGS_UI.values()))
+    seen = []
+    for sec in schema:
+        for f in sec["fields"]:
+            seen.append(f["key"])
+            assert f["label"] and f["tip"]
+            assert f["type"] in {"bool", "int", "float", "str", "list",
+                                 "object"}
+            assert isinstance(f["restart"], bool)
+    assert seen == list(SETTINGS_UI)
+
+
+def test_settings_ui_types_match_dataclass_defaults():
+    """The control type is inferred from the field default - a drift
+    between the two would render a number box for a string key."""
+    types = {bool: "bool", int: "int", float: "float", str: "str",
+             list: "list", dict: "object"}
+    by_name = {f.name: f for f in fields(Settings)}
+    for sec in settings_ui_schema():
+        for f in sec["fields"]:
+            fld = by_name[f["key"]]
+            default = (fld.default if fld.default is not MISSING
+                       else fld.default_factory())
+            assert f["type"] == types[type(default)], f["key"]
+
+
+def test_settings_ui_labels_and_tips_ascii():
+    """Repo rule: ASCII-only source. The schema rides JSON responses and
+    the dashboard's esc() path; keep it boring."""
+    for meta in SETTINGS_UI.values():
+        for value in meta.values():
+            if isinstance(value, str):
+                value.encode("ascii")
