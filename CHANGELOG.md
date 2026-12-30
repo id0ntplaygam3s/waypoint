@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
-## [Unreleased]
+## 0.8.7 — 2026-12-30
 
 - **Added: per-key client-key management.** `settings.api_keys` can now be
   added to and removed from one key at a time, without replacing the whole
