@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.9 — 2026-12-30
+
+- **Added: Advanced settings panel.** The dashboard Settings tab now
+  carries every settings key that is not a secret as a typed control -
+  checkbox, number box, text, comma-separated list or JSON box - grouped
+  the way `config.json` is (Listener & access, Probing & discovery,
+  Queue & routing, Hot reload). Each field has a tooltip; the listen
+  socket keys carry a restart chip. Values are type-checked in the
+  browser before Save and again at the door: the settings PATCH now
+  accepts every non-denylisted key, coerces types, normalizes shadow
+  strategies and refuses the whole body on any bad key - nothing
+  half-applies. `api_keys` and `admin_password_hash` keep their
+  dedicated flows. The panel renders from an admin-only
+  `GET /admin/api/settings/schema` derived from the same treatment sets
+  that gate the save, so it can never offer a key the endpoint rejects.
+
 ## 0.8.8 — 2026-12-30
 
 - **Added: background-wake a faster cold box.** The sequential cold-load
