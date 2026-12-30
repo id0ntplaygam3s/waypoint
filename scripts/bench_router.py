@@ -445,8 +445,11 @@ class RunResult:
     loaded_time_s: float = 0.0      # total time engines spent loaded (real eq.)
     errors: int = 0
     error_kinds: list = field(default_factory=list)
-    per_job: list = field(default_factory=list)   # index-aligned (done_s, wait_s);
-                                                  # None where the job was rejected
+    per_job: list = field(default_factory=list)   # index-aligned (done_s, wait_s, bid,
+                                                  # cold_load_s); None where rejected/errored
+                                                  # cold_load_s = sim-seconds of cold load
+                                                  # this job paid (0 = engine was warm)
+    wake_events: list = field(default_factory=list)  # [sim_s, bid, paid_load] for waker fires
 
 
 async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float,
@@ -507,13 +510,16 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
 
     fleet = SimFleet(specs, scale, seed + 777,
                      on_state=on_state if router_policies else None)
+    t0_ref = [0.0]   # set when the run starts; stamps wake events in sim seconds
     if wake_after > 0 and router is not None:
         async def virtual_waker(bid: str, model: str) -> bool:
             """Stand-in for the proxy's one-token wake: pay the cold load in
             sim time, announce warm, start the idle timer."""
             eng = fleet.engines[bid]
+            t_rel = (time.time() - t0_ref[0]) * scale
             if eng.loaded:
-                return True                      # already warm: nothing to pay
+                wake_events.append([t_rel, bid, False])   # already warm: nothing paid
+                return True
             eng.loads += 1
             eng.load_started = time.time()
             await asyncio.sleep(spec_map[bid].cold_load_s / scale
@@ -521,6 +527,7 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
             eng.loaded = True
             eng.last_done = time.time()
             fleet._notify(bid, State.ONLINE_LOADED)
+            wake_events.append([t_rel, bid, True])
             return True
         router.waker = virtual_waker
     if policy == "oracle":
@@ -541,7 +548,8 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
     def pick_least_conn():
         return min(specs, key=lambda m: (fleet.engines[m.id].busy, -m.decode_tps, m.id)).id
 
-    results: list = [None] * len(traffic)   # (done_s, wait_s) real-equivalents, by job index
+    results: list = [None] * len(traffic)   # (done_s, wait_s, bid, cold_s) real-equivalents
+    wake_events: list = []                  # filled by virtual_waker (if installed)
     errors: list[str] = []
 
     async def arrival(inp: int, out: int, offset_s: int, idx: int):
@@ -583,9 +591,11 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
             errors.append(f"{type(e).__name__}: {e}")
             return
         t_done = time.time()
-        results[idx] = ((t_done - t_arr) * scale, (t_disp - t_arr) * scale)
+        results[idx] = ((t_done - t_arr) * scale, (t_disp - t_arr) * scale,
+                        bid, res.cold_s * scale if res is not None else 0.0)
 
     t0 = time.time()
+    t0_ref[0] = t0
     tasks = []
     if profile == "sequential":
         prev = 0.0
@@ -607,8 +617,8 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
     # per_job stays index-aligned (None = rejected/errored) so regret can pair
     # the SAME job across policies; means/p95s are over completed jobs only.
     completed = [r for r in results if r is not None]
-    dones = sorted(d for d, _ in completed)
-    waits = sorted(w for _, w in completed)
+    dones = sorted(r[0] for r in completed)
+    waits = sorted(r[1] for r in completed)
 
     def pct(sorted_list, p):
         if not sorted_list:
@@ -626,7 +636,7 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
                      max_wait_s=waits[-1] if waits else 0.0,
                      wall_s=wall,
                      errors=len(errors), error_kinds=errors,
-                     per_job=results)
+                     per_job=results, wake_events=wake_events)
 
 
 def fleet_engines_tasks(fleet: SimFleet):
@@ -752,7 +762,8 @@ async def main_async(args):
         raw = [{"policy": r.policy, "scenario": r.scenario, "profile": r.profile,
                 "repeat": r.repeat, **{k: getattr(r, k) for k in
                 ("n", "mean_done_s", "p95_done_s", "mean_wait_s", "p95_wait_s",
-                 "max_wait_s", "wall_s", "loads", "loaded_time_s", "errors", "error_kinds")}} for r in all_runs]
+                 "max_wait_s", "wall_s", "loads", "loaded_time_s", "errors",
+                 "error_kinds", "per_job", "wake_events")}} for r in all_runs]
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump(raw, f, indent=1)
         print(f"wrote {args.json_out}")
