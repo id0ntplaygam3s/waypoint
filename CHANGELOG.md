@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.10 — 2026-12-30
+
+- **Changed: Advanced settings panel redesigned.** One card per section
+  with a responsive field grid (collapses to a single column on narrow
+  screens); every control carries its tooltip and a default line under
+  it. A field you changed shows a per-field revert arrow, and the action
+  bar counts the changes and offers **Discard all** and **Reset to
+  defaults** - the reset dialog lists each field's current value next to
+  its default and only fills the form; nothing is written until Save.
+  The settings schema route now carries each field's dataclass default
+  (factory metadata, never a live value) as the single source of truth
+  for the default line, the revert baseline and the reset dialog.
+  Saving the panel or the config.json editor refreshes the other on the
+  next tick, and a panel with unsaved edits is never clobbered - both
+  directions are now pinned by a server-side test.
+
 ## 0.8.9 — 2026-12-30
 
 - **Added: Advanced settings panel.** The dashboard Settings tab now
