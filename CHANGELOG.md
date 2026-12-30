@@ -3,6 +3,29 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## [Unreleased]
+
+- **Added: per-key client-key management.** `settings.api_keys` can now be
+  added to and removed from one key at a time, without replacing the whole
+  list or editing `config.json` by hand. New admin endpoints:
+  `GET /admin/api/client-keys` (fingerprints only),
+  `POST /admin/api/client-keys` (`{"keys": [...]}`; trimmed, de-duped,
+  all-or-nothing validation) and
+  `DELETE /admin/api/client-keys/{fingerprint}` (404 on unknown, 400 on
+  malformed). A key's identity is its fingerprint - the first 8 hex
+  characters of its SHA-256 - so removal is stable against list-position
+  shifts (a stale page or second tab cannot delete the wrong key by
+  index). The surface is write-only: no response, event or read door ever
+  carries key plaintext. Every mutation goes through the atomic save path,
+  so changes apply to the running gateway at once (the `/v1` auth door
+  reads the live list) and persist to `config.json`. Tradeoff: an
+  admin-read caller learns sha256 prefixes and could offline-crack a weak
+  key - keep client keys long and random. The dashboard Settings tab gains
+  a Client keys panel (write-only add field, fingerprint list with remove
+  buttons, fail-closed empty state); the config editor keeps its
+  `***REDACTED***` placeholder contract unchanged and now points at the
+  panel.
+
 ## 0.8.6 — 2026-12-29
 
 - **Added: key/URL tie rule.** A stored engine key never rides an edit to

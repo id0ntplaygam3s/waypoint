@@ -23,7 +23,7 @@ few overrides.
 | --- | --- | --- | --- |
 | `listen_host` | string | `"0.0.0.0"` | Bind address inside the container |
 | `listen_port` | int | `4010` | Port inside the container (map with `WP_PORT`) |
-| `api_keys` | list | `[]` | Client keys accepted on `/v1/*` |
+| `api_keys` | list | `[]` | Client keys accepted on `/v1/*`. Manage per key with the admin API (`/admin/api/client-keys`) or the dashboard Client keys panel - keys are never returned in plaintext; see [api.md](api.md) |
 | `default_model` | string | `""` | What `auto`/`fast`/`best` resolve to |
 | `admin_password_hash` | string | `""` | pbkdf2 hash for dashboard login (see [dashboard.md](dashboard.md#admin-login)) |
 | `login_required` | bool | `false` | Require the admin password for dashboard edits |

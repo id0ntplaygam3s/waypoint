@@ -105,7 +105,7 @@ volume.
 
 ## Settings tab
 
-The tab is split into three panels:
+The tab is split into four panels:
 
 - **Live settings** - editable now, applied as soon as you Save:
   `default_model`, `best_order`, `shadow_strategies` and the dashboard
@@ -120,6 +120,14 @@ The tab is split into three panels:
 - **Config settings** - read-only summary: listen port, client keys, admin
   login, queue deadline, stickiness TTL, probe pace, request timeout and
   the watch cadence below.
+- **Client keys** - the API keys clients present on `/v1/*`, managed per
+  key and write-only: type a key and press Add (or Enter) to store it, and
+  remove one with its × button. The list carries fingerprints (first 8 hex
+  chars of each key's SHA-256), never key material - the server does not
+  return a stored key, so none can be viewed or copied back here. Additions
+  and removals apply at once and are saved to `config.json` - no Save
+  button, no restart. An empty list is fail-closed: `/v1/*` rejects every
+  request until a key is added.
 - **config.json editor** - the raw file, behind the same admin gate as the
   rest of the tab. Edit it directly: Save parses the JSON first (a syntax
   error names the line and column), writes the file and applies it to the
@@ -128,8 +136,9 @@ The tab is split into three panels:
   until you Save. Out-of-band edits (scp, `docker cp`, another tab) appear
   here whenever the box is not dirty. API keys show redacted
   (`***REDACTED***`): saving restores the stored keys, and a placeholder
-  that matches no saved backend rejects the save - type the key or edit
-  `config.json` on disk instead. The tie rule applies here too: a keyed
+  that matches no saved backend rejects the save - type the key, use the
+  Client keys panel above, or edit `config.json` on disk instead. The tie
+  rule applies here too: a keyed
   backend whose URL changed in the editor is refused until you retype its
   key or (signed in) confirm the listed moves.
 

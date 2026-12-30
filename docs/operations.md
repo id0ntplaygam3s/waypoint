@@ -75,7 +75,11 @@ Keep the gateway on a private network when `login_required` is false
 the key/URL tie rule (see [api.md](api.md#keyurl-tie-rule-086)) closes the
 casual exfiltration paths - a stored key no longer rides a backend edit to
 a different URL, the config editor shows keys redacted, and test
-connection withholds the stored key on a changed URL. What remains open:
+connection withholds the stored key on a changed URL. Client API keys
+themselves are managed per key through a write-only surface
+(`/admin/api/client-keys`, the dashboard Client keys panel): the list is
+enumerable by fingerprint, but no stored key ever rides a response, so a
+read-only admin caller cannot copy key material out. What remains open:
 an attacker who can edit can still ADD a backend pointing at a server they
 control and name any `api_key_env` - if the gateway's environment holds
 that variable, the key is sent there on the next probe. Naming an env var
