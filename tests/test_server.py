@@ -1227,6 +1227,11 @@ async def test_settings_schema_route(fake_launcher, waypoint_launcher,
         restarts = {f["key"] for sec in schema for f in sec["fields"]
                     if f["restart"]}
         assert restarts == {"listen_host", "listen_port"}
+        # the route carries each field's dataclass default (the panel's
+        # reset-to-defaults source of truth), never a live value
+        defaults = {f["key"]: f["default"] for sec in schema for f in sec["fields"]}
+        assert defaults["listen_port"] == 4010
+        assert defaults["probe_interval_s"] == 0.5   # dataclass, not cfg's 0.3
 
 
 async def test_settings_schema_route_gated_when_login_required(
@@ -1244,6 +1249,54 @@ async def test_settings_schema_route_gated_when_login_required(
         assert r.status_code == 200
         r = await c.get("/admin/api/settings/schema")
         assert r.status_code == 200
+
+
+async def test_settings_and_config_editor_stay_in_sync(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """Both dashboard doors write the same config file but read back
+    through different feeds: the editor box renders /admin/api/config
+    (raw text), the Advanced panel refills from the /_view settings
+    feed. Each save must be visible on the other side's feed, or one
+    panel shows stale values until a manual refresh:
+      PATCH /admin/api/settings -> new text on /admin/api/config
+      POST  /admin/api/config   -> new values in /_view settings
+    (The dashboard's own wiring - tick() re-fetching both after either
+    save, dirty-box guards - is DOM behaviour verified in the browser;
+    this pins the server-side contract underneath it.)"""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])          # probe_interval_s=0.3
+    cfg_path = str(tmp_path / "config.json")
+    cfg.save(cfg_path)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), cfg_path)
+
+    async with _client(base) as c:
+        r = await c.post("/admin/login", json={"password": ADMIN_PW})
+        csrf = r.json()["csrf"]
+        h = {"X-CSRF-Token": csrf}
+
+        # --- Advanced panel save -> editor's raw-text feed + panel feed
+        r = await c.patch("/admin/api/settings",
+                          json={"stickiness_ttl_s": 1234.0}, headers=h)
+        assert r.status_code == 200
+        r = await c.get("/admin/api/config")
+        text = json.loads(r.json()["config"])
+        assert text["settings"]["stickiness_ttl_s"] == 1234.0
+        r = await c.get("/_view")
+        assert r.json()["settings"]["stickiness_ttl_s"] == 1234.0
+
+        # --- editor save -> panel's feed (and the file on disk)
+        text["settings"]["probe_interval_s"] = 2.5
+        r = await c.post("/admin/api/config",
+                         json={"config": json.dumps(text, indent=2)},
+                         headers=h)
+        assert r.status_code == 200 and r.json()["ok"] is True
+        r = await c.get("/_view")
+        assert r.json()["settings"]["probe_interval_s"] == 2.5
+        r = await c.get("/admin/api/config")
+        again = json.loads(r.json()["config"])
+        assert again["settings"]["probe_interval_s"] == 2.5
+        on_disk = json.loads(open(cfg_path, encoding="utf-8").read())
+        assert on_disk["settings"]["probe_interval_s"] == 2.5
 
 
 # ---------- robustness against admin actions mid-request (hunter finding B) ----------

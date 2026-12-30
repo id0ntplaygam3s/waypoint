@@ -379,8 +379,8 @@ def test_every_settings_field_has_exactly_one_treatment():
 
 def test_settings_ui_schema_shape_and_order():
     """The schema the Advanced panel renders: every field carries label,
-    tip, a control type and the restart flag; section and field order
-    survive from SETTINGS_UI."""
+    tip, a control type, the dataclass default and the restart flag;
+    section and field order survive from SETTINGS_UI."""
     schema = settings_ui_schema()
     assert schema
     seen_sections = [sec["section"] for sec in schema]
@@ -394,12 +394,15 @@ def test_settings_ui_schema_shape_and_order():
             assert f["type"] in {"bool", "int", "float", "str", "list",
                                  "object"}
             assert isinstance(f["restart"], bool)
+            assert "default" in f          # reset-to-defaults anchor
     assert seen == list(SETTINGS_UI)
 
 
 def test_settings_ui_types_match_dataclass_defaults():
     """The control type is inferred from the field default - a drift
-    between the two would render a number box for a string key."""
+    between the two would render a number box for a string key. The
+    default rides along in the schema too (reset-to-defaults source of
+    truth) and must be the dataclass default, not a copy."""
     types = {bool: "bool", int: "int", float: "float", str: "str",
              list: "list", dict: "object"}
     by_name = {f.name: f for f in fields(Settings)}
@@ -409,6 +412,7 @@ def test_settings_ui_types_match_dataclass_defaults():
             default = (fld.default if fld.default is not MISSING
                        else fld.default_factory())
             assert f["type"] == types[type(default)], f["key"]
+            assert f["default"] == default, f["key"]
 
 
 def test_settings_ui_labels_and_tips_ascii():
