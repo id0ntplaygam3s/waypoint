@@ -77,14 +77,16 @@ curl -s -H 'Authorization: Bearer YOUR_CLIENT_KEY' -H 'Content-Type: application
 The dashboard lives at `http://localhost:4010/`. Full guide:
 [docs/quickstart.md](docs/quickstart.md).
 
-> **Security**: the admin API lets its caller point Waypoint at any URL -
-> and the gateway dials your configured engine keys to whatever URL a
-> backend names. **Anyone who can reach the dashboard can obtain your
-> engine keys.** The default mode has no login at all: keep the gateway on
-> a private network, and set `WP_LOGIN_REQUIRED=true` (behind a TLS
-> reverse proxy) before exposing it anywhere else. Cross-site pages are
-> blocked from driving the admin API, but that does not help against
-> someone who simply opens the page. Details:
+> **Security**: the admin API lets its caller point Waypoint at any URL.
+> Since 0.8.6 the key/URL tie rule and the editor's key redaction close
+> the casual paths to your engine keys - but **anyone who can reach the
+> dashboard can still manipulate the fleet**, e.g. by adding a backend
+> that makes the gateway send an env-var key to a server they control.
+> The default mode has no login at all: keep the gateway on a private
+> network, and set `WP_LOGIN_REQUIRED=true` (behind a TLS reverse proxy)
+> before exposing it anywhere else. Cross-site pages are blocked from
+> driving the admin API, but that does not help against someone who
+> simply opens the page. Details:
 > [docs/operations.md](docs/operations.md#exposure-and-login).
 
 ## Documentation
@@ -114,7 +116,7 @@ The dashboard lives at `http://localhost:4010/`. Full guide:
 
 ```bash
 pip install -r requirements.txt pytest pytest-asyncio
-python -m pytest -q        # ~420 tests, no real backends needed
+python -m pytest -q        # ~430 tests, no real backends needed
 ```
 
 House rules and the contribution flow: [CONTRIBUTING.md](CONTRIBUTING.md).

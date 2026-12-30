@@ -7,7 +7,7 @@ code without breaking the rules of the house.
 
 One process, one container: a Starlette app served by uvicorn, built in
 `server.py`. No workers, no sidecars, no external database - learned state
-is a SQLite file on the mounted volume. The whole package is ~7.0k lines of
+is a SQLite file on the mounted volume. The whole package is ~7.2k lines of
 Python 3.12 on top of three pinned dependencies (starlette, uvicorn,
 httpx). Keeping it dependency-light is a project rule, not a preference.
 
@@ -61,7 +61,7 @@ SQLite. Nothing else is scheduled.
 python -m pytest -q
 ```
 
-The suite (~420 tests) runs against `tests/fake_backend.py`, a fake
+The suite (~430 tests) runs against `tests/fake_backend.py`, a fake
 OpenAI-compatible engine over real local HTTP, so streaming, SSE, queues,
 failover and failure paths are exercised end to end without GPU boxes.
 Keep it green; add a regression test with every bug fix.
