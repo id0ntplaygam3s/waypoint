@@ -565,9 +565,18 @@
         </div>
       </div>
       <div class="spanel" style="margin-top:14px">
+        <h3 data-tip="Client keys presented by clients on /v1/*. Write-only: the server never returns a stored key, so none can be viewed or copied back here.">Client keys</h3>
+        <div class="why" style="margin:6px 0 8px">API keys clients present to use the router. Each key is identified by a fingerprint — the first 8 hex chars of its SHA-256 — so it can be removed without ever being shown. Additions and removals apply at once and are saved to config.json — no restart, no Save button.</div>
+        <div class="row">
+          <input id="ck-new" class="mono" type="password" style="flex:1" placeholder="new client key" autocomplete="new-password" data-tip="Type the key to store. It is sent once and never shown again — the list below carries fingerprints only.">
+          <button class="accent" id="ck-add" data-tip="Store the key and apply it immediately.">Add key</button>
+        </div>
+        <div class="orderlist" id="ck-list" style="margin-top:10px"></div>
+      </div>
+      <div class="spanel" style="margin-top:14px">
         <h3 data-tip="The raw config file - the source of truth every form on this tab edits through.">config.json</h3>
         <span class="dirtybadge" id="cfg-dirtybadge">● Unsaved changes</span>
-        <div class="why" style="margin:6px 0 8px">Edit the file directly. Save parses the JSON first, writes config.json and applies it to the running gateway - no restart. Out-of-band edits (scp, docker cp, another tab) show up here too. API keys are shown redacted: saving restores the stored keys, and a redacted placeholder that matches no saved backend rejects the save (type the key, or edit config.json on disk).</div>
+        <div class="why" style="margin:6px 0 8px">Edit the file directly. Save parses the JSON first, writes config.json and applies it to the running gateway - no restart. Out-of-band edits (scp, docker cp, another tab) show up here too. API keys are shown redacted: saving restores the stored keys, and a redacted placeholder that matches no saved backend rejects the save (type the key, or edit config.json on disk). Client keys have a dedicated panel above - add and remove them per key without touching this file.</div>
         <textarea id="cfg-text" class="mono" spellcheck="false" rows="16" wrap="off"
           style="width:100%;resize:vertical" placeholder="config.json not loaded yet"
           aria-label="config.json raw text"></textarea>
@@ -614,6 +623,7 @@ const SHADOW_TIPS = {
 let view = null;            // /_view payload (logged-out feed)
 let viewAdmin = null;       // /admin/api/dashboard slice (signed in, or open mode)
 let cfgSlice = null;        // /admin/api/config raw text (same gate as the slice)
+let clientKeys = null;      // /admin/api/client-keys fingerprints (same gate)
 let status = null;          // /_status payload
 let signedIn = false;
 let csrf = "";
@@ -771,6 +781,13 @@ async function loadAdminSlice() {
   // the raw config text rides the same gate (0.8.0 editor)
   cfgSlice = viewAdmin
     ? await fetchJSON("/admin/api/config").catch(() => null)
+    : null;
+  // client-key fingerprints ride the same gate (write-only management);
+  // unwrap the {keys: [...]} envelope here so renderers see a plain list
+  clientKeys = viewAdmin
+    ? await fetchJSON("/admin/api/client-keys")
+        .then(d => (Array.isArray(d.keys) ? d.keys : null))
+        .catch(() => null)
     : null;
 }
 
@@ -2250,6 +2267,9 @@ function renderSettings(keepScroll) {
   cfgSyncFromDisk();      // independent of the form below: runs even when
   cfgRenderStatus();      // the form has unsaved edits
   if (!view || !view.settings) return;
+  // the client-keys panel applies immediately (no Save): it renders even
+  // while the settings form below has unsaved edits
+  renderClientKeys();
   const s = view.settings;
   // never clobber unsaved edits
   if (settingsDirty) { renderStartup(); return; }
@@ -2326,12 +2346,62 @@ function renderBestOrder(order) {
   };
 }
 
+// client keys (write-only): the list carries SHA-256 fingerprints, never
+// key material. Rows mirror the best-order list; x removes by fingerprint.
+function renderClientKeys() {
+  const list = $("ck-list");
+  if (clientKeys === null) {
+    // gated or fetch failed: say so rather than pretending "none stored"
+    if (list.dataset.sig !== "!") {
+      list.dataset.sig = "!";
+      list.innerHTML = '<div class="hint" style="padding:4px 0">(fingerprints not loaded - sign in or check the gateway)</div>';
+    }
+    return;
+  }
+  const sig = clientKeys.join(",");
+  if (list.dataset.sig === sig) return;
+  list.dataset.sig = sig;
+  list.innerHTML = clientKeys.length ? clientKeys.map(fp =>
+    `<div class="orderrow" data-fp="${esc(fp)}">
+       <b>${esc(fp)}</b>
+       <button data-rm aria-label="remove key" data-tip="Remove this client key. Clients presenting it get 401 from the next request on.">×</button>
+     </div>`).join("")
+    : '<div class="hint" style="padding:4px 0">(none stored — /v1/* rejects every request until a key is added)</div>';
+}
+
+async function addClientKey() {
+  const input = $("ck-new");
+  const key = input.value;
+  if (!key.trim()) { toast("type a key first", true); return; }
+  try {
+    const res = await adminApi("/admin/api/client-keys", "POST", { keys: [key] });
+    input.value = "";
+    toast(res.added ? "client key added" : "key already stored");
+    await tick();
+  } catch (e) { toast(e.message, true); }
+}
+
+$("ck-add").addEventListener("click", addClientKey);
+$("ck-new").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); addClientKey(); }
+});
+$("ck-list").addEventListener("click", async e => {
+  const btn = e.target.closest("button[data-rm]");
+  if (!btn) return;
+  const fp = btn.closest(".orderrow").dataset.fp;
+  try {
+    await adminApi("/admin/api/client-keys/" + fp, "DELETE");
+    toast("client key removed");
+    await tick();
+  } catch (e2) { toast(e2.message, true); }
+});
+
 function renderStartup() {
   const s = view.settings || {};
   const rows = [
     ["Listen port", s.listen_port ?? "—", "Port Waypoint listens on (WP_PORT). The one startup-bound setting: a change applies to the config, but the socket only rebinds on restart."],
     ["Config watch", s.config_watch_s ? fmtS(s.config_watch_s) : "off (restart to apply)", "How often the running gateway re-reads config.json and applies what changed — settings, backends, knobs. Any edit path works."],
-    ["Client keys", (s.api_keys && s.api_keys.length) ? "hidden" : "none", "API keys clients present to use the router. Values are never shown; manage them in config."],
+    ["Client keys", (s.api_keys && s.api_keys.length) ? "hidden" : "none", "API keys clients present to use the router. Values are never shown - add and remove them per key in the Client keys panel above."],
     ["Admin password", s.admin_password_hash === "(set)" ? "set" : "unset", "Password for dashboard admin sign-in — set in config, not here."],
     ["Admin login", s.login_required ? "required" : "not required (open)", "Whether signing in is required to reach the admin sections."],
     ["Queue deadline", fmtS(s.queue_max_wait_s), "Floor of the adaptive queue deadline — waiters past it (or past the stall limit) are shed with a retryable 429."],

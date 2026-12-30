@@ -17,6 +17,7 @@ an application/json content type when a body is present.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -128,6 +129,18 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
 # save that still carries it restores the stored value (backend keys by id,
 # client keys as a whole list). The placeholder never reaches the file.
 KEY_PLACEHOLDER = "***REDACTED***"
+
+
+def _key_fingerprint(key: str) -> str:
+    """Stable identity for a stored client key: the first 8 hex chars of its
+    sha256. Per-key removal addresses keys by this, never by list position -
+    a position shifts when an entry above it is removed, so a stale UI or a
+    second tab could delete the WRONG key. The fingerprint is the identity
+    half of a write-only contract: it identifies a key without revealing it
+    (the plaintext never rides any response). Tradeoff: an admin-read caller
+    learns sha256 prefixes and could offline-crack a WEAK key - client keys
+    should be long random tokens."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
 
 
 def _norm_url(u) -> str:
@@ -1061,6 +1074,66 @@ class App:
                 "config",
                 f"settings changed ({', '.join(sorted(staged)) or 'no fields'})")
             return JSONResponse({"ok": True})
+        # ---- client keys: per-key write-only management (settings.api_keys) ----
+        # Same contract as backend keys: the plaintext is never returned.
+        # Identity for removal is the sha256 fingerprint (_key_fingerprint),
+        # not the list position - a position shifts when an entry above it
+        # goes, so a stale UI or second tab could delete the wrong key.
+        if path == "client-keys" and request.method == "GET":
+            return JSONResponse({"keys": [_key_fingerprint(k)
+                                          for k in cfg.settings.api_keys]})
+        if path == "client-keys" and request.method == "POST":
+            data = _as_obj(await request.json())
+            raw = data.get("keys")
+            if not isinstance(raw, list):
+                return JSONResponse({"error": "keys must be a list of strings"},
+                                    status_code=400)
+            # validate the WHOLE batch before applying any (same contract as
+            # the settings PATCH above): a 400 mid-loop must not leave half
+            # the keys stored while the saved file keeps the old ones
+            cleaned: list[str] = []
+            for item in raw:
+                if not isinstance(item, str) or not item.strip():
+                    return JSONResponse(
+                        {"error": "keys must be a list of strings"},
+                        status_code=400)
+                cleaned.append(item.strip())
+            have = {_key_fingerprint(k) for k in cfg.settings.api_keys}
+            added_fps: list[str] = []
+            for k in cleaned:
+                fp = _key_fingerprint(k)
+                if fp in have:
+                    continue            # de-dupe within the batch AND vs stored
+                have.add(fp)
+                cfg.settings.api_keys.append(k)
+                added_fps.append(fp)
+            if added_fps:
+                self._save_config()
+                # event ring carries fingerprints, never key material
+                self.events.add(
+                    "config",
+                    f"client keys added ({', '.join(added_fps)})")
+            return JSONResponse({"ok": True, "added": len(added_fps)})
+        if path.startswith("client-keys/") and request.method == "DELETE":
+            fp = path.split("/", 1)[1]
+            if not re.fullmatch(r"[0-9a-f]{8}", fp):
+                return JSONResponse(
+                    {"error": "malformed key fingerprint - expected the 8 "
+                              "hex characters GET /admin/api/client-keys "
+                              "returned"}, status_code=400)
+            before = len(cfg.settings.api_keys)
+            # remove EVERY key sharing the fingerprint (collision-safe: two
+            # stored keys can never be told apart by one fp)
+            cfg.settings.api_keys = [k for k in cfg.settings.api_keys
+                                     if _key_fingerprint(k) != fp]
+            removed = before - len(cfg.settings.api_keys)
+            if not removed:
+                return JSONResponse(
+                    {"error": "no client key matches that fingerprint"},
+                    status_code=404)
+            self._save_config()
+            self.events.add("config", f"client key removed ({fp})")
+            return JSONResponse({"ok": True, "removed": removed})
         if path == "config" and request.method == "GET":
             # raw file text: the editor's source of truth is the file, not
             # the in-memory config (an out-of-band edit shows up here too).
