@@ -140,7 +140,7 @@ def _fleet_capacity(specs: list[MachineSpec]) -> float:
 
 
 def gen_traffic(rng: random.Random, profile: str, n: int, scale: float,
-                specs: list[MachineSpec] | None = None):
+                specs: list[MachineSpec] | None = None, burst_pause_s: float = 0.0):
     """Seeded traffic: list of (input_tokens, out_tokens, arrival_offset_real_s).
 
     Arrival pacing is CAPACITY-AWARE: with specs, every profile targets
@@ -154,7 +154,8 @@ def gen_traffic(rng: random.Random, profile: str, n: int, scale: float,
                   essays/reasoning (512-2048 tok), exponential inter-arrival.
     burst:        groups of 4 arrive simultaneously (the Phase-B pattern),
                   then a pause sized so the group rate = TARGET_LOAD x cap.
-    sequential:   one at a time, no contention.
+    sequential:   one at a time, no contention; with burst_pause_s > 0 a
+                  jittered gap separates consecutive jobs (gap-regime knob).
     """
     jobs = []
     t = 0.0
@@ -172,13 +173,18 @@ def gen_traffic(rng: random.Random, profile: str, n: int, scale: float,
                              t))
                 i += 1
             if specs is not None:
-                t += burst_pause * rng.uniform(0.8, 1.2)  # jittered interval
+                if burst_pause_s > 0:
+                    t += burst_pause_s * rng.uniform(0.8, 1.2)  # explicit regime
+                else:
+                    t += burst_pause * rng.uniform(0.8, 1.2)  # jittered interval
             else:
                 t += rng.uniform(6.0, 12.0)  # legacy fixed pause
         elif profile == "sequential":
             jobs.append((rng.randint(100, 800), _out_len(rng), t))
             i += 1
-            t += 0.0  # arrival task waits for completion itself
+            if burst_pause_s > 0:
+                t += burst_pause_s * rng.uniform(0.8, 1.2)  # explicit gap regime
+            # else 0.0: arrival task waits for completion itself
         else:  # mixed
             jobs.append((rng.randint(100, 800), _out_len(rng), t))
             i += 1
@@ -225,6 +231,11 @@ class _Engine:
         self.loaded = False
         self.last_done = 0.0
         self.episode_left = 0
+        # load accounting (wake trials): how many cold loads this engine paid
+        # and how long it spent loaded, in real seconds
+        self.loads = 0
+        self.load_started: float | None = None
+        self.loaded_total_s = 0.0
         self.workers: list[asyncio.Task] = []
 
     def start(self):
@@ -234,6 +245,12 @@ class _Engine:
     def stop(self):
         for w in self.workers:
             w.cancel()
+
+    def settle(self):
+        """Close an open load window (engine never unloaded before stop)."""
+        if self.load_started is not None:
+            self.loaded_total_s += time.time() - self.load_started
+            self.load_started = None
 
     @property
     def busy(self) -> int:
@@ -270,6 +287,8 @@ class _Engine:
         if not self.loaded:
             cold_s = spec.cold_load_s / s * (0.9 + 0.2 * self.rng.random())
             if cold_s > 0:
+                self.loads += 1
+                self.load_started = time.time()
                 await asyncio.sleep(cold_s)
             self.loaded = True
             self.notify(self.spec.id, State.ONLINE_LOADED)   # prober sees it warm
@@ -311,7 +330,13 @@ class SimFleet:
         if self._ticker:
             self._ticker.cancel()
         for eng in self.engines.values():
+            eng.settle()
             eng.stop()
+
+    def load_stats(self) -> tuple[int, float]:
+        """(cold loads paid fleet-wide, loaded-seconds in real equivalents)."""
+        return (sum(e.loads for e in self.engines.values()),
+                sum(e.loaded_total_s for e in self.engines.values()) * self.scale)
 
     def submit(self, bid: str, job: Job):
         return self.engines[bid].submit(job)
@@ -329,6 +354,7 @@ class SimFleet:
                 spec = self.specs[bid]
                 if (eng.loaded and spec.idle_unload_s > 0 and eng.busy == 0
                         and now - eng.last_done >= spec.idle_unload_s / self.scale):
+                    eng.settle()
                     eng.loaded = False
                     if self.on_state:
                         self._notify(bid, State.ONLINE_IDLE)
@@ -415,6 +441,8 @@ class RunResult:
     p95_wait_s: float
     max_wait_s: float
     wall_s: float
+    loads: int = 0                  # cold loads paid fleet-wide (incl. wakes)
+    loaded_time_s: float = 0.0      # total time engines spent loaded (real eq.)
     errors: int = 0
     error_kinds: list = field(default_factory=list)
     per_job: list = field(default_factory=list)   # index-aligned (done_s, wait_s);
@@ -422,10 +450,12 @@ class RunResult:
 
 
 async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float,
-                  seed: int, repeat: int) -> RunResult:
+                  seed: int, repeat: int, wake_after: int = 0,
+                  burst_pause_s: float = 0.0) -> RunResult:
     specs = SCENARIOS[scenario]
     spec_map = {m.id: m for m in specs}
-    traffic = gen_traffic(random.Random(seed), profile, n, scale, specs)
+    traffic = gen_traffic(random.Random(seed), profile, n, scale, specs,
+                          burst_pause_s=burst_pause_s)
 
     # backend configs: seeds = truth (what a well-configured admin would set)
     backends = [Backend(id=m.id, name=m.id, base_url=f"http://{m.id}.invalid/v1",
@@ -435,7 +465,8 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
                         seed_cold_load_s=m.cold_load_s / scale,
                         idle_unload_s=m.idle_unload_s / scale)
                 for m in specs]
-    settings = Settings(default_model="m", output_len_default=400)
+    settings = Settings(default_model="m", output_len_default=400,
+                        wake_faster_after=wake_after)
     config = Config(settings=settings, backends=backends)
     states = {}
     for b in backends:
@@ -476,6 +507,22 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
 
     fleet = SimFleet(specs, scale, seed + 777,
                      on_state=on_state if router_policies else None)
+    if wake_after > 0 and router is not None:
+        async def virtual_waker(bid: str, model: str) -> bool:
+            """Stand-in for the proxy's one-token wake: pay the cold load in
+            sim time, announce warm, start the idle timer."""
+            eng = fleet.engines[bid]
+            if eng.loaded:
+                return True                      # already warm: nothing to pay
+            eng.loads += 1
+            eng.load_started = time.time()
+            await asyncio.sleep(spec_map[bid].cold_load_s / scale
+                                * (0.9 + 0.2 * fleet.rng.random()))
+            eng.loaded = True
+            eng.last_done = time.time()
+            fleet._notify(bid, State.ONLINE_LOADED)
+            return True
+        router.waker = virtual_waker
     if policy == "oracle":
         learner.fleet = fleet          # oracle sees live episode state
     fleet.start()
@@ -541,8 +588,10 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
     t0 = time.time()
     tasks = []
     if profile == "sequential":
-        for i, (inp, out, _off) in enumerate(traffic):
-            await arrival(inp, out, 0.0, i)
+        prev = 0.0
+        for i, (inp, out, off) in enumerate(traffic):
+            await arrival(inp, out, off - prev, i)  # sleep the gap, then run
+            prev = off
     else:
         for i, (inp, out, off) in enumerate(traffic):
             tasks.append(asyncio.create_task(arrival(inp, out, off, i)))
@@ -550,6 +599,7 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
     wall = (time.time() - t0) * scale
 
     fleet.stop()
+    loads, loaded_s = fleet.load_stats()
     await asyncio.gather(*fleet_engines_tasks(fleet), return_exceptions=True)
     if learner is not None:
         learner.close()
@@ -567,7 +617,8 @@ async def run_one(policy: str, scenario: str, profile: str, n: int, scale: float
         return sorted_list[k]
 
     return RunResult(policy=policy, scenario=scenario, profile=profile, repeat=repeat,
-                     n=len(completed), total=len(traffic),
+                     n=len(completed), total=len(traffic), loads=loads,
+                     loaded_time_s=loaded_s,
                      mean_done_s=statistics.mean(dones) if dones else 0.0,
                      p95_done_s=pct(dones, 95),
                      mean_wait_s=statistics.mean(waits) if waits else 0.0,
@@ -600,6 +651,8 @@ def summarize(runs: list[RunResult]) -> dict:
             "max_wait_s": max(r.max_wait_s for r in rs),
             "jobs": sum(r.n for r in rs),
             "total": sum(r.total for r in rs),
+            "loads": sum(r.loads for r in rs),
+            "loaded_time_s": sum(r.loaded_time_s for r in rs),
             "errors": sum(r.errors for r in rs),
         }
     return out
@@ -631,7 +684,8 @@ def render_markdown(all_runs: list[RunResult], args) -> str:
     lines.append("# Waypoint router benchmark")
     lines.append("")
     lines.append(f"- scale: {args.scale}x time compression | requests/run: {args.requests} "
-                 f"| repeats: {args.repeats} | seed base: {args.seed_base}")
+                 f"| repeats: {args.repeats} | seed base: {args.seed_base} "
+                 f"| wake_faster_after: {args.wake_after}")
     lines.append("- durations converted back to real-second equivalents")
     lines.append("- regret = mean per-job completion penalty vs oracle (negative = better than oracle, "
                  "possible when queue luck favours a policy)")
@@ -645,8 +699,8 @@ def render_markdown(all_runs: list[RunResult], args) -> str:
         lines.append(f"## {scenario} / {profile}")
         lines.append("")
         lines.append("| policy | mean done (s) | p95 done (s) | mean wait (s) | p95 wait (s) | "
-                     "max wait (s) | regret vs oracle (s) | errors |")
-        lines.append("|---|---|---|---|---|---|---|---|")
+                     "max wait (s) | regret vs oracle (s) | loads | loaded time (s) | errors |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
         order = [p for p in POLICIES if p in summary]
         for pol in order:
             s = summary[pol]
@@ -654,7 +708,8 @@ def render_markdown(all_runs: list[RunResult], args) -> str:
             rg_s = f"{rg:+.2f}" if rg is not None else "-"
             lines.append(f"| {pol} | {s['mean_done_s']:.2f} | {s['p95_done_s']:.2f} | "
                          f"{s['mean_wait_s']:.2f} | {s['p95_wait_s']:.2f} | "
-                         f"{s['max_wait_s']:.2f} | {rg_s} | {s['errors']} |")
+                         f"{s['max_wait_s']:.2f} | {rg_s} | {s['loads']} | "
+                         f"{s['loaded_time_s']:.0f} | {s['errors']} |")
         lines.append("")
     return "\n".join(lines)
 
@@ -676,7 +731,9 @@ async def main_async(args):
             seed = args.seed_base + rep * 1000 + zlib.crc32(f"{scenario}|{profile}".encode()) % 997
             for pol in policies:
                 t0 = time.time()
-                r = await run_one(pol, scenario, profile, args.requests, args.scale, seed, rep)
+                r = await run_one(pol, scenario, profile, args.requests, args.scale, seed, rep,
+                                  wake_after=args.wake_after,
+                                  burst_pause_s=args.burst_pause_s)
                 done += 1
                 err = f" ERRORS={r.errors}" if r.errors else ""
                 print(f"[{done}/{total}] {scenario}/{profile} {pol} rep{rep}: "
@@ -695,7 +752,7 @@ async def main_async(args):
         raw = [{"policy": r.policy, "scenario": r.scenario, "profile": r.profile,
                 "repeat": r.repeat, **{k: getattr(r, k) for k in
                 ("n", "mean_done_s", "p95_done_s", "mean_wait_s", "p95_wait_s",
-                 "max_wait_s", "wall_s", "errors", "error_kinds")}} for r in all_runs]
+                 "max_wait_s", "wall_s", "loads", "loaded_time_s", "errors", "error_kinds")}} for r in all_runs]
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump(raw, f, indent=1)
         print(f"wrote {args.json_out}")
@@ -710,6 +767,12 @@ def main():
     ap.add_argument("--repeats", type=int, default=2)
     ap.add_argument("--scale", type=float, default=50.0, help="time compression factor")
     ap.add_argument("--seed-base", type=int, default=20261221)
+    ap.add_argument("--wake-after", type=int, default=0,
+                    help="Settings.wake_faster_after for the run (0 = off)")
+    ap.add_argument("--burst-pause-s", type=float, default=0.0,
+                    help="fixed sim-second pause between burst groups, or "
+                         "between sequential jobs; 0 = derive from TARGET_LOAD "
+                         "(dense bursts) / no gap (sequential)")
     ap.add_argument("--out", default=os.path.join(_ROOT, "verify", "bench_router.md"))
     ap.add_argument("--json-out", default=os.path.join(_ROOT, "verify", "bench_router.json"))
     ap.add_argument("--quick", action="store_true",
