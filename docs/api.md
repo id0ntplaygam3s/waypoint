@@ -110,7 +110,8 @@ with `403`. `GET`s and bodyless mutations are exempt from the type rule;
 | `/admin/logout` | POST | Invalidate the session |
 | `/admin/api/backends` | GET / POST | List backends / add one |
 | `/admin/api/backends/{id}` | PATCH / DELETE | Edit pins or fields / remove |
-| `/admin/api/settings` | PATCH | Whitelisted live keys only: `default_model`, `best_order`, `shadow_strategies` |
+| `/admin/api/settings` | PATCH | Edit every settings key except the denylist (`api_keys`, `admin_password_hash` - dedicated endpoints); unknown keys refused; all-or-nothing |
+| `/admin/api/settings/schema` | GET | Metadata for the dashboard Advanced panel: the settings keys it renders, with control types - never values |
 | `/admin/api/client-keys` | GET / POST | List stored keys as fingerprints / add one or more keys |
 | `/admin/api/client-keys/{fp}` | DELETE | Remove the key with that fingerprint |
 | `/admin/api/config` | GET / POST | Raw `config.json` text (the file itself) / validate, write and apply live |

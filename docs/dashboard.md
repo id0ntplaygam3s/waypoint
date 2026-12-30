@@ -105,21 +105,36 @@ volume.
 
 ## Settings tab
 
-The tab is split into four panels:
+The tab is split into five panels:
 
 - **Live settings** - editable now, applied as soon as you Save:
   `default_model`, `best_order`, `shadow_strategies` and the dashboard
   tooltip prefs (`tooltips_enabled`, `tooltip_duration_s` - on by
   default; duration is how long a tip stays up, `0` = until you move
-  away). Saved through a whitelist; other keys sent to the same endpoint
-  are ignored. Each shadow
+  away). These four ride the same settings endpoint as the Advanced
+  panel below - the door accepts every settings key except the denylist,
+  so a key sent from anywhere else applies too. Each shadow
   policy carries a tooltip (what it does, when to reach for it), and the
   extras field gives live feedback before you press Save - duplicates,
   overlap with the checkboxes, unknown names. Whatever you store is
   trimmed and de-duplicated on every door.
 - **Config settings** - read-only summary: listen port, client keys, admin
   login, queue deadline, stickiness TTL, probe pace, request timeout and
-  the watch cadence below.
+  the watch cadence below. Most of these are editable in the Advanced
+  panel below (the summary itself never changes what is stored).
+- **Advanced settings** - every settings key the panels above do not
+  carry, grouped the way `config.json` is (Listener & access, Probing &
+  discovery, Queue & routing, Hot reload) with typed controls: checkboxes
+  for booleans, number boxes for ints/floats, comma-separated lists, a
+  JSON box for objects. The schema comes from the server
+  (`GET /admin/api/settings/schema`), derived from the same treatment
+  sets that gate the save door, so the panel can never offer a key the
+  endpoint rejects. Values are type-checked in the browser before Save;
+  the server re-checks every key and refuses the whole body if one is
+  bad - nothing half-applies. The panel keeps its own unsaved-changes
+  badge, independent of the Live settings form. `listen_host` and
+  `listen_port` carry a restart chip: saved, but the socket only rebinds
+  on restart.
 - **Client keys** - the API keys clients present on `/v1/*`, managed per
   key and write-only: type a key and press Add (or Enter) to store it, and
   remove one with its × button. The list carries fingerprints (first 8 hex
