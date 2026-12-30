@@ -3,6 +3,26 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.8 — 2026-12-30
+
+- **Added: background-wake a faster cold box.** The sequential cold-load
+  lock-in is fixed: when a box much faster than the one being dispatched
+  keeps losing bids only because it is cold (idle-unloaded), and those
+  misses accumulate inside the idle-unload window, an async waker
+  pre-loads the fast box behind the scenes. Controlled by
+  `settings.wake_faster_after` - the number of consecutive faster-box
+  misses that trigger a wake; `0` (default) disables it. Real requests
+  never wait on the waker: it is fire-and-forget, holds no dispatch lock
+  or slot, and a failed wake just blocks that bid for the window. On a
+  burst-shaped benchmark (10 requests 5 s apart, 1200 s between bursts,
+  mixed fleet) it cut mean completion 25 % and p95 44 % while reducing
+  total cold loads.
+- **Added: bench attribution and burst-shape knobs.**
+  `scripts/bench_router.py` now records per-job serving box, completion
+  time and cold-load cost, plus wake events; `--burst-size` and
+  `--intra-gap-s` model bursty real-world traffic instead of uniform
+  arrival spacing.
+
 ## 0.8.7 — 2026-12-30
 
 - **Added: per-key client-key management.** `settings.api_keys` can now be

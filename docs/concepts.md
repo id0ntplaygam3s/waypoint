@@ -105,6 +105,18 @@ Stickiness applies first: a client that sends the same
 keeps hitting the same backend for `stickiness_ttl_s` seconds, so KV-cache
 warmth survives.
 
+Every request is priced on its own, which has a consequence for cold
+boxes: a much faster backend that is idle pays its cold load on every
+race, so the slower warm box wins each time and the fast one stays
+cold forever. `wake_faster_after` breaks that lock-in: when requests
+keep going to a slower box only because a clearly faster one (warm
+service time at least 25% lower) is cold, the router loads the fast
+box in the background with a one-token completion after the configured
+number of such misses inside the box's idle-unload window. The request
+never waits for the wake; a failed wake backs off for one idle-unload
+window. No timer is involved - no traffic means no loads, and idle
+unloading works exactly as before. `0` (the default) disables it.
+
 ## 5. Queueing and shedding
 
 When no candidate has a free slot, requests queue. The deadline is adaptive:

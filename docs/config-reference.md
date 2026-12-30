@@ -37,6 +37,7 @@ few overrides.
 | `queue_deadline_margin` | float | `1.4` | Multiplier on observed p90 job lifetime to grow the deadline |
 | `queue_ceiling_s` | float | `0.0` | Hard cap on the deadline; `0` = derive freely |
 | `queue_stall_limit_s` | float | `0.0` | Shed waiters after this much fleet silence; `0` = derive (2x p90, min 90 s) |
+| `wake_faster_after` | int | `0` | Background wake: load a much faster backend behind the scenes (one-token request) after this many burst requests skipped it only because it was cold; `0` = off |
 | `divert_wait_s` | float | `20.0` | Backstop: a queued job behind a full best machine takes any free machine after this long |
 | `divert_slop` | float | `0.25` | A free machine up to this fraction slower (total ETA) still wins a young job immediately |
 | `stickiness_ttl_s` | float | `900.0` | How long an `x-waypoint-session` keeps hitting the same backend |

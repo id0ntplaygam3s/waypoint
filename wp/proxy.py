@@ -466,6 +466,26 @@ class Proxy:
             timeout=httpx.Timeout(config.settings.request_timeout_s, connect=5.0),
             trust_env=False)
 
+        router.waker = self.wake_backend
+
+    async def wake_backend(self, backend_id: str, model: str) -> bool:
+        """Load a cold engine with a one-token completion."""
+        st = self.states.get(backend_id)
+        if st is None:
+            return False
+        b = st.backend
+        wire = (st.client_models().get(model, model)
+                or (b.models[0] if b.models else ""))
+        headers = {}
+        key = b.resolved_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        resp = await self.client.post(
+            b.base_url.rstrip("/") + "/chat/completions", headers=headers,
+            json={"model": wire, "max_tokens": 1,
+                  "messages": [{"role": "user", "content": "hi"}]})
+        return resp.status_code < 300
+
     # ---------- model / alias resolution ----------
     def resolve_model(self, requested: str) -> tuple[str, str | None]:
         s = self.config.settings
