@@ -398,114 +398,121 @@ SETTINGS_DENY = frozenset({"api_keys", "admin_password_hash"})
 SETTINGS_UI: dict[str, dict] = {
     # ---- Listener & access ----
     "listen_host": {"section": "Listener & access", "label": "Listen host",
-                    "tip": "Address the gateway binds to. Startup-bound: "
-                           "the change is saved, but the socket only "
-                           "rebinds on restart.",
+                    "tip": "Address the gateway binds to. Default 0.0.0.0 "
+                           "(every interface). Startup-bound: the change is "
+                           "saved, but the socket only rebinds on restart.",
                     "restart": True},
     "listen_port": {"section": "Listener & access", "label": "Listen port",
                     "tip": "Port the gateway listens on (map with WP_PORT). "
-                           "Startup-bound: the change is saved, but the "
-                           "socket only rebinds on restart.",
+                           "Default 4010. Startup-bound: the change is "
+                           "saved, but the socket only rebinds on restart.",
                     "restart": True},
     "login_required": {"section": "Listener & access",
                        "label": "Require admin login",
                        "tip": "Off: the admin API is open to anyone who can "
                               "reach the page. On: edits require the admin "
-                              "password (session + CSRF)."},
+                              "password (session + CSRF). Default off - "
+                              "turn it on before exposing the gateway "
+                              "beyond your LAN."},
     # ---- Probing & discovery ----
     "probe_interval_s": {"section": "Probing & discovery",
                          "label": "Probe interval (s)",
                          "tip": "Fast /health pace for busy or suspect "
-                                "backends."},
+                                "backends. Default 0.5."},
     "probe_idle_interval_s": {"section": "Probing & discovery",
                               "label": "Idle probe interval (s)",
-                              "tip": "Slow pace for quiet healthy backends; "
-                                     "0 = always fast."},
+                              "tip": "Slow pace for quiet healthy backends. "
+                                     "Default 4; 0 = always fast."},
     "probe_timeout_s": {"section": "Probing & discovery",
                         "label": "Probe timeout (s)",
                         "tip": "How long a health probe may take before it "
-                               "counts as a failure."},
+                               "counts as a failure. Default 0.8."},
     "probe_fail_strikes": {"section": "Probing & discovery",
                            "label": "Probe fail strikes",
                            "tip": "Consecutive probe failures before a "
-                                  "backend goes offline."},
+                                  "backend goes offline. Default 2."},
     "discover_interval_s": {"section": "Probing & discovery",
                             "label": "Discovery interval (s)",
                             "tip": "Metadata poll (/props, /v1/models) "
-                                   "cadence; 0 = disabled."},
+                                   "cadence. Default 60; 0 = disabled."},
     "thermal_interval_s": {"section": "Probing & discovery",
                            "label": "Thermal poll interval (s)",
                            "tip": "How often each guarded backend reports "
-                                  "its GPU temperature; 0 = polling "
-                                  "disabled."},
+                                  "its GPU temperature. Default 20; "
+                                  "0 = polling disabled."},
     "occupancy_interval_s": {"section": "Probing & discovery",
                              "label": "Occupancy poll interval (s)",
                              "tip": "How often each backend's live slot "
                                     "usage is read, so direct client "
-                                    "traffic is visible to routing; "
-                                    "0 = disabled (the router stays "
-                                    "slot-blind)."},
+                                    "traffic is visible to routing. "
+                                    "Default 0 (disabled - the router "
+                                    "stays slot-blind)."},
     # ---- Queue & routing ----
     "queue_max_wait_s": {"section": "Queue & routing",
                          "label": "Queue max wait (s)",
                          "tip": "Floor of the adaptive queue deadline - "
                                 "waiters past it are shed with a retryable "
-                                "429."},
+                                "429. Default 120; fast fleets keep this "
+                                "exactly."},
     "queue_deadline_margin": {"section": "Queue & routing",
                               "label": "Queue deadline margin",
                               "tip": "Multiplier on the observed p90 "
                                      "in-system lifetime that becomes the "
-                                     "queue deadline."},
+                                     "queue deadline. Default 1.4."},
     "queue_ceiling_s": {"section": "Queue & routing",
                         "label": "Queue ceiling (s)",
-                        "tip": "Hard bound on the queue deadline; "
-                               "0 = derive freely from fleet stats."},
+                        "tip": "Hard bound on the queue deadline. Default "
+                               "0 (derive freely from fleet stats)."},
     "queue_stall_limit_s": {"section": "Queue & routing",
                             "label": "Queue stall limit (s)",
                             "tip": "Shed waiters after this much fleet "
-                                   "silence; 0 = derive (2x p90, min 90 "
-                                   "s)."},
+                                   "silence. Default 0 (derive: 2x p90, "
+                                   "min 90 s)."},
     "divert_wait_s": {"section": "Queue & routing", "label": "Divert wait (s)",
                       "tip": "A queued job behind a full machine escapes to "
-                             "a machine with a free slot after this long; "
-                             "0 = every job escapes as soon as any machine "
-                             "is free."},
+                             "a machine with a free slot after this long. "
+                             "Default 20; 0 = every job escapes as soon as "
+                             "any machine is free."},
     "divert_slop": {"section": "Queue & routing", "label": "Divert slop",
                     "tip": "A free box up to this fraction slower (total "
-                           "ETA) still wins a young job."},
+                           "ETA) still wins a young job. Default 0.25."},
     "stickiness_ttl_s": {"section": "Queue & routing",
                          "label": "Stickiness TTL (s)",
                          "tip": "How long an x-waypoint-session header "
-                                "keeps landing on the same backend."},
+                                "keeps landing on the same backend. "
+                                "Default 900 (15 min)."},
     "output_len_default": {"section": "Queue & routing",
                            "label": "Output length default",
                            "tip": "Generated-token guess used before the "
-                                  "learner observes real jobs."},
+                                  "learner observes real jobs. Default "
+                                  "400."},
     "request_timeout_s": {"section": "Queue & routing",
                           "label": "Request timeout (s)",
                           "tip": "Timeout applied to requests forwarded "
-                                 "upstream."},
+                                 "upstream. Default 600 (10 min)."},
     "wake_faster_after": {"section": "Queue & routing",
                           "label": "Wake faster after",
                           "tip": "After this many burst requests went to a "
                                  "slower box because a much faster one was "
                                  "unloaded, load the faster one in the "
-                                 "background; 0 = off."},
+                                 "background. Default 0 (off)."},
     # ---- Hot reload ----
     "config_watch_s": {"section": "Hot reload", "label": "Config watch (s)",
                        "tip": "How often the running gateway re-reads "
                               "config.json and applies what changed - "
-                              "settings, backends, knobs; 0 = off "
-                              "(restart to apply)."},
+                              "settings, backends, knobs. Default 5; "
+                              "0 = off (restart to apply)."},
 }
 
 
 def settings_ui_schema() -> list[dict]:
     """Admin-only schema for the dashboard's Advanced settings panel: the
-    auto-treatment fields with their control type inferred from the
-    dataclass default, grouped by section in SETTINGS_UI order. Kept out
-    of the public /_view feed - the dashboard fetches it from an admin
-    route, the same gate as the rest of the admin API."""
+    auto-treatment fields with their control type and dataclass default,
+    grouped by section in SETTINGS_UI order. The default rides along so
+    the panel can offer "reset to defaults" without a second source of
+    truth; it is factory metadata, never a live value. Kept out of the
+    public /_view feed - the dashboard fetches it from an admin route,
+    the same gate as the rest of the admin API."""
     types = {bool: "bool", int: "int", float: "float", str: "str",
              list: "list", dict: "object"}
     by_name = {f.name: f for f in fields(Settings)}
@@ -520,6 +527,7 @@ def settings_ui_schema() -> list[dict]:
             "tip": meta["tip"],
             "type": types.get(type(default), "str"),
             "restart": bool(meta.get("restart", False)),
+            "default": default,
         })
     return [{"section": s, "fields": fs} for s, fs in sections.items()]
 

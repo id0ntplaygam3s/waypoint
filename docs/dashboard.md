@@ -124,17 +124,27 @@ The tab is split into five panels:
   panel below (the summary itself never changes what is stored).
 - **Advanced settings** - every settings key the panels above do not
   carry, grouped the way `config.json` is (Listener & access, Probing &
-  discovery, Queue & routing, Hot reload) with typed controls: checkboxes
-  for booleans, number boxes for ints/floats, comma-separated lists, a
-  JSON box for objects. The schema comes from the server
-  (`GET /admin/api/settings/schema`), derived from the same treatment
-  sets that gate the save door, so the panel can never offer a key the
-  endpoint rejects. Values are type-checked in the browser before Save;
-  the server re-checks every key and refuses the whole body if one is
-  bad - nothing half-applies. The panel keeps its own unsaved-changes
-  badge, independent of the Live settings form. `listen_host` and
-  `listen_port` carry a restart chip: saved, but the socket only rebinds
-  on restart.
+  discovery, Queue & routing, Hot reload): one card per section, each a
+  responsive field grid that collapses to a single column on narrow
+  screens. Typed controls: checkboxes for booleans, number boxes for
+  ints/floats, comma-separated lists, a JSON box for objects. The schema
+  comes from the server (`GET /admin/api/settings/schema`), derived from
+  the same treatment sets that gate the save door, so the panel can never
+  offer a key the endpoint rejects. Every field carries its tooltip and
+  a default line under the control (the schema's dataclass default - one
+  source of truth). A field you have changed shows a revert arrow that
+  restores just that field; the action bar below the grid counts the
+  changed fields and offers **Discard all** (every field back to what the
+  gateway last reported) and **Reset to defaults** (a confirm dialog
+  lists each field's current value next to its default, then fills the
+  form - nothing is written until Save). Values are type-checked in the
+  browser before Save; the server re-checks every key and refuses the
+  whole body if one is bad - nothing half-applies. The panel keeps its
+  own unsaved-changes badge, independent of the Live settings form, and
+  stays in sync with the config.json editor: saving either one refreshes
+  the other on the next tick, and a panel with unsaved edits is never
+  clobbered by the refresh. `listen_host` and `listen_port` carry a
+  restart chip: saved, but the socket only rebinds on restart.
 - **Client keys** - the API keys clients present on `/v1/*`, managed per
   key and write-only: type a key and press Add (or Enter) to store it, and
   remove one with its × button. The list carries fingerprints (first 8 hex

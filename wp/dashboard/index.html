@@ -320,10 +320,29 @@
   .sfield > label { display: block; font-size: 13.5px; margin-bottom: 6px; }
   .sfield .why { font-size: 12px; color: var(--muted); margin-top: 5px; }
   .why.bad { color: var(--red); }
-  .advsec { margin-top: 18px; }
-  .advsec:first-child { margin-top: 6px; }
-  .advsec h4 { margin: 0 0 4px; font-size: 12px; font-weight: 600;
+  .advsec { border: 1px solid var(--border); border-radius: var(--radius-sm);
+           background: color-mix(in srgb, var(--input) 40%, transparent);
+           padding: 12px 14px 14px; margin-top: 14px; }
+  .advsec:first-child { margin-top: 8px; }
+  .advsec h4 { margin: 0 0 10px; font-size: 12px; font-weight: 600;
            color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .advgrid { display: grid;
+           grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+           gap: 12px 16px; }
+  .advfield { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .advfield input[type="checkbox"] { align-self: flex-start; }
+  .advfield.wide { grid-column: 1 / -1; }
+  .advfield .advlabel { display: flex; align-items: baseline; gap: 6px; }
+  .advfield .advlabel label { flex: 1; font-size: 13.5px; }
+  .advfield .why { font-size: 12px; color: var(--faint); }
+  .adv-revert { visibility: hidden; padding: 0 8px; font-size: 13px;
+           line-height: 1.5; color: var(--muted); }
+  .adv-revert:hover { color: var(--text); }
+  .advfield.dirty .adv-revert { visibility: visible; }
+  .advbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+           margin-top: 16px; padding-top: 14px;
+           border-top: 1px solid var(--border); }
+  .advbar .why { flex: 1; margin: 0; min-width: 160px; }
   .orderlist { display: flex; flex-direction: column; gap: 6px; }
   .orderrow { display: flex; align-items: center; gap: 8px; background: var(--input);
            border: 1px solid var(--border); border-radius: var(--radius-sm);
@@ -571,9 +590,12 @@
       <div class="spanel" style="margin-top:14px">
         <h3 data-tip="Every settings key the panels above do not carry, grouped the way config.json is - typed controls, checked at the door before anything is written.">Advanced settings</h3>
         <span class="dirtybadge" id="adv-dirtybadge">● Unsaved changes</span>
-        <div class="why" style="margin:6px 0 8px">Listener, probing, queue and routing knobs plus the hot-reload cadence. Values are type-checked before Save — a bad field is refused by name and nothing half-applies. Everything applies at once; fields marked restart only rebind when the gateway restarts.</div>
+        <div class="why" style="margin:6px 0 10px">Listener, probing, queue and routing knobs plus the hot-reload cadence. Keys with hand-built controls - default model, best order, shadow strategies, tooltip behaviour - live in the panels above; this one carries everything else. Values are type-checked before Save - a bad field is refused by name and nothing half-applies. Fields marked restart only rebind when the gateway restarts.</div>
         <div id="adv-sections"></div>
-        <div class="actions" style="margin-top:18px">
+        <div class="advbar">
+          <span class="why" id="adv-changed" role="status"></span>
+          <button id="adv-discard" disabled data-tip="Restore every field to the values the gateway last reported - your unsaved edits are dropped.">Discard all</button>
+          <button id="adv-reset" data-tip="Fill every field with its built-in default. This only edits the form - nothing is written until you press Save advanced.">Reset to defaults</button>
           <button class="accent" id="adv-save" data-tip="Writes the advanced settings to config and applies them live." disabled>Save advanced</button>
         </div>
       </div>
@@ -2454,34 +2476,75 @@ $("s-save").addEventListener("click", async () => {
    wp/config.py), so the panel can never offer a key the door rejects.
    Current values ride the /_view settings feed like the rich form's; the
    panel keeps its own dirty guard so the two forms never clobber each
-   other. */
+   other. Each field also carries its dataclass default in the schema:
+   that powers the default line under the control, the per-field revert
+   arrow and the Reset-to-defaults modal - one source of truth. */
 let settingsSchema = null;   // null = not loaded (gated or fetch failed)
 let advDirty = false;
-let advSnap = "";
+let advSaved = {};           // key -> value the gateway last reported/saved
 
 const ADV_NUM_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+// short text for a value: default lines, the reset modal
+function advFmt(v) {
+  if (v === true) return "on";
+  if (v === false) return "off";
+  if (Array.isArray(v)) return v.length ? v.join(", ") : "(empty)";
+  if (v && typeof v === "object") return JSON.stringify(v);
+  if (v === "") return "(empty)";
+  return String(v);
+}
 
 function advControl(f) {
   const id = "adv-" + f.key;
   const tip = esc(f.tip || "");
-  if (f.type === "bool") {
-    return `<div class="sfield"><label class="switch" data-tip="${tip}">`
-      + `<input type="checkbox" id="${id}"> ${esc(f.label)}</label></div>`;
-  }
   const chip = f.restart
     ? ' <span class="chip c-amber" data-tip="Startup-bound: the change is saved, but the socket only rebinds on restart.">restart</span>'
     : "";
   let control;
-  if (f.type === "list")
+  if (f.type === "bool")
+    control = `<input type="checkbox" id="${id}">`;
+  else if (f.type === "list")
     control = `<input id="${id}" class="mono" placeholder="comma separated" autocomplete="off">`;
   else if (f.type === "object")
     control = `<textarea id="${id}" class="mono" rows="4" wrap="off" style="width:100%;resize:vertical"></textarea>`;
   else if (f.type === "int" || f.type === "float")
-    control = `<input id="${id}" class="mono" type="number" step="${f.type === "int" ? 1 : "any"}" style="width:140px" autocomplete="off">`;
+    control = `<input id="${id}" class="mono" type="number" step="${f.type === "int" ? 1 : "any"}" autocomplete="off">`;
   else
     control = `<input id="${id}" class="mono" autocomplete="off">`;
-  return `<div class="sfield"><label for="${id}" data-tip="${tip}">`
-    + `${esc(f.label)}${chip}</label>${control}</div>`;
+  const wide = f.type === "object" ? " wide" : "";
+  return `<div class="advfield${wide}" data-key="${f.key}">`
+    + `<div class="advlabel"><label for="${id}" data-tip="${tip}">`
+    + `${esc(f.label)}${chip}</label>`
+    + `<button class="adv-revert" data-tip="Restore the value the gateway last reported for this field." aria-label="Revert ${esc(f.label)}">&#8634;</button></div>`
+    + control
+    + `<div class="why">Default ${esc(advFmt(f.default))}</div>`
+    + `</div>`;
+}
+
+// parse one control the way the server's door will: {value} or {error}
+function advParseField(f, el) {
+  if (f.type === "bool") return { value: el.checked };
+  const raw = el.value.trim();
+  if (f.type === "int" || f.type === "float") {
+    if (!ADV_NUM_RE.test(raw))
+      return { error: `"${f.label}" needs a number` };
+    const n = Number(raw);
+    if (f.type === "int" && !Number.isInteger(n))
+      return { error: `"${f.label}" needs a whole number` };
+    return { value: n };
+  }
+  if (f.type === "list")
+    return { value: raw.split(",").map(s => s.trim()).filter(Boolean) };
+  if (f.type === "object") {
+    let v;
+    try { v = JSON.parse(raw || "{}"); }
+    catch { return { error: `"${f.label}" is not valid JSON` }; }
+    if (typeof v !== "object" || v === null || Array.isArray(v))
+      return { error: `"${f.label}" must be a JSON object` };
+    return { value: v };
+  }
+  return { value: raw };
 }
 
 // parse + type-check the generated controls the same way the server's door
@@ -2492,47 +2555,77 @@ function advancedBody() {
     for (const f of sec.fields) {
       const el = $("adv-" + f.key);
       if (!el) continue;
-      if (f.type === "bool") { body[f.key] = el.checked; continue; }
-      const raw = el.value.trim();
-      if (f.type === "int" || f.type === "float") {
-        if (!ADV_NUM_RE.test(raw))
-          return { error: `"${f.label}" needs a number` };
-        const n = Number(raw);
-        if (f.type === "int" && !Number.isInteger(n))
-          return { error: `"${f.label}" needs a whole number` };
-        body[f.key] = n;
-      } else if (f.type === "list") {
-        body[f.key] = raw.split(",").map(s => s.trim()).filter(Boolean);
-      } else if (f.type === "object") {
-        let v;
-        try { v = JSON.parse(raw || "{}"); }
-        catch { return { error: `"${f.label}" is not valid JSON` }; }
-        if (typeof v !== "object" || v === null || Array.isArray(v))
-          return { error: `"${f.label}" must be a JSON object` };
-        body[f.key] = v;
-      } else {
-        body[f.key] = raw;
-      }
+      const r = advParseField(f, el);
+      if (r.error) return r;
+      body[f.key] = r.value;
     }
   return { body };
 }
 
-function setAdvDirty(on) {
-  advDirty = on;
-  $("adv-dirtybadge").classList.toggle("show", on);
-  $("adv-save").disabled = !on;
+// write a value into one generated control (fill, per-field revert, reset)
+function advSetControl(f, el, v) {
+  if (f.type === "bool") { el.checked = v === true; return; }
+  if (f.type === "list") {
+    el.value = Array.isArray(v) ? v.join(", ") : "";
+    return;
+  }
+  if (f.type === "object") {
+    el.value = (v && typeof v === "object") ? JSON.stringify(v, null, 2) : "{}";
+    return;
+  }
+  el.value = (v === undefined || v === null) ? "" : String(v);
+}
+
+// a field is dirty when its parsed value differs from what the gateway
+// last reported (advSaved); an unparseable field counts as dirty - Save
+// surfaces the error by name
+function advFieldDirty(f) {
+  const el = $("adv-" + f.key);
+  if (!el) return false;
+  const r = advParseField(f, el);
+  if (r.error) return true;
+  return !(f.key in advSaved)
+    || JSON.stringify(r.value) !== JSON.stringify(advSaved[f.key]);
+}
+
+function advEachField(fn) {
+  for (const sec of settingsSchema || [])
+    for (const f of sec.fields) fn(f, $("adv-" + f.key));
 }
 
 // one delegated listener pair: the controls are rebuilt wholesale when the
 // schema changes, so per-control binding would leak on every rebuild
 function advEdited() {
-  const r = advancedBody();
-  // an unparseable field still counts as dirty - Save surfaces the error
-  if (r.error) { setAdvDirty(true); return; }
-  setAdvDirty(JSON.stringify(r.body) !== advSnap);
+  let changed = 0;
+  advEachField((f, el) => {
+    if (!el) return;
+    const dirty = advFieldDirty(f);
+    const cell = el.closest(".advfield");
+    if (cell) cell.classList.toggle("dirty", dirty);
+    if (dirty) changed++;
+  });
+  advDirty = changed > 0;
+  $("adv-dirtybadge").classList.toggle("show", advDirty);
+  $("adv-save").disabled = !advDirty;
+  $("adv-discard").disabled = !advDirty;
+  $("adv-changed").textContent = advDirty
+    ? `${changed} field${changed === 1 ? "" : "s"} changed - not saved yet`
+    : "All fields match what the gateway reports.";
 }
 $("adv-sections").addEventListener("input", advEdited);
 $("adv-sections").addEventListener("change", advEdited);
+// per-field revert arrow (delegated: the grid is rebuilt wholesale)
+$("adv-sections").addEventListener("click", e => {
+  const btn = e.target.closest(".adv-revert");
+  if (!btn) return;
+  const key = btn.closest(".advfield").dataset.key;
+  const f = (settingsSchema || [])
+    .flatMap(sec => sec.fields).find(x => x.key === key);
+  const el = $("adv-" + key);
+  if (!f || !el || !(key in advSaved)) return;
+  advSetControl(f, el, advSaved[key]);
+  advEdited();
+});
 
 function renderAdvanced() {
   const host = $("adv-sections");
@@ -2549,31 +2642,30 @@ function renderAdvanced() {
   if (rebuilt) {
     host.dataset.sig = schemaSig;
     host.innerHTML = settingsSchema.map(sec =>
-      `<div class="advsec"><h4>${esc(sec.section)}</h4>`
-      + sec.fields.map(advControl).join("") + `</div>`).join("");
+      `<div class="advsec"><h4>${esc(sec.section)}</h4><div class="advgrid">`
+      + sec.fields.map(advControl).join("") + `</div></div>`).join("");
   }
   if (advDirty) return;   // never clobber unsaved edits
   const s = (view && view.settings) || {};
-  for (const sec of settingsSchema)
-    for (const f of sec.fields) {
-      const el = $("adv-" + f.key);
-      if (!el || document.activeElement === el) continue;
-      const v = s[f.key];
-      if (f.type === "bool") {
-        el.checked = v === true;
-      } else if (f.type === "list") {
-        el.value = Array.isArray(v) ? v.join(", ") : "";
-      } else if (f.type === "object") {
-        el.value = (v && typeof v === "object") ? JSON.stringify(v, null, 2) : "{}";
-      } else {
-        const want = (v === undefined || v === null) ? "" : String(v);
-        if (el.value !== want) el.value = want;
-      }
+  advEachField((f, el) => {
+    if (!el || document.activeElement === el) return;
+    const v = s[f.key];
+    if (f.type === "bool") {
+      el.checked = v === true;
+    } else if (f.type === "list") {
+      el.value = Array.isArray(v) ? v.join(", ") : "";
+    } else if (f.type === "object") {
+      el.value = (v && typeof v === "object") ? JSON.stringify(v, null, 2) : "{}";
+    } else {
+      const want = (v === undefined || v === null) ? "" : String(v);
+      if (el.value !== want) el.value = want;
     }
-  if (rebuilt) {
-    advSnap = JSON.stringify(advancedBody().body || {});
-    setAdvDirty(false);
-  }
+  });
+  // the screen is now the truth: remember it per field so the revert
+  // arrows, the dirty count and Reset-to-defaults compare against it
+  const r = advancedBody();
+  if (!r.error) advSaved = r.body;
+  advEdited();
 }
 
 $("adv-save").addEventListener("click", async () => {
@@ -2582,10 +2674,62 @@ $("adv-save").addEventListener("click", async () => {
   try {
     await adminApi("/admin/api/settings", "PATCH", r.body);
     toast("advanced settings saved");
-    advSnap = JSON.stringify(r.body);
-    setAdvDirty(false);
+    advSaved = r.body;
+    advEdited();
     tick();
   } catch (e) { toast(e.message, true); }
+});
+
+// Discard all: every field back to what the gateway last reported. The
+// panel goes clean, so the next refresh folds in anything that moved on
+// disk while the edits were live (same rule as the config editor).
+$("adv-discard").addEventListener("click", () => {
+  advEachField((f, el) => {
+    if (el && f.key in advSaved) advSetControl(f, el, advSaved[f.key]);
+  });
+  advEdited();
+  toast("unsaved changes discarded");
+});
+
+// Reset to defaults: list what would change, then fill the form - the
+// write still waits for Save advanced.
+$("adv-reset").addEventListener("click", () => {
+  const changes = [];
+  advEachField((f, el) => {
+    if (!el) return;
+    const r = advParseField(f, el);
+    // an unparseable field shows its raw text in the list
+    const cur = r.error ? el.value.trim() : r.value;
+    if (JSON.stringify(cur) !== JSON.stringify(f.default))
+      changes.push({ f, cur });
+  });
+  if (!changes.length) {
+    toast("every field already matches the defaults");
+    return;
+  }
+  const plural = changes.length === 1 ? "" : "s";
+  openModal(
+    `<h3>Reset to defaults</h3>
+     <div class="dsub">${changes.length} field${plural} would change. This only fills the form - nothing is written until you press Save advanced.</div>
+     <table class="kv-table">`
+    + changes.map(({ f, cur }) =>
+        `<tr><td>${esc(f.label)}</td>`
+        + `<td>${esc(advFmt(cur))} &#8594; ${esc(advFmt(f.default))}</td></tr>`).join("")
+    + `</table>
+     <div class="actions">
+       <button id="m-cancel">Cancel</button>
+       <button class="accent" id="m-ok">Fill ${changes.length} default${plural}</button>
+     </div>`, "narrow");
+  $("m-cancel").addEventListener("click", closeModal);
+  $("m-ok").addEventListener("click", () => {
+    for (const { f } of changes) {
+      const el = $("adv-" + f.key);
+      if (el) advSetControl(f, el, f.default);
+    }
+    closeModal();
+    advEdited();
+    toast("defaults filled - review and press Save advanced");
+  });
 });
 
 /* ============================================================================
