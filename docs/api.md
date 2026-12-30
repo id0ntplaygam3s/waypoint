@@ -111,9 +111,28 @@ with `403`. `GET`s and bodyless mutations are exempt from the type rule;
 | `/admin/api/backends` | GET / POST | List backends / add one |
 | `/admin/api/backends/{id}` | PATCH / DELETE | Edit pins or fields / remove |
 | `/admin/api/settings` | PATCH | Whitelisted live keys only: `default_model`, `best_order`, `shadow_strategies` |
+| `/admin/api/client-keys` | GET / POST | List stored keys as fingerprints / add one or more keys |
+| `/admin/api/client-keys/{fp}` | DELETE | Remove the key with that fingerprint |
 | `/admin/api/config` | GET / POST | Raw `config.json` text (the file itself) / validate, write and apply live |
 | `/admin/api/password` | POST | Change the admin password hash |
 | `/admin/api/test-connection` | POST | Validate a base URL from the dialog - reachability plus an API-key check |
+
+Client keys are write-only: `GET` answers `{"keys": [fingerprint, ...]}`
+where a fingerprint is the first 8 hex characters of the key's SHA-256,
+and `POST {"keys": [...]}` stores each key (trimmed; duplicates inside the
+batch and against the stored list are skipped; one invalid element refuses
+the whole batch with `400`). `DELETE /admin/api/client-keys/{fp}` removes
+every stored key sharing that fingerprint (`404` when none matches, `400`
+on a malformed fingerprint). Removal is by fingerprint, not list position:
+positions shift when a key is removed, so a stale page or a second tab
+could delete the wrong key by index, while a fingerprint is stable. No
+response, event or read door ever carries key plaintext; the tradeoff is
+that an admin-read caller learns sha256 prefixes and could offline-crack a
+WEAK key - client keys are bearer secrets, so keep them long and random.
+Every mutation goes through the same atomic save path as the rest of the
+admin API: config.json is rewritten, the running gateway applies it at
+once (the `/v1` auth door reads the live list), and the event ring records
+the fingerprints only.
 
 Test connection takes `{"base_url": "...", "health_url"?: "...", "api_key"?: "...", "backend_id"?: "..."}`
 and answers `{"ok": ..., "status_code": ..., "latency_ms": ..., "detail": ..., "auth": {...}}`.
