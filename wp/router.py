@@ -233,6 +233,11 @@ class Router:
         # the per-backend decode sparkline. Runtime-only, never stored:
         # a restart starts the window empty.
         self.observations: deque = deque(maxlen=1500)
+        # background wake (wake_faster_after): set by the Proxy
+        self.waker = None
+        self._misses: dict[str, tuple[int, float]] = {}
+        self._waking: dict[str, asyncio.Task] = {}
+        self._wake_blocked: dict[str, float] = {}
 
     # ---------- estimation ----------
     def _backend_eta(self, st: BackendState, job: Job, now: float | None = None) -> EtaBreakdown:
@@ -433,6 +438,56 @@ class Router:
             if not self._full(self.states[br.backend_id]):
                 cands.append(br)
         return min(cands, key=lambda br: br.total) if cands else None
+
+    # ---------- background wake ----------
+    def _consider_wake(self, job: Job, chosen: EtaBreakdown) -> None:
+        """A request went to a slower box only because a faster one is cold:
+        load the faster one in the background. The request never waits for it,
+        and nothing fires without real traffic, so idle unload still works."""
+        need = self.config.settings.wake_faster_after
+        if need <= 0 or self.waker is None:
+            return
+        scores = [x for x in self.score_all(job)
+                  if x.total < INF and not x.model_swap]
+        if not scores:
+            return
+        best = min(scores, key=lambda x: x.prefill + x.decode)
+        bid, now = best.backend_id, time.time()
+        # only for a clearly faster box (25%+) that is actually cold
+        if (bid == chosen.backend_id or best.load_wait <= 0
+                or best.prefill + best.decode
+                > 0.75 * (chosen.prefill + chosen.decode)):
+            return
+        st = self.states[bid]
+        if st.state not in (State.ONLINE_IDLE, State.ONLINE_LOADED):
+            return
+        if bid in self._waking or now < self._wake_blocked.get(bid, 0.0):
+            return
+        window = st.eff("idle_unload_s") or 900.0
+        count, last = self._misses.get(bid, (0, 0.0))
+        count = count + 1 if now - last < window else 1
+        self._misses[bid] = (count, now)
+        if count >= need:
+            del self._misses[bid]
+            self._waking[bid] = asyncio.create_task(
+                self._wake(bid, job.model, window))
+
+    async def _wake(self, bid: str, model: str, window: float) -> None:
+        ok = False
+        logging.getLogger(__name__).info("background wake: %s", bid)
+        try:
+            ok = await self.waker(bid, model)
+        except Exception:  # noqa: BLE001 - a failed wake must not hurt routing
+            logging.getLogger(__name__).warning("wake of %s failed", bid,
+                                                exc_info=True)
+        finally:
+            self._waking.pop(bid, None)
+        st = self.states.get(bid)
+        if ok and st is not None:
+            st.last_busy = time.time()   # the engine's idle timer starts now
+            await self._pump()
+        else:
+            self._wake_blocked[bid] = time.time() + window
 
     # ---------- dispatch queue ----------
     async def submit(self, job: Job) -> tuple[str, BackendState, InFlightHandle, EtaBreakdown]:
@@ -773,6 +828,7 @@ class Router:
                                      "parts": self._parts(br), "scores": alts}
                     job._event.set()
                     dispatched = True
+                    self._consider_wake(job, br)
                     await self._record_decision(job, br, reason=reason, alts=alts)
                     break
             if not dispatched:

@@ -329,6 +329,10 @@ class Settings:
     queue_deadline_margin: float = 1.4                     # x observed p90 lifetime = queue deadline
     queue_ceiling_s: float = 0.0                           # hard bound on the deadline; 0 = derive freely
     queue_stall_limit_s: float = 0.0                       # shed waiters after this much fleet silence; 0 = derive (2x p90, min 90 s)
+    # Background wake: after this many requests in a burst went to a slower
+    # box because a much faster one was unloaded, load the faster one behind
+    # the scenes. Idle unload is unchanged. 0 = off. See docs/concepts.md.
+    wake_faster_after: int = 0
     # Anti-stall divert: a queued job behind a full best machine escapes to
     # a machine with a free slot NOW after this long. Younger jobs escape
     # earlier too when a free machine is within divert_slop of the full
