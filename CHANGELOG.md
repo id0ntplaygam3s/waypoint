@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.12 — 2026-12-31
+
+- **Changed: Measure seeds decodes the worst-case regime.** The decode
+  probe prompt now asks the engine to reason (was: count to two hundred,
+  which thinking engines barely reason on), so a thinking engine's
+  256-token window is its reasoning phase - its slowest decode, and the
+  regime real traffic spends most of its tokens in. Reasoning chunks
+  already counted as generation; the run now also reports the regime it
+  measured (`thinking` / `mixed` / `none`, by the reasoning share of the
+  window) in the event log and the result line. The seed stays a prior:
+  the learner refines it toward the real traffic blend within a few
+  real requests. Vision and tool shapes are unchanged by design: vision
+  affects prefill (covered by the deep-context anchor), tools and
+  grammar do not slow decode.
+
+
 ## 0.8.11 — 2026-12-31
 
 - **Added: Measure seeds benchmark.** The backend edit drawer carries a

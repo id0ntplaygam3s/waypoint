@@ -133,7 +133,9 @@ beats detection forever, until you remove it. Typical pins:
 
 - Seeds (`seed_decode_tps`, `seed_prefill_tps`, `seed_cold_load_s`): priors
   for boxes that have not served traffic yet. Real traffic replaces them
-  with learned EWMAs.
+  with learned EWMAs. The decode probe asks the engine to reason, so a
+  thinking engine is seeded at its slowest regime - the reasoning window
+  - rather than the burst speed a trivial prompt draws out.
 
 ## Taking a box out of rotation
 
