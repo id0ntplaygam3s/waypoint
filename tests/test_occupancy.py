@@ -121,6 +121,29 @@ def test_parse_live_progress_fields():
     assert "tok_s" not in p               # null reported: the field does not ride
 
 
+def test_parse_live_progress_kv():
+    """Basalt-shape engines report KV-cache occupancy for the current job
+    (live-verified 2026-12-31): kv = {used_tokens, capacity_tokens}. The
+    context bar is a ratio - both halves or neither rides along, and junk
+    inside the block is dropped without poisoning the rest."""
+    r = parse_live({"live": {"state": "answering", "queued": 0,
+                             "generated": 143, "max_tokens": 512,
+                             "kv": {"used_tokens": 366,
+                                    "capacity_tokens": 131072}}})
+    p = r.progress
+    assert p["kv_used"] == 366 and p["kv_cap"] == 131072
+    # half a ratio: capacity absent -> neither field rides
+    r2 = parse_live({"live": {"state": "answering",
+                              "kv": {"used_tokens": 366}}})
+    assert "kv_used" not in r2.progress and "kv_cap" not in r2.progress
+    # junk inside the block: dropped, the rest of the reading stands
+    r3 = parse_live({"live": {"state": "answering", "generated": 7,
+                              "kv": {"used_tokens": -1,
+                                     "capacity_tokens": "huge"}}})
+    assert "kv_used" not in r3.progress and "kv_cap" not in r3.progress
+    assert r3.progress["generated"] == 7
+
+
 def test_parse_live_progress_generating():
     r = parse_live({"live": {"state": "generating", "queued": 2,
                              "phase": "thinking", "generated": 211,

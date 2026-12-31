@@ -214,6 +214,10 @@ class FakeEngine:
         self.cpu = None
         self.ram_used = None
         self.ram_total = None
+        # Flat GPU utilization % for /metrics' hardware.gpu_util (0.8.14):
+        # the flat-shape counterpart of gpus[].util - thermal.py prefers
+        # per-card values and falls back to this scalar. None = absent.
+        self.gpu_util = None
         # Flat-shape PCIe link levers (0.8.13): dict with any of
         # gen_max/width/rx_mb/tx_mb -> emitted as hardware.gpu_pcie_*
         # (older Strata builds' flat shape). None = keys absent.
@@ -574,6 +578,15 @@ class FakeEngine:
             })
             if job.cap > 0:
                 m["live"]["max_tokens"] = job.cap
+            # KV-cache occupancy (Basalt shape, live-verified 2026-12-31):
+            # the job's prompt + generated tokens against the engine's
+            # context capacity. The fake streams one SSE chunk per word,
+            # so generated tracks tokens_emitted - same bound as above.
+            m["live"]["kv"] = {
+                "used_tokens": job.prompt_tokens
+                    + min(job.tokens_emitted, job.tokens),
+                "capacity_tokens": self.cfg.n_ctx,
+            }
         # Nested hardware block, only when a lever is set (None/empty keeps
         # the keys absent - the guard's "no reading"). gpu_temp = flat scalar
         # shape (Strata 0.1.x); gpus = per-card array shape (Strata 0.2.x /
@@ -586,6 +599,8 @@ class FakeEngine:
             hw["gpu_temp"] = self.gpu_temp
         if self.gpus:
             hw["gpus"] = self.gpus
+        if self.gpu_util is not None:
+            hw["gpu_util"] = self.gpu_util
         if self.cpu is not None:
             hw["cpu"] = self.cpu
         if self.ram_used is not None:

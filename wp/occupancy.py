@@ -144,6 +144,16 @@ def _parse_progress(live: dict, busy: int, queued: int) -> dict | None:
         n = _pos_int_or_none(live.get(src))
         if n is not None:
             p[src] = n
+    # KV-cache occupancy for the current job (Basalt shape, live-verified
+    # 2026-12-31): {used_tokens, capacity_tokens}. Both or nothing - the
+    # dashboard's context bar is a ratio and half a ratio is not a fact.
+    kv = live.get("kv")
+    if isinstance(kv, dict):
+        used = _int_or_none(kv.get("used_tokens"))
+        cap = _pos_int_or_none(kv.get("capacity_tokens"))
+        if used is not None and cap is not None:
+            p["kv_used"] = used
+            p["kv_cap"] = cap
     return p
 
 

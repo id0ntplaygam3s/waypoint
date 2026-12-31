@@ -3,6 +3,25 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.14 — 2026-12-31
+
+- **Added: GPU utilisation and board power on the backend cards.** Two more
+  engine-reported facts join the overview grid: GPU utilisation (the mean
+  across cards on multi-GPU boxes) and board power (summed across cards),
+  each with the per-card readings in the tooltip. Both are already derived
+  by the thermal poll, so no new polling; engines that report neither show
+  a dash.
+- **Added: KV-cache context bar on the live strip.** Basalt-shape engines
+  report the current job's KV-cache occupancy (`live.kv`: used vs capacity
+  tokens, live-verified 2026-12-31); the strip now shows a second, quieter
+  bar for it under the job-progress bar. Strata's live block has no `kv`
+  key, so the bar simply is not there when it is absent — never inferred
+  from `prompt_tokens`.
+- **Changed: the quieter card facts moved into a ⋯ menu.** Latency,
+  thermal-guard temperature, CPU utilisation and cold-load time now ride
+  in a small per-card menu instead of the grid, keeping the at-a-glance
+  grid to nine facts in three tidy rows. Same values, same tooltips.
+
 ## 0.8.13 — 2026-12-31
 
 - **Added: PCIe link facts on the backend cards.** The overview card now
