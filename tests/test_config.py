@@ -12,7 +12,7 @@ import pytest
 
 from wp.config import (AUTO_FIELDS, BACKEND_DEFAULTS, Backend, Config,
                         SETTINGS_DENY, SETTINGS_RICH, SETTINGS_READONLY,
-                        SETTINGS_UI, SHADOW_STRATEGIES, Settings,
+                        SETTINGS_UI, Settings,
                         normalize_shadow_strategies, settings_ui_schema)
 
 
@@ -335,8 +335,8 @@ def test_shadow_strategies_normalized_on_load():
                               "fixed_priority"]},
         "backends": []})
     assert cfg.settings.shadow_strategies == ["fixed_priority", "round_robin"]
-    # defaults untouched, and they ARE the known-policy set
-    assert Settings().shadow_strategies == list(SHADOW_STRATEGIES)
+    # the comparison is a debugging aid: off unless an operator opts in
+    assert Settings().shadow_strategies == []
 
 
 # ---------- tooltip prefs: defaults + coercion at the door (0.8.2) ----------

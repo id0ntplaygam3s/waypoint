@@ -3,6 +3,34 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.15 — 2026-12-31
+
+- **Added: shadow strategies now compare.** `shadow_strategies` was
+  stored but never simulated; every dispatch decision now evaluates each
+  enabled policy (round robin, fixed priority) against the same candidate
+  set the live router scored, and the agreement / divergence rides the
+  decision row. Purely observational: shadow picks never route traffic
+  and never mutate routing state; an empty list turns the pass off
+  entirely (rows carry no shadow field).
+- **Changed: the comparison is off by default.** The default list is now
+  empty - the pass is a debugging aid, so operators opt in explicitly
+  (dashboard checkboxes or config file). Configs that already listed
+  policies keep them.
+- **Added: shadow rollup on the Routing tab.** A strip above the
+  decisions table shows per-policy agreement % and pick spread, and the
+  decision-detail card gains a third "Shadow picks" panel. The rollup
+  also rides `/_view` (`shadow`).
+- **Changed: the settings shadow control is checkboxes only.** The
+  free-text "Extra strategies" field is gone - a policy has to be
+  implemented in code before it can be compared, so a typed name could
+  only ever be ignored. The shadow field sits under a "Diagnostics"
+  subheading in Live settings.
+- **Added: All on / All off buttons** beside the shadow checkboxes - set
+  every policy in one click; Save is still required, like any other edit.
+- **Changed: the decision-detail "Shadow picks" card only appears for
+  decisions that carry the comparison** - a decision recorded while the
+  pass was off no longer shows a placeholder card.
+
 ## 0.8.14 — 2026-12-31
 
 - **Added: GPU utilisation and board power on the backend cards.** Two more

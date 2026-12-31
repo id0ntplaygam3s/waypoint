@@ -835,6 +835,10 @@ class App:
             "events": [e for e in self.events.recent(100)
                        if e["kind"] == "state"],
             "decisions": self.router.decisions[-200:],
+            # shadow comparison rollup (0.8.15): per-policy agreement counts
+            # since start. Aggregate counters + backend ids only - both are
+            # already public here, no secrets ride along.
+            "shadow": self.router.shadow_summary(),
         })
 
     async def admin_dashboard(self, request):

@@ -343,7 +343,9 @@ class Settings:
     stickiness_ttl_s: float = 900.0
     output_len_default: int = 400                          # guess before learning
     request_timeout_s: float = 600.0
-    shadow_strategies: list[str] = field(default_factory=lambda: ["round_robin", "fixed_priority"])
+    # off by default: the comparison is a debugging/observability aid, so
+    # operators opt in explicitly (dashboard checkboxes or config file)
+    shadow_strategies: list[str] = field(default_factory=list)
     best_order: list[str] = field(default_factory=list)    # backend ids, best first (rule 5)
     # thermal guard poll cadence (0.4.5): how often each guarded backend's
     # temperature is read. 0 disables polling (guards idle). Temperature

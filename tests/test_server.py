@@ -939,6 +939,38 @@ async def test_public_view_is_readable_and_redacted(fake_launcher, waypoint_laun
         assert (await c.get("/admin/api/overview")).status_code == 401
 
 
+async def test_public_view_carries_shadow_summary(fake_launcher, waypoint_launcher,
+                                                  tmp_path):
+    """/_view carries the shadow comparison rollup (0.8.15): aggregate
+    counters + backend ids only - both already public in this feed. An
+    unsupported name is listed as such, never compared."""
+    a = fake_launcher()
+    b = fake_launcher()
+    cfg = make_config([H("a", a, 100), H("b", b, 80)],
+                      shadow_strategies=["round_robin", "fixed_priority",
+                                         "chaos"])
+    base, _app = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    async with _client(base) as c:
+        r = await c.post("/v1/chat/completions", json=chat_body(),
+                         headers=auth())
+        assert r.status_code == 200
+        v = (await c.get("/_view")).json()
+    sh = v["shadow"]
+    assert sh["enabled"] == ["round_robin", "fixed_priority"]
+    assert sh["unsupported"] == ["chaos"]
+    rr = sh["policies"]["round_robin"]
+    assert rr["compared"] == 1                     # exactly one dispatch
+    assert rr["agreed"] in (0, 1)
+    assert rr["agree_pct"] == (100.0 if rr["agreed"] else 0.0)
+    assert set(rr["picks"]) <= {"a", "b"}
+    fp = sh["policies"]["fixed_priority"]
+    assert fp["compared"] == 1
+    # empty best_order: quality fallback - both seeded equal quality, the
+    # tie resolves to the first candidate, deterministically
+    assert fp["picks"] == {"a": 1}
+
+
 async def test_admin_reset_learned_stats_and_delete_purges(
         fake_launcher, waypoint_launcher, tmp_path):
     """Admin can forget learned speeds per backend or globally; deleting a

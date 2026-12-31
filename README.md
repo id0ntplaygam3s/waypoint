@@ -46,6 +46,10 @@ pinned dependencies, no GPU required on the gateway host.
   typed control in the Advanced settings panel, type-checked before
   it is written; the tooltips are tunable from the same panel
   (on/off, how long a tip stays up).
+- **Shadow comparison**: on every dispatch the live pick can be compared
+  against naive policies (round robin, fixed priority) - an
+  observational baseline rolled up on the Routing tab. It never routes
+  traffic and is off by default (a debugging aid); enable it in settings.
 - **Hot config reload**: edit `config.json` on disk - over ssh, the NAS
   share or the dashboard's own config editor - and the running gateway
   applies settings, backend changes and knobs within one poll interval;

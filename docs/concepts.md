@@ -190,12 +190,34 @@ Backend states you will see in `/_status` and the dashboard:
 
 ## 8. Shadow strategies
 
-`shadow_strategies` names the comparison policies Waypoint stores - round
-robin and fixed priority by default. They are stored for a future
-comparison pass; today nothing routes or compares with them and traffic
-never follows them. Every door (file load, dashboard form, config editor)
-stores the list in canonical form - trimmed, de-duplicated, first mention
-wins - so hand-added names survive a round trip.
+`shadow_strategies` names naive policies Waypoint compares against its own
+pick on every dispatch decision - round robin and fixed priority, off by
+default because it is a debugging aid: opt in with the dashboard
+checkboxes or the config file. Purely observational: a shadow pick is
+computed from the same candidate set the live router scored (the
+decision's `alternatives`), and
+the outcome is stamped on the decision row. Shadow picks never route
+traffic and never mutate routing state; an empty list turns the pass off
+entirely (rows then carry no shadow field at all).
+
+What each policy does:
+
+- **round_robin** - rotates over the candidates in config order, ignoring
+  load, slots and stickiness: what a plain load balancer would do. One
+  global shadow-only pointer advances once per compared decision.
+- **fixed_priority** - takes the first candidate in `best_order`; when that
+  order is empty or names none of the candidates it falls back to the
+  highest `quality` (ties keep candidate order).
+
+High divergence from round robin is the router earning its keep; fixed
+priority agrees most when one box dominates. The dashboard's Routing tab
+rolls the numbers up (per-policy agreement % and pick spread); shed and
+no-capable rows carry no shadow field.
+
+Every door (file load, dashboard form, config editor) stores the list in
+canonical form - trimmed, de-duplicated, first mention wins. Only the two
+known names are compared; other names are stored but never compared, so
+the dashboard's checkboxes are the whole control.
 
 ## Next steps
 

@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from .backends import BackendState, InFlightHandle, State, needs_swap
 from .config import Config
 from .occupancy import busy_now
+from .shadow import ShadowTracker
 from .stats import Learner
 
 log = logging.getLogger("waypoint.router")
@@ -224,6 +225,10 @@ class Router:
         self._lock = asyncio.Lock()
         self.decisions: list[dict] = []        # recent routing reasons for dashboard
         self._dec_lock = asyncio.Lock()
+        # shadow comparison pass (0.8.15): what each enabled naive policy
+        # would have picked per dispatch, stamped on the decision row. Purely
+        # observational - never a routing input. See wp/shadow.py.
+        self._shadow = ShadowTracker()
         # completion observations (0.6.0 dashboard): one row per TERMINAL
         # request outcome (done / error / cancelled) with the facts the
         # windowed KPIs need - measured duration, output tokens, decode
@@ -1036,14 +1041,26 @@ class Router:
 
     async def _record_decision(self, job: Job, br: EtaBreakdown, reason: str,
                                alts: dict | None = None) -> None:
+        # shadow comparison (0.8.15): the same candidate set the live router
+        # scored (alts keys, config order), evaluated AFTER the pick is made -
+        # never a routing input. Off when the list is empty or holds no known
+        # policy: the row then carries no shadow field at all.
+        settings = self.config.settings
+        shadow = self._shadow.compare(
+            list(alts or {}), br.backend_id,
+            settings.shadow_strategies, settings.best_order,
+            lambda bid: self.states[bid].backend.quality)
         async with self._dec_lock:
-            self.decisions.append({
+            row = {
                 "ts": time.time(), "rid": job.rid, "model": job.model,
                 "backend": br.backend_id, "eta_s": round(br.total, 2),
                 "reason": reason, "waited_s": round(job.age_s, 2),
                 "parts": self._parts(br),
                 "alternatives": alts or {},
-            })
+            }
+            if shadow:
+                row["shadow"] = shadow
+            self.decisions.append(row)
             if len(self.decisions) > 200:
                 self.decisions = self.decisions[-200:]
 
@@ -1102,6 +1119,13 @@ class Router:
                 "by_kind": dict(self.shed_counts),
                 "last_5m": len(recent),
                 "last_shed_ts": (self._shed_ts[-1] if self._shed_ts else None)}
+
+    def shadow_summary(self) -> dict:
+        """Rolling shadow comparison for the dashboard (0.8.15): per enabled
+        policy, what it would have picked vs what routing actually chose.
+        Reads the CURRENT settings, so a hot config edit takes effect on the
+        next summary without restarting the window."""
+        return self._shadow.summary(self.config.settings.shadow_strategies)
 
     # ---------- dashboard window data (0.6.0) ----------
     def kpi_window(self, window_s: float = 300.0) -> dict:

@@ -90,7 +90,10 @@ curl -s http://localhost:4010/_status
 The dashboard's data in one JSON object: `backend_list` (config plus
 runtime facts - temperature, CPU %, RAM, VRAM, per-GPU detail when the
 engine reports a per-card array), `decisions`, `events`, `kpis`, `queued`,
-`settings`, `sparks`, `stats`. Public - no keys or secrets are included.
+`settings`, `shadow` (the shadow-comparison rollup - enabled policies,
+per-policy agreement counters and pick spread; empty when
+`shadow_strategies` is empty), `sparks`, `stats`. Public - no keys or
+secrets are included.
 
 ## Admin API
 
