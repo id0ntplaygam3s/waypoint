@@ -25,6 +25,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   implemented in code before it can be compared, so a typed name could
   only ever be ignored. The shadow field sits under a "Diagnostics"
   subheading in Live settings.
+- **Added: All on / All off buttons** beside the shadow checkboxes - set
+  every policy in one click; Save is still required, like any other edit.
+- **Changed: the decision-detail "Shadow picks" card only appears for
+  decisions that carry the comparison** - a decision recorded while the
+  pass was off no longer shows a placeholder card.
 
 ## 0.8.14 — 2026-12-31
 

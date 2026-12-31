@@ -342,6 +342,12 @@
   .sfield { margin-top: 16px; }
   .sfield > label { display: block; font-size: 13.5px; margin-bottom: 6px; }
   .sfield .why { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  /* label row with trailing convenience buttons (shadow all-on / all-off) */
+  .sfield .lblrow { display: flex; align-items: baseline; justify-content: space-between;
+                    gap: 10px; margin-bottom: 6px; }
+  .sfield .lblrow label { font-size: 13.5px; }
+  button.mini { padding: 1px 8px; font-size: 12px; }
+  .lblbtns button + button { margin-left: 6px; }
   .why.bad { color: var(--red); }
   /* sub-heading grouping fields inside a settings panel (e.g. Diagnostics) */
   .shead { margin: 22px 0 -4px; font-size: 12px; letter-spacing: .04em;
@@ -601,7 +607,13 @@
           </div>
           <div class="shead">Diagnostics</div>
           <div class="sfield">
-            <label data-tip="Which naive policies Waypoint compares against its live pick on every dispatch, as an observational baseline. Off by default - a debugging aid. The comparison never routes traffic; it only shows how far routing is from a plain load balancer.">Shadow strategies</label>
+            <div class="lblrow">
+              <label data-tip="Which naive policies Waypoint compares against its live pick on every dispatch, as an observational baseline. Off by default - a debugging aid. The comparison never routes traffic; it only shows how far routing is from a plain load balancer.">Shadow strategies</label>
+              <span class="lblbtns">
+                <button type="button" class="mini" id="s-shadow-all" data-tip="Tick every policy at once. Save still required.">All on</button>
+                <button type="button" class="mini" id="s-shadow-none" data-tip="Untick every policy at once. Save still required.">All off</button>
+              </span>
+            </div>
             <div class="row" id="shadow-checks" style="background:var(--input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px"></div>
             <div class="why">Off by default - tick to compare. Rolls up on the Routing tab; never routes traffic. New policies need code, so the checkboxes are the whole control</div>
           </div>
@@ -1858,16 +1870,20 @@ function renderDecisionDetail(boxId) {
 
   // shadow picks for THIS decision: what each enabled naive policy would have
   // chosen, and whether that matches the backend routing actually picked.
+  // The whole card only exists for decisions that carry the comparison - a
+  // decision recorded while the pass was off has nothing to show, so no card.
   const shd = d.shadow || {};
-  const shdHtml = Object.keys(shd).length
-    ? Object.entries(shd).map(([name, s]) => {
-        const mark = s.agree
-          ? '<span class="ok">&#10003; agrees</span>'
-          : '<span class="amber-t">diverges</span>';
-        return `<div class="altrow"><b class="mono">${esc(name)}</b> would pick ` +
-          `<span class="mono">${esc(s.pick)}</span> &mdash; ${mark}</div>`;
-      }).join("")
-    : '<div class="dline">shadow comparison was off for this decision</div>';
+  const shdHtml = Object.entries(shd).map(([name, s]) => {
+    const mark = s.agree
+      ? '<span class="ok">&#10003; agrees</span>'
+      : '<span class="amber-t">diverges</span>';
+    return `<div class="altrow"><b class="mono">${esc(name)}</b> would pick ` +
+      `<span class="mono">${esc(s.pick)}</span> &mdash; ${mark}</div>`;
+  }).join("");
+  const shadowCard = Object.keys(shd).length
+    ? `<div class="dcard"><h3>Shadow picks</h3>
+        <div class="dsub" data-tip="What each enabled naive policy would have chosen for this request, from the same candidate set routing scored. Observational only — it never changes where the request goes.">naive-policy counterfactual</div>${shdHtml}</div>`
+    : "";
 
   // the routing table's speed chip, spelled out: actual vs the decision-time
   // prediction (the same two numbers the Predicted/Actual run columns show)
@@ -1887,9 +1903,7 @@ function renderDecisionDetail(boxId) {
        ${bar}<div class="dline">${esc(cap)}</div>${cmpLine}
      </div>
      <div class="dcard"><h3>Alternatives</h3>
-       <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>
-      <div class="dcard"><h3>Shadow picks</h3>
-        <div class="dsub" data-tip="What each enabled naive policy would have chosen for this request, from the same candidate set routing scored. Observational only — it never changes where the request goes.">naive-policy counterfactual</div>${shdHtml}</div>`;
+       <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>${shadowCard}`;
 }
 
 function renderRoutingDetail() { renderDecisionDetail("routing-detail"); }
@@ -2501,9 +2515,26 @@ function settingsEdited() {
   setDirty(JSON.stringify(currentSettingsForm()) !== settingsSnap);
 }
 $("s-default-model").addEventListener("change", settingsEdited);
-$("shadow-checks").addEventListener("change", settingsEdited);
+$("shadow-checks").addEventListener("change", () => { settingsEdited(); shadowSyncBtns(); });
 $("s-tooltips").addEventListener("change", settingsEdited);
 $("s-tooltip-dur").addEventListener("input", settingsEdited);
+
+// all-on / all-off convenience buttons. Programmatic .checked writes never
+// fire a change event, so the dirty check and the button states are updated
+// here rather than leaning on the container listener above.
+function shadowSetAll(on) {
+  document.querySelectorAll("#shadow-checks input").forEach(cb => { cb.checked = on; });
+  settingsEdited();
+  shadowSyncBtns();
+}
+function shadowSyncBtns() {
+  const cbs = [...document.querySelectorAll("#shadow-checks input")];
+  const on = cbs.filter(cb => cb.checked).length;
+  $("s-shadow-all").disabled = on === cbs.length;
+  $("s-shadow-none").disabled = on === 0;
+}
+$("s-shadow-all").addEventListener("click", () => shadowSetAll(true));
+$("s-shadow-none").addEventListener("click", () => shadowSetAll(false));
 
 function renderSettings(keepScroll) {
   cfgSyncFromDisk();      // independent of the form below: runs even when
@@ -2537,6 +2568,7 @@ function renderSettings(keepScroll) {
     sh.dataset.sig = shSig;
     sh.innerHTML = KNOWN_SHADOWS.map(k =>
       `<label class="switch" data-tip="${esc(SHADOW_TIPS[k] || "")}"><input type="checkbox" value="${k}" ${vals.includes(k) ? "checked" : ""}> ${k}</label>`).join("");
+    shadowSyncBtns();
   }
   // tooltip prefs (0.8.2): this block only runs while the form is clean
   // (the dirty guard above), so writing the server values here is a no-op

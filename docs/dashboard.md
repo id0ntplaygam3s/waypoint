@@ -67,12 +67,14 @@ policy, the agreement % against what routing actually chose and where its
 picks landed (the spread). It hides entirely when `shadow_strategies` is
 empty.
 
-Clicking a row opens three cards under the table: the decision-time
+Clicking a row opens up to three cards under the table: the decision-time
 breakdown (queue wait, cold load, prefill, generation, and the actual
 end-to-end run against the prediction), the alternatives - what each other
-backend would have cost at that moment - and the shadow picks: what each
-enabled policy would have chosen for that dispatch and whether it agrees
-with routing. The selection is shared with the overview's
+backend would have cost at that moment - and, only for decisions recorded
+while the comparison was on, the shadow picks: what each enabled policy
+would have chosen for that dispatch and whether it agrees with routing. A
+decision with no shadow data shows no shadow card at all - there is
+nothing to compare it against. The selection is shared with the overview's
 routing preview and stays open while newer decisions arrive (the card is
 snapshotted, so a busy ring evicting the row cannot make it vanish
 mid-read). It closes only on a deliberate click: the row again, or anywhere
@@ -160,7 +162,8 @@ The tab is split into five panels:
   settings endpoint as the Advanced panel below - the door accepts every
   settings key except the denylist, so a key sent from anywhere else
   applies too. Shadow policies are checkboxes for the two known policies
-  only, off by default (a debugging aid); a new policy needs code, so a
+  only, off by default (a debugging aid), with All on / All off buttons
+  to set them in one click; a new policy needs code, so a
   typed name could never do anything. Each carries a tooltip (what it
   does, when to reach for it) and the live rollup sits on the Routing
   tab, not here. Whatever you store is trimmed and de-duplicated on
