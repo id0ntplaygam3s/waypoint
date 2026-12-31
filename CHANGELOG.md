@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.11 — 2026-12-31
+
+- **Added: Measure seeds benchmark.** The backend edit drawer carries a
+  **Measure seeds** button: it disables the backend, lets the gateway's
+  in-flight work drain, then measures raw decode and prompt-processing
+  speed against the engine with streaming probes and writes
+  `seed_decode_tps` / `seed_prefill_tps` into the config. The prior
+  enabled state is restored before the save, so the temporary disable
+  never reaches the config file; `seed_cold_load_s` is left alone (the
+  API surface cannot force an engine unload). One run at a time,
+  gateway-wide; a failed prefill probe still keeps the decode
+  measurement. New admin routes `POST` / `GET`
+  `/admin/api/backends/<id>/benchmark` (start / poll status).
+
 ## 0.8.10 — 2026-12-30
 
 - **Changed: Advanced settings panel redesigned.** One card per section
