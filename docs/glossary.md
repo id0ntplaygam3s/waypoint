@@ -38,10 +38,11 @@ Terms used across the docs, in rough order of first importance.
 - **Stickiness** - keeping one `x-waypoint-session` on the same backend for
   `stickiness_ttl_s` seconds (KV-cache warmth). The client supplies the
   header; Waypoint never issues one.
-- **Shadow strategy** - an alternative policy (round robin, fixed priority)
-  stored in `shadow_strategies` for a future comparison pass. Nothing
-  simulates or routes with them today; the list is trimmed and
-  de-duplicated on every save.
+- **Shadow strategy** - a naive policy (round robin, fixed priority) named
+  in `shadow_strategies` and compared against the live pick on every
+  dispatch, from the same candidate set the router scored. Observational
+  only: it never routes traffic. The Routing tab rolls up agreement % and
+  pick spread; the list is trimmed and de-duplicated on every save.
 - **Probe / strikes** - periodic `/health` polls; `probe_fail_strikes`
   consecutive failures flip a backend to `offline`.
 - **Discovery** - background polling of `/props` and `/v1/models` to fill

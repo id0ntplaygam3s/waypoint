@@ -62,10 +62,17 @@ prediction, green when it beat it). Filter by backend, model or outcome, or
 search a request id.
 Use this tab to answer "why did it pick that box" after the fact.
 
-Clicking a row opens two cards under the table: the decision-time breakdown
-(queue wait, cold load, prefill, generation, and the actual end-to-end run
-against the prediction) and the alternatives - what each other backend
-would have cost at that moment. The selection is shared with the overview's
+Above the table a shadow comparison strip rolls up the naive policies: per
+policy, the agreement % against what routing actually chose and where its
+picks landed (the spread). It hides entirely when `shadow_strategies` is
+empty.
+
+Clicking a row opens three cards under the table: the decision-time
+breakdown (queue wait, cold load, prefill, generation, and the actual
+end-to-end run against the prediction), the alternatives - what each other
+backend would have cost at that moment - and the shadow picks: what each
+enabled policy would have chosen for that dispatch and whether it agrees
+with routing. The selection is shared with the overview's
 routing preview and stays open while newer decisions arrive (the card is
 snapshotted, so a busy ring evicting the row cannot make it vanish
 mid-read). It closes only on a deliberate click: the row again, or anywhere
@@ -146,16 +153,18 @@ volume.
 The tab is split into five panels:
 
 - **Live settings** - editable now, applied as soon as you Save:
-  `default_model`, `best_order`, `shadow_strategies` and the dashboard
-  tooltip prefs (`tooltips_enabled`, `tooltip_duration_s` - on by
-  default; duration is how long a tip stays up, `0` = until you move
-  away). These four ride the same settings endpoint as the Advanced
-  panel below - the door accepts every settings key except the denylist,
-  so a key sent from anywhere else applies too. Each shadow
-  policy carries a tooltip (what it does, when to reach for it), and the
-  extras field gives live feedback before you press Save - duplicates,
-  overlap with the checkboxes, unknown names. Whatever you store is
-  trimmed and de-duplicated on every door.
+  `default_model`, `best_order`, the dashboard tooltip prefs
+  (`tooltips_enabled`, `tooltip_duration_s` - on by default; duration is
+  how long a tip stays up, `0` = until you move away) and, under a
+  **Diagnostics** subheading, `shadow_strategies`. These ride the same
+  settings endpoint as the Advanced panel below - the door accepts every
+  settings key except the denylist, so a key sent from anywhere else
+  applies too. Shadow policies are checkboxes for the two known policies
+  only, off by default (a debugging aid); a new policy needs code, so a
+  typed name could never do anything. Each carries a tooltip (what it
+  does, when to reach for it) and the live rollup sits on the Routing
+  tab, not here. Whatever you store is trimmed and de-duplicated on
+  every door.
 - **Config settings** - read-only summary: listen port, client keys, admin
   login, queue deadline, stickiness TTL, probe pace, request timeout and
   the watch cadence below. Most of these are editable in the Advanced

@@ -234,6 +234,17 @@
   .dline { font-size: 12.5px; color: var(--muted); }
   .altrow { padding: 5px 0; font-size: 13.5px; border-bottom: 1px solid var(--border); }
   .altrow:last-child { border-bottom: none; }
+  /* shadow comparison strip (routing tab): per-policy agreement + pick spread */
+  .shadowbar { background: var(--panel); border: 1px solid var(--border);
+              border-radius: var(--radius); padding: 10px 14px; margin-bottom: 14px; }
+  .shadowbar .sb-head { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  .shadowbar .sb-row { display: flex; align-items: baseline; gap: 10px;
+              padding: 4px 0; font-size: 13px; border-top: 1px solid var(--border); }
+  .shadowbar .sb-row:first-of-type { border-top: none; }
+  .shadowbar .sb-name { font-family: var(--mono, monospace); min-width: 130px; }
+  .shadowbar .sb-agree { min-width: 150px; }
+  .shadowbar .sb-agree b { font-weight: 600; }
+  .shadowbar .sb-spread { color: var(--muted); font-size: 12.5px; flex: 1; }
   /* full-width accent button under a table: "show all" on the routing tab,
      "show more" / "show all events" on the overview */
   #showallbtn, .widebtn { display: block; width: 100%; margin-top: 14px; padding: 9px;
@@ -332,6 +343,11 @@
   .sfield > label { display: block; font-size: 13.5px; margin-bottom: 6px; }
   .sfield .why { font-size: 12px; color: var(--muted); margin-top: 5px; }
   .why.bad { color: var(--red); }
+  /* sub-heading grouping fields inside a settings panel (e.g. Diagnostics) */
+  .shead { margin: 22px 0 -4px; font-size: 12px; letter-spacing: .04em;
+           text-transform: uppercase; color: var(--muted);
+           border-top: 1px solid var(--border); padding-top: 12px; }
+  .shead + .sfield { margin-top: 12px; }
   .advsec { border: 1px solid var(--border); border-radius: var(--radius-sm);
            background: color-mix(in srgb, var(--input) 40%, transparent);
            padding: 12px 14px 14px; margin-top: 14px; }
@@ -389,6 +405,10 @@
     main { padding: 14px 12px 18px; }
     .kpis { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
     th, td { padding: 7px 10px; }
+    /* shadow strip: name + agree on line 1, pick spread full-width on line 2
+       (three flex columns squeeze the spread into one word per line at 390px) */
+    .shadowbar .sb-row { flex-wrap: wrap; }
+    .shadowbar .sb-spread { flex-basis: 100%; }
   }
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; animation: none !important; }
@@ -472,6 +492,7 @@
       </select>
       <input id="rf-q" class="mono" data-tip="Match any part of the request id." placeholder="Search request id" aria-label="Search request id">
     </div>
+    <div id="shadow-summary" class="shadowbar" hidden></div>
     <div class="tablewrap tall" id="routing-wrap">
       <table>
         <thead><tr>
@@ -569,17 +590,6 @@
             <div class="why">Empty: quality scores decide</div>
           </div>
           <div class="sfield">
-            <label data-tip="Policy names kept for shadow comparison — stored for a future comparison pass. They never route traffic.">Shadow strategies</label>
-            <div class="row" id="shadow-checks" style="background:var(--input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px"></div>
-            <div class="why">Not simulated: stored for a future comparison
-              pass — today nothing routes or compares with them</div>
-          </div>
-          <div class="sfield">
-            <label for="s-shadow-extra" data-tip="Comma-separated policy names beyond the checkboxes — stored the same way, never routed.">Extra strategies</label>
-            <input id="s-shadow-extra" class="mono" placeholder="comma separated" autocomplete="off">
-            <div class="why" id="s-shadow-why">Optional</div>
-          </div>
-          <div class="sfield">
             <label data-tip="Hover/focus hints across the whole dashboard. Off: no tooltips anywhere.">Tooltips</label>
             <label class="switch"><input type="checkbox" id="s-tooltips" checked> Show tooltips</label>
             <div class="why">On by default</div>
@@ -588,6 +598,12 @@
             <label for="s-tooltip-dur" data-tip="How long a tooltip stays up before it hides itself - the reading window for the long ones. 0 = stay until you move away.">Tooltip duration (s)</label>
             <input id="s-tooltip-dur" class="mono" type="number" min="0" step="1" style="width:96px" autocomplete="off">
             <div class="why">Default 10; 0 = no auto-hide</div>
+          </div>
+          <div class="shead">Diagnostics</div>
+          <div class="sfield">
+            <label data-tip="Which naive policies Waypoint compares against its live pick on every dispatch, as an observational baseline. Off by default - a debugging aid. The comparison never routes traffic; it only shows how far routing is from a plain load balancer.">Shadow strategies</label>
+            <div class="row" id="shadow-checks" style="background:var(--input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px"></div>
+            <div class="why">Off by default - tick to compare. Rolls up on the Routing tab; never routes traffic. New policies need code, so the checkboxes are the whole control</div>
           </div>
           <div class="actions" style="margin-top:18px">
             <button class="accent" id="s-save" data-tip="Writes the live settings to config. Unsaved edits survive tab switches; only a reload drops them." disabled>Save changes</button>
@@ -660,11 +676,12 @@ const CSRF_KEY = "wp.admin_csrf";
 const ADMIN_TABS = ["backends", "learned", "settings"];
 const AUTO_FIELDS = ["models", "vision", "max_context", "slots", "idle_unload_s"];
 const KNOWN_SHADOWS = ["round_robin", "fixed_priority"];
-// what each policy IS and when you would reach for it (0.8.0 owner ask);
-// the row's own "why" line carries the not-simulated caveat
+// what each policy IS; used as tooltips on the settings checkboxes and the
+// Routing-tab summary strip. Both are compared against the live pick every
+// dispatch (observational only - they never route traffic).
 const SHADOW_TIPS = {
-  round_robin: "Round robin: hands requests to every online backend in even rotation, ignoring load. Use it as the simplest fair-share baseline - what a plain load balancer would do.",
-  fixed_priority: "Fixed priority: always uses the first backend that is online, in priority order. Use it when one machine is known best and should be saturated before any spill-over."
+  round_robin: "Round robin: hands requests to every online backend in even rotation, ignoring load. The simplest fair-share baseline - what a plain load balancer would do. High divergence from this is the router earning its keep.",
+  fixed_priority: "Fixed priority: always uses the first backend that is online, in priority order. Saturates one known-best machine before any spill-over; agrees with routing most when one box dominates."
 };
 
 let view = null;            // /_view payload (logged-out feed)
@@ -1688,8 +1705,43 @@ function filteredRows() {
   return rows;
 }
 
+// shadow comparison strip (routing tab): per enabled naive policy, how often
+// its blind pick coincided with the live router's, and where it would have
+// spread the load. Purely observational - the strip never feeds routing.
+function renderShadowSummary() {
+  const box = $("shadow-summary");
+  if (!box) return;
+  const sh = view && view.shadow;
+  if (!sh || !sh.enabled || !sh.enabled.length) {
+    box.hidden = true; box.innerHTML = "";       // feature off: stay quiet
+    return;
+  }
+  const rows = sh.enabled.map(name => {
+    const p = (sh.policies || {})[name] || {};
+    const compared = p.compared || 0, agreed = p.agreed || 0;
+    const spread = Object.entries(p.picks || {})
+      .sort((a, b) => b[1] - a[1])
+      .map(([bid, n]) => `${esc(bid)}&times;${n}`).join(" &middot; ");
+    const agreeTxt = compared
+      ? `<b>${p.agree_pct == null ? "&mdash;" : Math.round(p.agree_pct) + "%"}</b> agree (${agreed}/${compared})`
+      : '<span class="muted">no comparisons yet</span>';
+    return `<div class="sb-row">
+      <span class="sb-name" data-tip="${esc(SHADOW_TIPS[name] || name)}">${esc(name)}</span>
+      <span class="sb-agree">${agreeTxt}</span>
+      <span class="sb-spread">${spread ? "would pick: " + spread : ""}</span>
+    </div>`;
+  }).join("");
+  const unsup = (sh.unsupported || []).length
+    ? ` <span class="muted">(not compared: ${sh.unsupported.map(esc).join(", ")})</span>` : "";
+  box.innerHTML =
+    `<div class="sb-head">Shadow comparison &mdash; what each naive policy would have done per dispatch, against what routing actually chose. Observational only; never routes traffic.${unsup}</div>` +
+    rows;
+  box.hidden = false;
+}
+
 function renderRouting(keepScroll) {
   if (!view) return;
+  renderShadowSummary();
   // filter option lists (rebuild only when the choice set changes); a
   // filter naming a backend/model that no longer exists falls back to all
   const bids = orderedBackends().map(b => b.id);
@@ -1804,9 +1856,18 @@ function renderDecisionDetail(boxId) {
       : `<div class="altrow"><span class="mono">${esc(bid)}</span> · ${esc(fmtS(eta))}</div>`).join("")
     : '<div class="dline">no alternatives recorded for this decision</div>';
 
-  // (shadow strategies are deliberately NOT shown here: they are never
-  // simulated, so this card used to repeat "there is nothing to compare" on
-  // every single request — Settings already explains the stored list)
+  // shadow picks for THIS decision: what each enabled naive policy would have
+  // chosen, and whether that matches the backend routing actually picked.
+  const shd = d.shadow || {};
+  const shdHtml = Object.keys(shd).length
+    ? Object.entries(shd).map(([name, s]) => {
+        const mark = s.agree
+          ? '<span class="ok">&#10003; agrees</span>'
+          : '<span class="amber-t">diverges</span>';
+        return `<div class="altrow"><b class="mono">${esc(name)}</b> would pick ` +
+          `<span class="mono">${esc(s.pick)}</span> &mdash; ${mark}</div>`;
+      }).join("")
+    : '<div class="dline">shadow comparison was off for this decision</div>';
 
   // the routing table's speed chip, spelled out: actual vs the decision-time
   // prediction (the same two numbers the Predicted/Actual run columns show)
@@ -1826,7 +1887,9 @@ function renderDecisionDetail(boxId) {
        ${bar}<div class="dline">${esc(cap)}</div>${cmpLine}
      </div>
      <div class="dcard"><h3>Alternatives</h3>
-       <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>`;
+       <div class="dsub" data-tip="Each backend's predicted end-to-end time at decision time — the chosen backend won this comparison.">predicted total</div>${altHtml}</div>
+      <div class="dcard"><h3>Shadow picks</h3>
+        <div class="dsub" data-tip="What each enabled naive policy would have chosen for this request, from the same candidate set routing scored. Observational only — it never changes where the request goes.">naive-policy counterfactual</div>${shdHtml}</div>`;
 }
 
 function renderRoutingDetail() { renderDecisionDetail("routing-detail"); }
@@ -2413,40 +2476,16 @@ let settingsDirty = false;
 let settingsSnap = "";
 
 function currentSettingsForm() {
+  // shadow_strategies is exactly the checked known policies - there is no
+  // free-text extras field any more: a policy has to be implemented in code
+  // before it can be compared, so a typed name could only ever be ignored.
   const shadow = [...document.querySelectorAll("#shadow-checks input:checked")].map(cb => cb.value);
-  const extra = $("s-shadow-extra").value.split(",").map(s => s.trim()).filter(Boolean)
-    .filter(s => !shadow.includes(s));
   const order = [...document.querySelectorAll("#best-order .orderrow")].map(r => r.dataset.bid);
   return { default_model: $("s-default-model").value,
            best_order: order,
-           shadow_strategies: [...shadow, ...extra],
+           shadow_strategies: shadow,
            tooltips_enabled: $("s-tooltips").checked,
            tooltip_duration_s: Math.max(0, Number($("s-tooltip-dur").value) || 0) };
-}
-
-// live validity feedback for the extras field: the server stores the
-// canonical list (trimmed, de-duplicated - wp/config.py); this tells the
-// operator what Save will actually persist before they press it
-function shadowExtrasFeedback() {
-  const why = $("s-shadow-why");
-  const names = $("s-shadow-extra").value.split(",")
-    .map(s => s.trim()).filter(Boolean);
-  if (!names.length) { why.textContent = "Optional"; return; }
-  const counts = {};
-  names.forEach(n => { counts[n] = (counts[n] || 0) + 1; });
-  const notes = [];
-  const inner = Object.keys(counts).filter(n => counts[n] > 1);
-  if (inner.length) notes.push("listed twice - stored once");
-  const checked = [...document.querySelectorAll("#shadow-checks input:checked")]
-    .map(cb => cb.value);
-  const dupes = [...new Set(names)].filter(n => checked.includes(n));
-  if (dupes.length) notes.push("also checked above - stored once");
-  const unknown = [...new Set(names)]
-    .filter(n => !KNOWN_SHADOWS.includes(n));
-  if (unknown.length)
-    notes.push("not a known policy - stored as-is, never routed");
-  why.textContent = notes.length ? notes.join("; ")
-                                  : "stored as-is, never routed";
 }
 
 function setDirty(on) {
@@ -2459,11 +2498,9 @@ function setDirty(on) {
 // listeners attach once - auto-refresh can neither accumulate duplicates nor
 // steal focus from a field being edited
 function settingsEdited() {
-  shadowExtrasFeedback();
   setDirty(JSON.stringify(currentSettingsForm()) !== settingsSnap);
 }
 $("s-default-model").addEventListener("change", settingsEdited);
-$("s-shadow-extra").addEventListener("input", settingsEdited);
 $("shadow-checks").addEventListener("change", settingsEdited);
 $("s-tooltips").addEventListener("change", settingsEdited);
 $("s-tooltip-dur").addEventListener("input", settingsEdited);
@@ -2500,8 +2537,6 @@ function renderSettings(keepScroll) {
     sh.dataset.sig = shSig;
     sh.innerHTML = KNOWN_SHADOWS.map(k =>
       `<label class="switch" data-tip="${esc(SHADOW_TIPS[k] || "")}"><input type="checkbox" value="${k}" ${vals.includes(k) ? "checked" : ""}> ${k}</label>`).join("");
-    $("s-shadow-extra").value = vals.filter(v => !KNOWN_SHADOWS.includes(v)).join(", ");
-    shadowExtrasFeedback();
   }
   // tooltip prefs (0.8.2): this block only runs while the form is clean
   // (the dirty guard above), so writing the server values here is a no-op
