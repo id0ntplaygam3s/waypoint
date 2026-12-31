@@ -3,6 +3,44 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.11 — 2026-12-31
+
+- **Added: Measure seeds benchmark.** The backend edit drawer carries a
+  **Measure seeds** button: it disables the backend, lets the gateway's
+  in-flight work drain, then measures raw decode and prompt-processing
+  speed against the engine with streaming probes and writes
+  `seed_decode_tps` / `seed_prefill_tps` into the config. The prior
+  enabled state is restored before the save, so the temporary disable
+  never reaches the config file; `seed_cold_load_s` is left alone (the
+  API surface cannot force an engine unload). One run at a time,
+  gateway-wide; a failed prefill probe still keeps the decode
+  measurement. New admin routes `POST` / `GET`
+  `/admin/api/backends/<id>/benchmark` (start / poll status).
+- **Changed: Measure seeds probes strengthened.** The decode probe is now
+  a discarded warm-up plus three 256-token streaming completions with the
+  median winning (was: a single 64-token request whose sub-second window
+  let per-chunk jitter dominate), and the decode prompt counts to two
+  hundred so the window is never cut short by the model finishing its
+  answer early. The prefill probe takes two samples per prompt size
+  (fastest time-to-first-chunk wins) and scales its large anchor to a
+  quarter of the backend's context window, clamped to 4,300-32,768
+  tokens, because the router extrapolates the measured slope to
+  arbitrary job sizes - a shallow-only slope under-prices deep requests.
+  Every prefill sample carries a fresh unique tag so the engines' prefix
+  caches can never answer it. Failed reps and samples are skipped; a
+  phase only errors when nothing usable remains. The dashboard poll
+  deadline covers the longer worst case.
+- **Changed: Measure seeds is interruption-safe.** The temporary
+  disable is now restore-and-persist on every ending path: a config
+  save that lands during a run can no longer leave the backend
+  disabled on disk. An intent marker (`bench-intent.json` next to the
+  config file) records the pre-bench enabled state before the disable;
+  if the process dies mid-run (SIGKILL, crash, power loss) the next
+  startup restores exactly that recorded state - a backend disabled
+  before the benchmark stays disabled, one enabled stays enabled - and
+  clears the marker. Graceful endings (success, error, app shutdown)
+  restore, persist and clear without the marker ever mattering.
+
 ## 0.8.10 — 2026-12-30
 
 - **Changed: Advanced settings panel redesigned.** One card per section
