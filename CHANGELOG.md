@@ -3,6 +3,19 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.13 — 2026-12-31
+
+- **Added: PCIe link facts on the backend cards.** The overview card now
+  shows the PCIe generation ceiling and lane width of each box's slowest
+  card (e.g. `3.0 · x8`), with the per-card detail and sampled RX/TX
+  throughput in the tooltip. The current generation idles down between
+  requests, so the ceiling is the stable display figure. Both engine
+  payload shapes parse: per-card `pcie_*` keys in `hardware.gpus[]`
+  (Strata 0.2.x / Basalt) and `gpu_pcie_*` flat scalars (older Strata
+  builds); engines that report no PCIe facts show a dash. The fields also
+  ride `/_view` and `/_status` (`pcie_gen_max`, `pcie_width`,
+  `pcie_rx_mb`, `pcie_tx_mb`).
+
 ## 0.8.12 — 2026-12-31
 
 - **Changed: Measure seeds decodes the worst-case regime.** The decode

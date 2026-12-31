@@ -1381,6 +1381,31 @@ function renderCards(keepScroll) {
       ? "Engine-reported GPU temperature — the hottest card; the thermal guard keys on it. Per card: " +
         cards.map(g => `GPU ${g.index ?? "?"} ${fmt1(g.temp_c)} °C`).join(", ") + "."
       : "Engine-reported GPU temperature, when available. Every backend is polled on the slow thermal cadence, guarded or not.";
+    // PCIe link (0.8.13): the generation CEILING and lane width — the
+    // current gen idles down between requests, so the ceiling is the
+    // stable figure. Headline = slowest card (server-side aggregation);
+    // per-card detail and sampled throughput ride in the tooltip.
+    const genV = s.pcie_gen_max ?? b.pcie_gen_max;
+    const widthV = s.pcie_width ?? b.pcie_width;
+    const rxV = s.pcie_rx_mb ?? b.pcie_rx_mb;
+    const txV = s.pcie_tx_mb ?? b.pcie_tx_mb;
+    const pcieParts = [];
+    if (genV != null) pcieParts.push(Number(genV).toFixed(1));
+    if (widthV != null) pcieParts.push("x" + widthV);
+    const pcieCards = (b.gpus || []).filter(g => g &&
+      (g.pcie_gen_max != null || g.pcie_width != null));
+    let pcieTip = "PCIe link: the generation ceiling and lane width of the slowest card. The current generation idles down between requests, so the ceiling is the stable figure.";
+    if (pcieCards.length > 1) {
+      pcieTip += " Per card: " + pcieCards.map(g =>
+        `GPU ${g.index ?? "?"} PCIe ${g.pcie_gen_max != null ? Number(g.pcie_gen_max).toFixed(1) : "?"} x${g.pcie_width ?? "?"}`
+      ).join(", ") + ".";
+    }
+    if (rxV != null || txV != null) {
+      const thr = [];
+      if (rxV != null) thr.push("RX " + fmt1(rxV) + " MB/s");
+      if (txV != null) thr.push("TX " + fmt1(txV) + " MB/s");
+      pcieTip += " Throughput sampled at the last poll: " + thr.join(", ") + ".";
+    }
     const facts = [
       ["Slots", `${s.active ?? 0}/${s.slots ?? eff.slots ?? b.slots ?? "?"}`,
         "Requests in flight / total slots. Auto follows the engine's report; a manual value wins."],
@@ -1395,6 +1420,7 @@ function renderCards(keepScroll) {
           ? fmtBytes(s.vram_used ?? b.vram_used) + " / " + fmtBytes(s.vram_total ?? b.vram_total)
           : "—",
         "Engine-reported VRAM used / total, summed over the cards on multi-GPU boxes."],
+      ["PCIe", pcieParts.length ? pcieParts.join(" · ") : "—", pcieTip],
       ["CPU", (s.cpu_pct ?? b.cpu_pct) != null ? fmt1(s.cpu_pct ?? b.cpu_pct) + "%" : "—",
         "System-wide CPU utilization as reported by the engine. Engines report one number — no per-socket or per-core breakdown exists."],
       ["RAM", (s.ram_used ?? b.ram_used) != null && (s.ram_total ?? b.ram_total) != null

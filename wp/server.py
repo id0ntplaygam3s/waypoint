@@ -113,6 +113,12 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
         d["vram_total"] = st.vram_total
         d["power_w"] = st.power_w
         d["gpu_count"] = st.gpu_count
+        # PCIe link facts (0.8.13): generation ceiling + lane width of the
+        # slowest card, RX/TX summed; per-card detail rides in gpus.
+        d["pcie_gen_max"] = st.pcie_gen_max
+        d["pcie_width"] = st.pcie_width
+        d["pcie_rx_mb"] = st.pcie_rx_mb
+        d["pcie_tx_mb"] = st.pcie_tx_mb
         # engine-reported occupancy (opt-in poll): last reading, raw engine
         # state string, when it was read (age), and the recent-job duration
         # median the router prices invisible work with. The router acts on
@@ -775,6 +781,10 @@ class App:
                                "gpu_util": st.gpu_util,
                                "vram_used": st.vram_used,
                                "vram_total": st.vram_total,
+                               "pcie_gen_max": st.pcie_gen_max,
+                               "pcie_width": st.pcie_width,
+                               "pcie_rx_mb": st.pcie_rx_mb,
+                               "pcie_tx_mb": st.pcie_tx_mb,
                                "occ_busy": st.occ_busy,
                                "occ_state": st.occ_state,
                                "occ_seen": st.occ_seen,

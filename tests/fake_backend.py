@@ -206,13 +206,18 @@ class FakeEngine:
         self.gpu_temp = None
         # Per-GPU array for /metrics' hardware.gpus (Strata 0.2.x and Basalt
         # shape; hardware facts tests, 0.6.9): list of dicts carrying
-        # index/temp/util/mem_used/mem_total/power. Empty = key absent.
+        # index/temp/util/mem_used/mem_total/power/pcie_*. Empty = key
+        # absent. Per-card PCIe fields ride through raw (0.8.13).
         self.gpus: list = []
         # CPU utilization % and host RAM bytes for /metrics' hardware.cpu /
         # ram_used / ram_total (hardware facts tests, 0.6.9). None = absent.
         self.cpu = None
         self.ram_used = None
         self.ram_total = None
+        # Flat-shape PCIe link levers (0.8.13): dict with any of
+        # gen_max/width/rx_mb/tx_mb -> emitted as hardware.gpu_pcie_*
+        # (older Strata builds' flat shape). None = keys absent.
+        self.pcie = None
         # stretch non-stream completions (mid-flight admin drills)
         self.slow_s = 0.0
         self.requests_started = 0
@@ -574,7 +579,8 @@ class FakeEngine:
         # shape (Strata 0.1.x); gpus = per-card array shape (Strata 0.2.x /
         # Basalt). Both can coexist: real 0.2.x emits the array plus flat
         # summaries, and the parser must prefer per-card values. cpu /
-        # ram_used / ram_total ride along when leved (hardware facts, 0.6.9).
+        # ram_used / ram_total ride along when leved (hardware facts, 0.6.9);
+        # the pcie dict emits the flat gpu_pcie_* keys (0.8.13).
         hw = {}
         if self.gpu_temp is not None:
             hw["gpu_temp"] = self.gpu_temp
@@ -586,6 +592,11 @@ class FakeEngine:
             hw["ram_used"] = self.ram_used
         if self.ram_total is not None:
             hw["ram_total"] = self.ram_total
+        if self.pcie:
+            for k in ("gen_max", "width", "rx_mb", "tx_mb"):
+                v = self.pcie.get(k)
+                if v is not None:
+                    hw[f"gpu_pcie_{k}"] = v
         if hw:
             m["hardware"] = hw
         return m

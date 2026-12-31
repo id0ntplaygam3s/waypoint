@@ -147,6 +147,52 @@ def test_parse_hardware_array_junk_entries_are_skipped():
     assert hw["gpus"][1]["vram_used"] == 1 << 30
 
 
+def test_parse_hardware_pcie_per_card_shape():
+    """0.8.13: PCIe link facts from the per-card array. The headline link
+    is the SLOWEST card (same worst-case philosophy as the hottest temp),
+    RX/TX summed; per-card detail keeps each card's own numbers as ints."""
+    body = {"hardware": {"gpus": [
+        {"index": 0, "pcie_gen_max": 4, "pcie_width": 16,
+         "pcie_rx_mb": 120.0, "pcie_tx_mb": 45.5},
+        {"index": 1, "pcie_gen_max": 3, "pcie_width": 8,
+         "pcie_rx_mb": 30.0, "pcie_tx_mb": 12.0},
+    ]}}
+    hw = parse_hardware(body)
+    assert hw["pcie_gen_max"] == 3               # slowest link headlines
+    assert hw["pcie_width"] == 8
+    assert hw["pcie_rx_mb"] == pytest.approx(150.0)
+    assert hw["pcie_tx_mb"] == pytest.approx(57.5)
+    assert hw["gpus"][0]["pcie_gen_max"] == 4
+    assert isinstance(hw["gpus"][0]["pcie_gen_max"], int)
+    assert hw["gpus"][1]["pcie_width"] == 8
+
+
+def test_parse_hardware_pcie_flat_shape():
+    """0.8.13: flat-shape engines (older Strata builds) prefix the same
+    facts gpu_pcie_*; gen/width convert to int, rates stay float."""
+    hw = parse_hardware({"hardware": {
+        "gpu_pcie_gen_max": 3, "gpu_pcie_width": 8,
+        "gpu_pcie_rx_mb": 12.5, "gpu_pcie_tx_mb": 3.0}})
+    assert hw["pcie_gen_max"] == 3
+    assert hw["pcie_width"] == 8
+    assert hw["pcie_rx_mb"] == pytest.approx(12.5)
+    assert hw["pcie_tx_mb"] == pytest.approx(3.0)
+
+
+def test_parse_hardware_pcie_junk_is_no_reading():
+    """Same door policy per field: bools and out-of-range links are noise;
+    an engine reporting no PCIe facts leaves the fields None."""
+    hw = parse_hardware({"hardware": {
+        "gpu_pcie_gen_max": True, "gpu_pcie_width": 0,
+        "gpu_pcie_rx_mb": 1e9}})
+    assert hw["pcie_gen_max"] is None
+    assert hw["pcie_width"] is None
+    assert hw["pcie_rx_mb"] is None
+    hw2 = parse_hardware({"hardware": {"gpu_temp": 50.0}})
+    assert hw2["pcie_gen_max"] is None
+    assert hw2["pcie_width"] is None
+
+
 # ---------- the latch ----------
 
 def mk_guarded(bid="a", **kw):
@@ -336,6 +382,24 @@ async def test_poll_facts_are_a_snapshot_temp_is_not():
     await _poll_with(g, st, (200, {"hardware": {"gpu_temp": None}}))
     assert st.temp_c == 95.0, "temp keeps the last reading (latch stability)"
     assert st.cpu_pct is None, "facts follow the fresh snapshot"
+
+
+async def test_poll_stores_pcie_link_facts():
+    """0.8.13: the same poll stores the PCIe link facts on state - flat
+    shape first, then an array poll replacing them with the slowest-card
+    aggregation. Snapshot semantics: an unreported field clears to None."""
+    g = ThermalGuard({}, interval=20.0)
+    st = mk_state("a")
+    await _poll_with(g, st, (200, {"hardware": {
+        "gpu_pcie_gen_max": 4, "gpu_pcie_width": 16,
+        "gpu_pcie_rx_mb": 100.0, "gpu_pcie_tx_mb": 40.0}}))
+    assert (st.pcie_gen_max, st.pcie_width) == (4, 16)
+    assert st.pcie_rx_mb == pytest.approx(100.0)
+    await _poll_with(g, st, (200, {"hardware": {"gpus": [
+        {"index": 0, "pcie_gen_max": 4, "pcie_width": 16},
+        {"index": 1, "pcie_gen_max": 3, "pcie_width": 8}]}}))
+    assert st.pcie_gen_max == 3 and st.pcie_width == 8
+    assert st.pcie_rx_mb is None, "no rx reported -> snapshot clears it"
 
 
 # ---------- config door ----------
@@ -536,7 +600,8 @@ async def test_e2e_hardware_facts_reach_the_feeds(
         fake_launcher, waypoint_launcher, tmp_path):
     """0.6.9: a Basalt-style per-card array engine publishes its facts on
     /_view (dashboard feed) and /_status (ops slice), and the guard keys
-    on the hottest card end to end."""
+    on the hottest card end to end. 0.8.13: the PCIe link facts ride the
+    same path - slowest card headlines, RX/TX summed."""
     box = fake_launcher(decode_tps=100)
     cfg = _make_cfg([("box", box, 100)])
     base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
@@ -544,9 +609,13 @@ async def test_e2e_hardware_facts_reach_the_feeds(
     async with _client(base) as c:
         await box.lever(c, gpus=[
             {"index": 0, "temp": 66, "util": 98, "mem_used": 1 << 30,
-             "mem_total": 2 << 30, "power": 100.0},
+             "mem_total": 2 << 30, "power": 100.0,
+             "pcie_gen_max": 4, "pcie_width": 16,
+             "pcie_rx_mb": 120.0, "pcie_tx_mb": 45.5},
             {"index": 1, "temp": 92, "util": 40, "mem_used": 1 << 30,
-             "mem_total": 2 << 30, "power": 100.0}],
+             "mem_total": 2 << 30, "power": 100.0,
+             "pcie_gen_max": 3, "pcie_width": 8,
+             "pcie_rx_mb": 30.0, "pcie_tx_mb": 12.0}],
             cpu=33.0, ram_used=8 << 30, ram_total=32 << 30)
         st = await _wait_status(c, "box", lambda e: e["temp_c"] == 92.0)
         assert st["thermal_hold"]                    # 92 >= default disable 90
@@ -562,6 +631,11 @@ async def test_e2e_hardware_facts_reach_the_feeds(
         assert b["gpu_util"] == pytest.approx(69.0)
         assert b["gpu_count"] is None                # fake emits no hardware_static
         assert [g["temp_c"] for g in b["gpus"]] == [66.0, 92.0]
+        assert b["pcie_gen_max"] == 3                # slowest link headlines
+        assert b["pcie_width"] == 8
+        assert b["pcie_rx_mb"] == pytest.approx(150.0)
+        assert [g["pcie_width"] for g in b["gpus"]] == [16, 8]
+        assert st["pcie_gen_max"] == 3               # the ops slice too
 
 
 async def test_e2e_served_dashboard_pins_the_held_chip(

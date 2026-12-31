@@ -531,3 +531,21 @@ def test_backend_dict_family_service_beats_stored_fingerprint():
                  engine="basalt")
     d3 = _backend_dict(b2, public=False, st=st)
     assert d3["family"] == "basalt"
+
+
+def test_backend_dict_carries_pcie_link_facts():
+    """0.8.13: the PCIe link facts ride the feed door like the other
+    hardware scalars - present on both the public and admin dicts."""
+    from wp.config import Backend
+    from wp.server import _backend_dict
+    st = mk_state("a")
+    st.pcie_gen_max = 3
+    st.pcie_width = 8
+    st.pcie_rx_mb = 12.5
+    st.pcie_tx_mb = 4.0
+    b = Backend(id="a", name="A", base_url="http://192.0.2.10/v1")
+    for public in (True, False):
+        d = _backend_dict(b, public=public, st=st)
+        assert d["pcie_gen_max"] == 3 and d["pcie_width"] == 8
+        assert d["pcie_rx_mb"] == pytest.approx(12.5)
+        assert d["pcie_tx_mb"] == pytest.approx(4.0)
