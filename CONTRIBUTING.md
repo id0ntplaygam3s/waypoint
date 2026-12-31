@@ -97,3 +97,11 @@ conventions plus a documentation routing table and the pre-PR checks.
 5. Describe what and why in the PR; link any issue.
 6. The maintainer reviews and merges — `main` is protected, so every change
    lands through a pull request.
+
+## Dev lane
+
+The `dev` branch is the testing lane: every push builds the image and
+pushes it as `waypoint:dev` (see `.github/workflows/dev.yml`), which never
+touches `latest` or version tags. Try changes against `:dev` first; when
+one earns its place, open a `dev` -> `main` pull request and ship it with a
+`v*` tag through the normal release flow.
