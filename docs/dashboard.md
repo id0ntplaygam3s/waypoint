@@ -21,23 +21,29 @@ rate. Below them, one card per backend: state badge (a thermal-held box
 shows an amber "Held" instead of its probe state until the guard releases
 it), an engine-family chip next to the name (a pinned `engine` label, the
 engine's self-reported `/health` service, or a fingerprint of its reports -
-see [compatibility.md](compatibility.md)), slots in use, learned
-decode speed, probe latency, GPU temperature for every backend whose engine
+see [compatibility.md](compatibility.md)), and a 3×3 grid of facts: slots
+in use, learned decode speed, GPU temperature for every backend whose engine
 reports one - the hottest card on multi-GPU boxes, with each card's own
-reading in the tooltip - the temperature at which a configured thermal
-guard holds the box out of routing (a dash when no guard is set), VRAM
-used/total, the PCIe link (generation ceiling and lane width of the
-slowest card — the current generation idles down between requests, so the
-ceiling is the stable figure; per-card detail and sampled RX/TX in the
-tooltip), system-wide CPU utilisation, host RAM used/total, last request
-age, and an hourly decode-speed sparkline. While a box is actively working
+reading in the tooltip - GPU utilisation (the mean across cards, per-card
+readings in the tooltip), VRAM used/total, board power (summed across cards,
+per-card readings in the tooltip), the PCIe link (generation ceiling and
+lane width of the slowest card — the current generation idles down between
+requests, so the ceiling is the stable figure; per-card detail and sampled
+RX/TX in the tooltip), host RAM used/total, and last request age. A ⋯
+button opens the quieter facts in a small menu: probe latency, the
+configured thermal-guard temperature (a dash when no guard is set),
+system-wide CPU utilisation, and learned cold-load time. An hourly
+decode-speed sparkline sits below the grid. While a box is actively working
 (and occupancy polling is on — `occupancy_interval_s`), the sparkline area
 swaps for a live progress strip built from the engine's own current-job
 report: the phase, elapsed time, generation speed, how many jobs wait
 inside the engine, and a progress bar — generated tokens against the
 client's `max_tokens` cap, or the prompt prefill while the prompt is read
-(an animated indeterminate bar when the engine reports no cap). Idle — or
-a stale reading — keeps the hourly sparkline exactly as before.
+(an animated indeterminate bar when the engine reports no cap). Basalt-shape
+engines also report the job's KV-cache occupancy, shown as a second,
+quieter bar: KV tokens held (prompt plus generated) against the engine's
+context capacity. Idle — or a stale reading — keeps the hourly sparkline
+exactly as before.
 
 Below the cards, a routing preview: the five newest routing decisions in
 the same columns as the Routing tab. Rows are clickable and open the same

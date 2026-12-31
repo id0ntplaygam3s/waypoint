@@ -148,6 +148,7 @@
           border-radius: var(--radius); padding: 14px 16px; min-width: 0; }
   .card .top { display: flex; align-items: center; justify-content: space-between;
           gap: 10px; }
+  .card .top-right { display: flex; align-items: center; gap: 6px; flex: none; }
   .card .name { font-weight: 600; font-size: 15px; overflow: hidden;
           text-overflow: ellipsis; white-space: nowrap; }
   .card .reason { color: var(--muted); font-size: 12.5px; margin-top: 3px;
@@ -182,6 +183,11 @@
           to { transform: translateX(400%); } }
   .live-lab { flex: none; font: 11.5px var(--mono); color: var(--muted);
           white-space: nowrap; }
+  /* second bar: KV-cache context fill (0.8.14) - quieter than the job
+     progress bar above it: thinner track, no glow */
+  .live-track.kv { height: 4px; }
+  .live-fill.kv { background: color-mix(in srgb, var(--accent) 55%, var(--muted));
+          box-shadow: none; }
 
   /* ---- tables ----------------------------------------------------------- */
   .tablewrap { overflow: auto; border: 1px solid var(--border);
@@ -271,6 +277,12 @@
            border: none; color: var(--red); padding: 7px 10px; font-size: 13px;
            border-radius: var(--radius-sm); cursor: pointer; }
   .bmenu button:hover { background: var(--raised); }
+  /* card ⋯ menu (0.8.14): read-only fact rows, not actions */
+  .bmenu.cardmenu { min-width: 230px; padding: 6px 4px; }
+  .cardmenu .cm-row { display: flex; align-items: baseline;
+          justify-content: space-between; gap: 14px; padding: 6px 10px; }
+  .cardmenu .cm-row span { color: var(--muted); font-size: 12.5px; }
+  .cardmenu .cm-row b { font: 500 13px var(--mono); white-space: nowrap; }
 
   /* ---- modals ------------------------------------------------------------- */
   #overlay { position: fixed; inset: 0; background: rgba(4, 6, 10, .62);
@@ -698,6 +710,12 @@ function fmtBytes(v) {                   // bytes -> GiB/MiB, engine reports
   if (b >= 1 << 30) return (b / (1 << 30)).toFixed(1) + " GiB";
   if (b >= 1 << 20) return (b / (1 << 20)).toFixed(0) + " MiB";
   return b + " B";
+}
+function fmtTok(v) {                     // token counts: exact while small,
+  if (v == null || isNaN(v)) return "—";   // K above ~10K (context sizes)
+  const n = Number(v);
+  return n >= 10240 ? Math.round(n / 1024) + "K"
+    : n.toLocaleString("en-US");
 }
 // elapsed-seconds -> "3m ago" (the feeds carry BOTH timestamps and elapsed
 // durations - /_status last_busy_s is seconds-since, decisions ts is a stamp)
@@ -1307,6 +1325,7 @@ function sparkSvg(pts) {
 const PHASE_TEXT = {
   generating: "Generating", reading: "Reading prompt",
   loading: "Loading model", queued: "Queued", draining: "Draining",
+  answering: "Answering",   // Basalt's phase word (live-verified 2026-12-31)
 };
 function liveStrip(s) {
   const p = s.occ_live;
@@ -1339,7 +1358,7 @@ function liveStrip(s) {
   }
   const seen = s.occ_seen != null
     ? agoDur(Date.now() / 1000 - s.occ_seen) : "unknown";
-  const tip = "Engine-reported live progress (GET /metrics, last seen " +
+  let tip = "Engine-reported live progress (GET /metrics, last seen " +
     seen + "). Bar: tokens generated against the client's max_tokens cap, " +
     "or prompt prefill while the prompt is read. Queued counts jobs " +
     "waiting inside the engine.";
@@ -1347,11 +1366,24 @@ function liveStrip(s) {
     ? `<div class="live-row"><div class="live-track">${fill}</div>` +
       (lab ? `<span class="live-lab">${esc(lab)}</span>` : "") + `</div>`
     : "";
+  // context fill (0.8.14): KV-cache tokens the job holds against the
+  // engine's capacity. Basalt-shape engines report live.kv; Strata's live
+  // block has no kv key, so the row simply is not there when it is absent
+  // - never a guess from prompt_tokens alone.
+  let ctxRow = "";
+  if (p.kv_used != null && p.kv_cap) {
+    const pct = Math.min(100, p.kv_used / p.kv_cap * 100);
+    ctxRow = `<div class="live-row"><div class="live-track kv">` +
+      `<div class="live-fill kv" style="width:${pct.toFixed(1)}%"></div></div>` +
+      `<span class="live-lab">ctx ${fmtTok(p.kv_used)} / ${fmtTok(p.kv_cap)}</span></div>`;
+    tip += " Lower bar: KV-cache tokens the current job holds (prompt " +
+      "plus generated) against the engine's context capacity.";
+  }
   return `<div class="live" data-tip="${esc(tip)}">
     <div class="live-top"><span class="live-dot"></span>
       <span class="live-phase">${esc(phase)}</span>
       <span class="live-meta">${meta.join(" · ")}</span></div>
-    ${row}
+    ${row}${ctxRow}
   </div>`;
 }
 
@@ -1372,7 +1404,6 @@ function renderCards(keepScroll) {
     const strip = liveStrip(s);
     const eff = b.effective || {};
     const decode = learned.decode_tps;
-    const cold = learned.cold_load_s;
     // multi-GPU boxes: the headline temp is the hottest card (that is what
     // the guard keys on); the per-card values ride in the tooltip
     const tempV = s.temp_c ?? b.temp_c;
@@ -1406,34 +1437,48 @@ function renderCards(keepScroll) {
       if (txV != null) thr.push("TX " + fmt1(txV) + " MB/s");
       pcieTip += " Throughput sampled at the last poll: " + thr.join(", ") + ".";
     }
+    // GPU utilisation + board power (0.8.14): the same aggregations the
+    // thermal poll publishes - util is the mean across cards, power the
+    // sum; per-card readings ride in the tooltips
+    const utilV = s.gpu_util ?? b.gpu_util;
+    const utilCards = (b.gpus || []).filter(g => g && g.util_pct != null);
+    let utilTip = "Engine-reported GPU utilisation — the mean across the cards on multi-GPU boxes.";
+    if (utilCards.length > 1) {
+      utilTip += " Per card: " + utilCards.map(g =>
+        `GPU ${g.index ?? "?"} ${Math.round(g.util_pct)}%`).join(", ") + ".";
+    }
+    const powV = b.power_w;
+    const powCards = (b.gpus || []).filter(g => g && g.power_w != null);
+    let powTip = "Engine-reported board power draw — summed across the cards on multi-GPU boxes.";
+    if (powCards.length > 1) {
+      powTip += " Per card: " + powCards.map(g =>
+        `GPU ${g.index ?? "?"} ${fmt1(g.power_w)} W`).join(", ") + ".";
+    }
     const facts = [
       ["Slots", `${s.active ?? 0}/${s.slots ?? eff.slots ?? b.slots ?? "?"}`,
         "Requests in flight / total slots. Auto follows the engine's report; a manual value wins."],
       ["Decode", decode ? fmt1(decode) + " t/s" : "—",
         "Learned steady-state generation speed — the config seed stands in until samples arrive."],
-      ["Latency", s.latency_ms ? fmtNum(s.latency_ms) + " ms" : "—",
-        "Probe round-trip latency to the engine's /health."],
       ["GPU temp", tempV != null ? fmt1(tempV) + " °C" : "—", tempTip],
-      ["Temp limit", b.thermal_guard ? fmt1(b.thermal_disable_c) + " °C" : "-",
-        "Temperature at which the thermal guard holds this box out of routing. '-' = no guard configured, nothing is enforced."],
+      ["GPU util", utilV != null ? fmt1(utilV) + "%" : "—", utilTip],
       ["VRAM", (s.vram_used ?? b.vram_used) != null && (s.vram_total ?? b.vram_total) != null
           ? fmtBytes(s.vram_used ?? b.vram_used) + " / " + fmtBytes(s.vram_total ?? b.vram_total)
           : "—",
         "Engine-reported VRAM used / total, summed over the cards on multi-GPU boxes."],
+      ["Power", powV != null ? fmtNum(powV) + " W" : "—", powTip],
       ["PCIe", pcieParts.length ? pcieParts.join(" · ") : "—", pcieTip],
-      ["CPU", (s.cpu_pct ?? b.cpu_pct) != null ? fmt1(s.cpu_pct ?? b.cpu_pct) + "%" : "—",
-        "System-wide CPU utilization as reported by the engine. Engines report one number — no per-socket or per-core breakdown exists."],
       ["RAM", (s.ram_used ?? b.ram_used) != null && (s.ram_total ?? b.ram_total) != null
           ? fmtBytes(s.ram_used ?? b.ram_used) + " / " + fmtBytes(s.ram_total ?? b.ram_total)
           : "—",
         "Host memory used / total, as reported by the engine."],
-      ["Cold load", cold ? fmtS(cold) : "—",
-        "Learned time to (re)load the model from cold."],
       ["Last request", s.last_busy_s != null ? agoDur(s.last_busy_s) : "never",
         "Time since this box last served a request."],
     ];
     return `<div class="card">
-      <div class="top"><div class="name">${esc(b.name || b.id)} ${familyChip(b)}</div>${stateChip(b, s)}</div>
+      <div class="top"><div class="name">${esc(b.name || b.id)} ${familyChip(b)}</div>
+        <div class="top-right">${stateChip(b, s)}
+          <button class="dots-btn" data-carddots="${esc(b.id)}" aria-haspopup="true"
+            aria-label="More details for ${esc(b.name || b.id)}">⋯</button></div></div>
       <div class="reason">${esc(reasonLine(b, s))}</div>
       <div class="facts">${facts.map(([l, v, t]) =>
         `<div class="fact"><span data-tip="${esc(t)}">${esc(l)}</span><b>${esc(v)}</b></div>`).join("")}</div>
@@ -1443,6 +1488,42 @@ function renderCards(keepScroll) {
     </div>`;
   }).join("");
 }
+
+// the quieter card facts ride in the ⋯ menu (0.8.14): same values, same
+// tooltips, one click away - off the at-a-glance grid so the card stays
+// three tidy rows of nine facts
+function cardMoreFacts(b, s) {
+  const learned = ((view && view.stats) || {})[b.id] || {};
+  const cold = learned.cold_load_s;
+  return [
+    ["Latency", s.latency_ms ? fmtNum(s.latency_ms) + " ms" : "—",
+      "Probe round-trip latency to the engine's /health."],
+    ["Temp limit", b.thermal_guard ? fmt1(b.thermal_disable_c) + " °C" : "-",
+      "Temperature at which the thermal guard holds this box out of routing. '-' = no guard configured, nothing is enforced."],
+    ["CPU", (s.cpu_pct ?? b.cpu_pct) != null ? fmt1(s.cpu_pct ?? b.cpu_pct) + "%" : "—",
+      "System-wide CPU utilization as reported by the engine. Engines report one number — no per-socket or per-core breakdown exists."],
+    ["Cold load", cold ? fmtS(cold) : "—",
+      "Learned time to (re)load the model from cold."],
+  ];
+}
+
+$("cards").addEventListener("click", e => {
+  const dots = e.target.closest("[data-carddots]");
+  if (!dots) return;
+  e.stopPropagation();
+  closeMenus();
+  const b = orderedBackends().find(x => x.id === dots.dataset.carddots);
+  if (!b) return;
+  const s = ((status && status.backends) || {})[b.id] || {};
+  const r = dots.getBoundingClientRect();
+  const m = document.createElement("div");
+  m.className = "bmenu cardmenu";
+  m.style.left = Math.max(8, Math.min(r.right - 230, innerWidth - 238)) + "px";
+  m.style.top = (r.bottom + 4) + "px";
+  m.innerHTML = cardMoreFacts(b, s).map(([l, v, t]) =>
+    `<div class="cm-row"><span data-tip="${esc(t)}">${esc(l)}</span><b>${esc(v)}</b></div>`).join("");
+  document.body.appendChild(m);
+});
 
 // the overview's Routing box: the newest decision rows in the routing tab's
 // shape. No sorting, no filters, no expansion - a row click opens the same
