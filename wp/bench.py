@@ -11,14 +11,22 @@ measures them instead:
   1. settle   - the backend is disabled (out of routing) and the gateway's
                 in-flight requests for it are drained, so the measurement
                 sees an idle engine.
-  2. decode   - one streaming completion with a fixed prompt; tokens/sec
-                = generated tokens over the first-to-last generation chunk
-                window (usage.completion_tokens when the engine reports it,
-                generation-chunk count otherwise).
-  3. prefill  - two streaming completions with max_tokens=1 at two prompt
-                sizes; prompt-processing tokens/sec = the slope of
-                (prompt tokens) / (time to first generation chunk) between
-                the two sizes, which cancels the constant request overhead.
+  2. decode   - one discarded warm-up completion, then DECODE_REPS measured
+                streaming completions with a fixed prompt; the median wins.
+                tokens/sec = generated tokens over the first-to-last
+                generation chunk window (usage.completion_tokens when the
+                engine reports it, generation-chunk count otherwise).
+  3. prefill  - PREFILL_SAMPLES tagged streaming completions with
+                max_tokens=1 at each of two prompt sizes: a fixed ~43-token
+                anchor and a large prompt scaled to the backend's context
+                window (the router extrapolates the measured slope to
+                arbitrary job sizes, so the probe must reach a depth
+                representative of real traffic). The fastest
+                time-to-first-chunk per size wins (contention only ever
+                adds latency, so the fastest sample is the cleanest);
+                prompt-processing tokens/sec = the slope of (prompt tokens)
+                / (time to first generation chunk) between the two sizes,
+                which cancels the constant request overhead.
   4. write    - the measured values go through set_manual() and are saved
                 to the config file; the backend's previous enabled state is
                 restored. seed_cold_load_s is NOT measured: the OpenAI API
@@ -27,10 +35,21 @@ measures them instead:
 
 Measurements are raw engine responses - the learner is never consulted or
 written. One benchmark runs at a time across the whole gateway.
+
+The temporary disable is interruption-safe. An intent marker (next to the
+config file) records the pre-bench enabled state before the disable; every
+ending path - success, error, cancel - persists the restore and clears the
+marker. A marker still on disk at startup means the process died mid-run
+(SIGKILL, crash, power loss): the gateway restores exactly the recorded
+pre-bench state, so a backend disabled before the benchmark never comes
+back enabled by accident.
 """
 import asyncio
+import json
 import logging
+import os
 import time
+import uuid
 
 import httpx
 
@@ -42,21 +61,57 @@ log = logging.getLogger(__name__)
 SETTLE_CAP_S = 45.0        # max wait for the gateway to drain in-flight work
 SETTLE_POLL_S = 0.5
 GRACE_S = 0.3              # beat after the drain before measuring
-DECODE_TOKENS = 64         # output tokens for the decode measurement
+DECODE_TOKENS = 256        # output tokens per decode rep (long enough that
+                           # per-chunk jitter averages out: a 64-token window
+                           # at fleet speeds is well under a second)
+DECODE_REPS = 3            # measured reps; the median wins, one warm-up
+                           # rep is discarded before them
+PREFILL_SAMPLES = 2        # samples per prompt size; the fastest TTFT wins
 GEN_WINDOW_MIN_S = 0.05    # below this the decode window is noise, not speed
 SLOPE_WINDOW_MIN_S = 0.05  # below this the two prefill TTFTs are indistinguishable
 REQUEST_TIMEOUT_S = 90.0   # per measurement request (connect included)
 
-# Fixed prompts. The large one is ~2100 tokens (chars/4) so the prefill
-# slope has a long lever; sizes are chosen, not measured, because the
-# slope uses the engine's own prompt_tokens (or the same chars/4 estimate
-# the rest of waypoint uses) on both ends.
+# The large prefill anchor scales with the backend's context window: a
+# quarter of it, clamped. Floor = the fixed size used when the window is
+# unknown or small; ceiling keeps the probe bounded (~30 s per sample on
+# the slowest fleet boxes - a deeper probe would cost minutes and risk the
+# per-request timeout).
+PREFILL_LARGE_MIN_TOKENS = 4300
+PREFILL_LARGE_MAX_TOKENS = 32768
+
+# Fixed prompts. Sizes are chosen, not measured, because the slope uses
+# the engine's own prompt_tokens (or the same chars/4 estimate the rest of
+# waypoint uses) on both ends. The decode prompt must elicit well over
+# DECODE_TOKENS of output on its own, so the window is never cut short by
+# the model finishing its answer early.
 _SENTENCE = ("The quick brown fox jumps over the lazy dog while the pair "
              "builds software together. ")
-DECODE_PROMPT = ("Count from one to twenty, one number per line. "
+DECODE_PROMPT = ("Count from one to two hundred, one number per line. "
                  "Do not add any other text.")
 PREFILL_SMALL = _SENTENCE * 2          # ~43 tokens
-PREFILL_LARGE = _SENTENCE * 100        # ~2150 tokens
+
+
+def prefill_large_tokens(backend) -> int:
+    """Target token count for the large prefill anchor: a quarter of the
+    backend's context window (0 = unknown), clamped to the floor/ceiling."""
+    ctx = getattr(backend, "max_context", 0) or 0
+    return min(max(ctx // 4, PREFILL_LARGE_MIN_TOKENS), PREFILL_LARGE_MAX_TOKENS)
+
+
+def _prefill_large_prompt(backend) -> str:
+    n = prefill_large_tokens(backend)
+    sentences = max(1, n * 4 // len(_SENTENCE))
+    return _SENTENCE * sentences
+
+
+def _tagged(prompt: str) -> str:
+    """A fresh unique tag per probe sample. Engines with prefix caches
+    answer an identical prompt from cache (TTFT collapses), which would
+    measure the cache instead of the engine - across samples of one run or
+    across two runs of the benchmark. The tag breaks the prefix match; the
+    slope uses the engine's own prompt_tokens, so the tag's few tokens are
+    accounted for on both ends."""
+    return f"[probe-{uuid.uuid4().hex[:12]}] {prompt}"
 
 
 def _est_tokens(text: str) -> int:
@@ -64,15 +119,42 @@ def _est_tokens(text: str) -> int:
     return max(len(text) // 4, 1)
 
 
+# Interruption safety: the intent marker records the pre-bench enabled
+# state so a hard kill mid-run cannot strand a backend in the wrong
+# state. It sits next to the config file (same directory, atomic write).
+INTENT_MARKER_NAME = "bench-intent.json"
+
+
+def marker_path_for(config_path: str) -> str:
+    """The intent-marker file for a config file: same directory."""
+    return os.path.join(os.path.dirname(config_path), INTENT_MARKER_NAME)
+
+
+def remove_intent_marker(path: str) -> None:
+    """Delete the intent marker if present (idempotent)."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log.warning("could not remove the bench intent marker %s: %s",
+                    path, e)
+
+
 class SeedBench:
     """Holds one run at a time. Constructed by the App with the live
     config/states/events and a save callback (App._save_config)."""
 
-    def __init__(self, config, states, events, save):
+    def __init__(self, config, states, events, save, marker_path=None):
         self.config = config
         self.states = states
         self.events = events
         self._save = save
+        # str or zero-arg callable -> path of the intent marker file;
+        # None disables the durable record (unit tests may skip it).
+        # The App always passes one, resolved lazily: _config_path is
+        # set on the App before the first run.
+        self._marker_path = marker_path
         self._task: asyncio.Task | None = None
         self._bid = ""
         self._status: dict = self._idle()
@@ -132,12 +214,25 @@ class SeedBench:
             return
         b = st.backend
         prior_enabled = b.enabled
+        # Durable intent record BEFORE the disable: a hard kill mid-run
+        # (SIGKILL, crash, power loss) skips every finally, and the next
+        # startup recovers the pre-bench state from this marker. Fail
+        # closed - never disable without it; an unwritable config
+        # directory could not persist seeds either.
+        try:
+            self._write_intent(bid, prior_enabled)
+        except OSError as e:
+            self._finish_error(bid, "cannot write the bench intent marker "
+                                    f"({e}); run refused")
+            return
         # Out of routing for the whole measurement: the prober and the
         # occupancy monitor both skip disabled backends, and the router
         # never dispatches to one. Direct assignment (not set_manual):
         # `enabled` is not an auto field, and the prior value must not be
         # re-pinned as an edit.
         b.enabled = False
+        disabled = True
+        saved_after_restore = False
         decode_tps = None
         prefill_tps = None
         detail = ""
@@ -146,7 +241,8 @@ class SeedBench:
             if self.states.get(bid) is None:
                 self._finish_error(bid, "backend deleted during the benchmark")
                 return
-            self._phase("decoding", f"measuring decode speed ({DECODE_TOKENS} tokens)")
+            self._phase("decoding", f"measuring decode speed "
+                                    f"({DECODE_TOKENS} tokens x {DECODE_REPS} reps)")
             decode_tps = await self._measure_decode(st, b)
             if self.states.get(bid) is None:
                 self._finish_error(bid, "backend deleted during the benchmark")
@@ -175,6 +271,7 @@ class SeedBench:
             if prefill_tps is not None:
                 b.set_manual("seed_prefill_tps", round(prefill_tps))
             self._save()
+            saved_after_restore = True
             text = (f"seed benchmark: decode {decode_tps:.1f} tok/s"
                     if decode_tps is not None else "seed benchmark: no speeds measured")
             if prefill_tps is not None:
@@ -195,6 +292,47 @@ class SeedBench:
             st = self.states.get(bid)
             if st is not None:
                 st.backend.enabled = prior_enabled
+            # Persist the restore on every ending path AFTER a disable:
+            # any config save that landed during the run (an admin write
+            # serialises the whole live config) may have put the
+            # temporary disable on disk. The success path already saved
+            # after the restore. Paths that never disabled (marker write
+            # refused, backend gone up front) change nothing and must not
+            # rewrite the file over a concurrent admin edit.
+            if disabled and not saved_after_restore:
+                try:
+                    self._save()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("seed benchmark %s: could not persist the "
+                                "restored config: %s", bid, e)
+            self._clear_intent()
+
+    # ---------- interruption safety ----------
+
+    def _intent_file(self) -> str | None:
+        p = self._marker_path
+        if p is None:
+            return None
+        return str(p() if callable(p) else p)
+
+    def _write_intent(self, bid: str, prior_enabled: bool) -> None:
+        """Record the pre-bench state durably before the disable: atomic
+        tmp+replace, the same discipline as the config save. A marker
+        found at the next startup means the run ended with the process."""
+        path = self._intent_file()
+        if path is None:
+            return
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"backends": {bid: bool(prior_enabled)},
+                       "started_at": time.time()}, f)
+        os.replace(tmp, path)
+
+    def _clear_intent(self) -> None:
+        path = self._intent_file()
+        if path is None:
+            return
+        remove_intent_marker(path)
 
     def _phase(self, state: str, detail: str) -> None:
         self._status.update(state=state, detail=detail)
@@ -266,26 +404,50 @@ class SeedBench:
         return has_content or has_reasoning
 
     async def _measure_decode(self, st, b) -> float:
+        """Warm-up rep (discarded) + DECODE_REPS measured reps, median wins.
+        A single failed rep is skipped; the probe only errors when no rep
+        produced a usable window."""
         model = self._wire_model(st)
         if not model:
             raise RuntimeError("no model id known for this backend")
+        reps: list[float] = []
+        errors: list[str] = []
+        async with self._client() as client:
+            # warm-up: the same probe, thrown away - lets the engine reach
+            # its steady state (clocks, caches) before the measured reps
+            try:
+                await self._decode_rep(client, b, model)
+            except Exception as e:  # noqa: BLE001 - a failed warm-up is not fatal
+                errors.append(f"warm-up {type(e).__name__}: {e}")
+            for i in range(DECODE_REPS):
+                try:
+                    reps.append(await self._decode_rep(client, b, model))
+                except Exception as e:  # noqa: BLE001 - skip, keep the rest
+                    errors.append(f"rep {i + 1} {type(e).__name__}: {e}")
+        if not reps:
+            raise RuntimeError("decode probe produced no usable rep ("
+                               + "; ".join(errors[:2]) + ")")
+        reps.sort()
+        return reps[len(reps) // 2]
+
+    async def _decode_rep(self, client, b, model) -> float:
+        """One decode probe request; tokens/sec over the generation window."""
         t_first = t_last = None
         gen_chunks = 0
         usage_tokens = None
-        async with self._client() as client:
-            async for t, line in self._chat_stream(client, b, model,
-                                                   DECODE_PROMPT, DECODE_TOKENS):
-                has_c, has_r, usage = _sse_line_info(line)
-                if self._gen_chunk(has_c, has_r):
-                    gen_chunks += 1
-                    t_first = t if t_first is None else t_first
-                    t_last = t
-                if usage:
-                    n = usage.get("completion_tokens")
-                    if isinstance(n, (int, float)) and not isinstance(n, bool) \
-                            and n == n and n > 0:   # finite, positive
-                        usage_tokens = float(n)
-                    t_last = t
+        async for t, line in self._chat_stream(client, b, model,
+                                               DECODE_PROMPT, DECODE_TOKENS):
+            has_c, has_r, usage = _sse_line_info(line)
+            if self._gen_chunk(has_c, has_r):
+                gen_chunks += 1
+                t_first = t if t_first is None else t_first
+                t_last = t
+            if usage:
+                n = usage.get("completion_tokens")
+                if isinstance(n, (int, float)) and not isinstance(n, bool) \
+                        and n == n and n > 0:   # finite, positive
+                    usage_tokens = float(n)
+                t_last = t
         if t_first is None or t_last is None:
             raise RuntimeError("engine produced no output for the decode probe")
         window = t_last - t_first
@@ -297,35 +459,55 @@ class SeedBench:
 
     async def _measure_prefill(self, st, b):
         """Slope of prompt tokens vs time-to-first-generation-chunk across
-        two prompt sizes. Returns None (not an error) when the two TTFTs
-        are too close apart to form a reliable slope."""
+        two prompt sizes, PREFILL_SAMPLES samples per size (fastest TTFT
+        wins - contention only adds latency). Returns None (not an error)
+        when the two TTFTs are too close apart to form a reliable slope;
+        errors only when a size produced no usable sample at all."""
         model = self._wire_model(st)
         if not model:
             raise RuntimeError("no model id known for this backend")
-        results = []
+        sizes = []
+        errors: list[str] = []
         async with self._client() as client:
-            for prompt in (PREFILL_SMALL, PREFILL_LARGE):
-                t_send = time.time()
-                t_first = None
-                usage_prompt = None
-                async for t, line in self._chat_stream(client, b, model,
-                                                       prompt, 1):
-                    has_c, has_r, usage = _sse_line_info(line)
-                    if t_first is None and self._gen_chunk(has_c, has_r):
-                        t_first = t
-                    if usage:
-                        n = usage.get("prompt_tokens")
-                        if isinstance(n, (int, float)) and not isinstance(n, bool) \
-                                and n == n and n > 0:
-                            usage_prompt = float(n)
-                if t_first is None:
-                    return None
-                pt = usage_prompt if usage_prompt else float(_est_tokens(prompt))
-                results.append((pt, t_first - t_send))
-        (pt_a, ttft_a), (pt_b, ttft_b) = results
+            for prompt in (PREFILL_SMALL, _prefill_large_prompt(b)):
+                ttfts: list[float] = []
+                prompt_tokens = None
+                for i in range(PREFILL_SAMPLES):
+                    try:
+                        pt, ttft = await self._prefill_sample(
+                            client, b, model, _tagged(prompt))
+                    except Exception as e:  # noqa: BLE001 - skip, keep the rest
+                        errors.append(f"sample {i + 1} {type(e).__name__}: {e}")
+                        continue
+                    ttfts.append(ttft)
+                    prompt_tokens = pt
+                if not ttfts:
+                    raise RuntimeError("prefill probe produced no usable "
+                                       "sample (" + "; ".join(errors[:2]) + ")")
+                sizes.append((prompt_tokens, min(ttfts)))
+        (pt_a, ttft_a), (pt_b, ttft_b) = sizes
         if pt_b <= pt_a:
             return None
         slope_window = ttft_b - ttft_a
         if slope_window < SLOPE_WINDOW_MIN_S:
             return None
         return (pt_b - pt_a) / slope_window
+
+    async def _prefill_sample(self, client, b, model, prompt):
+        """One max_tokens=1 probe; returns (prompt tokens, TTFT seconds)."""
+        t_send = time.time()
+        t_first = None
+        usage_prompt = None
+        async for t, line in self._chat_stream(client, b, model, prompt, 1):
+            has_c, has_r, usage = _sse_line_info(line)
+            if t_first is None and self._gen_chunk(has_c, has_r):
+                t_first = t
+            if usage:
+                n = usage.get("prompt_tokens")
+                if isinstance(n, (int, float)) and not isinstance(n, bool) \
+                        and n == n and n > 0:
+                    usage_prompt = float(n)
+        if t_first is None:
+            raise RuntimeError("engine produced no output for the prefill probe")
+        pt = usage_prompt if usage_prompt else float(_est_tokens(prompt))
+        return pt, t_first - t_send

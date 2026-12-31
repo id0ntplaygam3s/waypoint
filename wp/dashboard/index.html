@@ -2088,8 +2088,9 @@ async function openBackendForm(bid) {
       out.textContent = e.message; out.className = "err-t";
       benchBtn.disabled = false; return;
     }
-    // covers the server's worst case: settle cap 45s + three 90s requests
-    const deadline = Date.now() + 480000;
+    // covers the server's worst case: settle cap 45s + eight 90s requests
+    // (decode warm-up + 3 reps, 2 prefill samples x 2 prompt sizes)
+    const deadline = Date.now() + 840000;
     let s = null;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 1500));

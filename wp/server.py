@@ -38,7 +38,7 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__
 from .backends import BackendState, Prober
-from .bench import SeedBench
+from .bench import (SeedBench, marker_path_for, remove_intent_marker)
 from .config import (AUTO_FIELDS, Backend, Config, SETTINGS_DENY, Settings,
                      _coerce_field, normalize_shadow_strategies,
                      settings_ui_schema)
@@ -375,9 +375,13 @@ class App:
         self.events = EventLog()
         # seed benchmark (0.8.11): on-demand admin tool - disables one
         # backend, measures raw decode/prefill speed against the engine and
-        # writes the config seeds. One run at a time, gateway-wide.
-        self.bench = SeedBench(config, self.states, self.events,
-                               self._save_config)
+        # writes the config seeds. One run at a time, gateway-wide. The
+        # intent marker (interruption safety) lives next to the config
+        # file; _config_path is set before the first run.
+        self.bench = SeedBench(
+            config, self.states, self.events, self._save_config,
+            marker_path=lambda: marker_path_for(
+                getattr(self, "_config_path", "config.json")))
         # Hot config reload (0.8.0): content-polling watcher task.
         # _file_bytes tracks the file as the gateway last saw it - a save
         # the gateway made itself is byte-identical, so it never
@@ -1525,6 +1529,54 @@ class App:
 
         return Starlette(routes=routes, lifespan=lifespan)
 
+    def _recover_bench_intent(self) -> None:
+        """Startup recovery for the seed benchmark's intent marker. A
+        marker still on disk means a run ended with the process itself
+        (graceful endings clear it in their finally): the config file may
+        carry the temporary disable. Restore exactly the recorded
+        pre-bench state - a backend that was disabled before the
+        benchmark stays disabled - then save and clear."""
+        path = marker_path_for(self._config_path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            log.warning("bench intent marker %s is unreadable (%s); "
+                        "removing it", path, e)
+            remove_intent_marker(path)
+            return
+        backends = data.get("backends") if isinstance(data, dict) else None
+        if not isinstance(backends, dict):
+            log.warning("bench intent marker %s carries no backend record; "
+                        "removing it", path)
+            remove_intent_marker(path)
+            return
+        restored: list[str] = []
+        for bid, prior in backends.items():
+            b = self.config.backend(bid)
+            if b is None:
+                log.info("bench intent recovery: backend %s no longer "
+                         "exists; nothing to restore", bid)
+                continue
+            if b.enabled != bool(prior):
+                b.enabled = bool(prior)
+                restored.append(bid)
+        remove_intent_marker(path)
+        if restored:
+            self._save_config()
+            text = ("recovered from an interrupted seed benchmark: "
+                    "restored the pre-bench state of "
+                    + ", ".join(restored))
+            self.events.add("bench", text,
+                            backend=restored[0] if len(restored) == 1
+                            else None)
+            log.info("bench intent recovery: %s", text)
+        elif backends:
+            log.info("bench intent recovery: pre-bench state already in "
+                     "place for %s", ", ".join(backends))
+
     async def _startup(self):
         self._config_path = getattr(self, "_config_path", "config.json")
         # byte-track the file as it stands at startup: the watcher then
@@ -1534,6 +1586,7 @@ class App:
                 self._file_bytes = f.read()
         except OSError:
             self._file_bytes = None
+        self._recover_bench_intent()
         self.prober.start()
         self.discoverer.start()
         self.thermal.start()
