@@ -106,8 +106,14 @@ scaled to a quarter of the backend's context window (clamped to
 arbitrary job sizes). Every sample carries a fresh tag so the engines'
 prefix caches can never answer it; the fastest time-to-first-chunk per
 size wins - and writes the results into the seed decode / seed prefill
-fields. Failed reps and samples are skipped; the run only errors when
-a whole phase produces nothing usable. It is an initial calibration:
+fields. The decode prompt asks the engine to reason: reasoning chunks
+count as generation, so a thinking engine is measured at its slowest
+regime - the reasoning window, the worst case real traffic hits - and
+the result names the regime it measured (`thinking`, `mixed` or
+`none`). The measured decode is a prior, not a ceiling: the learner
+refines it toward the real traffic blend within a few requests. Failed
+reps and samples are skipped; the run only errors when a whole phase
+produces nothing usable. It is an initial calibration:
 learned data is ignored, `seed_cold_load_s` is left untouched (an unload
 cannot be forced over the API), and the backend's pre-bench enabled
 state is restored when the run finishes - in every case, including a

@@ -84,6 +84,9 @@ async def test_bench_measures_decode_and_prefill(fake_launcher):
     # jitter on a loaded CI box
     assert 70 <= s["decode_tps"] <= 140, s
     assert 1400 <= s["prefill_tps"] <= 3000, s
+    # an engine that never reasons on the prompt measures plain content
+    # speed: the regime is reported as "none", not hidden
+    assert s["regime"] == "none", s
     # seeds written through the save callback, measured values in place
     # (seeds are manual-only fields, so is_manual() is vacuous for them:
     # the values themselves are the assertion)
@@ -92,6 +95,28 @@ async def test_bench_measures_decode_and_prefill(fake_launcher):
     assert b.seed_prefill_tps > 0
     # cold-load seed untouched: the API surface cannot measure it
     assert b.seed_cold_load_s == 0.0
+
+
+async def test_bench_measures_thinking_regime(fake_launcher):
+    # A thinking engine whose token budget is eaten by reasoning: every
+    # decode rep is a pure-reasoning window, so the measurement lands on
+    # the reasoning rate (~100 tok/s), not the content rate the same
+    # engine answers at (500 tok/s) - the worst case real traffic hits -
+    # and the run reports the regime it measured.
+    h = fake_launcher(decode_tps=500.0, prefill_tps=2000.0)
+    b, st, cfg = _mk(h)
+    events = EventLog()
+    bench = SeedBench(cfg, {b.id: st}, events, save=lambda: None)
+    async with httpx.AsyncClient(timeout=10) as c:
+        await h.lever(c, reasoning_tokens=120, reasoning_tps=100.0,
+                      exhausted_by_reasoning=True)
+    assert bench.start(b.id)
+    await _wait(bench)
+    s = bench.status(b.id)
+    assert s["state"] == "done", s
+    assert 60 <= s["decode_tps"] <= 160, s
+    assert s["regime"] == "thinking", s
+    assert any("thinking" in e["text"] for e in events.recent())
 
 
 async def test_bench_disabled_during_run_restored_after(fake_launcher,

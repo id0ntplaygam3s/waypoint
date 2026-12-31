@@ -1943,7 +1943,7 @@ async function openBackendForm(bid) {
            <span class="why">decides "best" when best order is empty</span></div>
        </div>
        ${b ? `<div class="row" style="margin-top:10px">
-         <button class="small" id="f-bench" data-tip="Disables this backend and waits for in-flight requests to drain, then measures raw decode and prompt-processing speed directly against the engine and writes them into the two seed fields above. Learned data is ignored - this is an initial calibration. The cold-load seed is NOT measured (the API surface cannot force an engine unload). The backend is re-enabled when the run finishes; one benchmark runs at a time, gateway-wide.">Measure seeds</button>
+         <button class="small" id="f-bench" data-tip="Disables this backend and waits for in-flight requests to drain, then measures raw decode and prompt-processing speed directly against the engine and writes them into the two seed fields above. The decode probe asks the engine to reason, so a thinking engine is measured at its slowest regime; the result names the regime it measured. Learned data is ignored - this is an initial calibration. The cold-load seed is NOT measured (the API surface cannot force an engine unload). The backend is re-enabled when the run finishes; one benchmark runs at a time, gateway-wide.">Measure seeds</button>
          <span id="bench-result" class="muted"></span>
        </div>` : ""}
      </fieldset>
@@ -2112,7 +2112,9 @@ async function openBackendForm(bid) {
         $("f_seed_decode_tps").value = Math.round(s.decode_tps * 10) / 10;
       if (s.prefill_tps != null)
         $("f_seed_prefill_tps").value = Math.round(s.prefill_tps);
-      const d = s.decode_tps != null ? `decode ${s.decode_tps.toFixed(1)} tok/s` : "no decode";
+      const d = s.decode_tps != null
+        ? `decode ${s.decode_tps.toFixed(1)} tok/s` + (s.regime ? ` (${s.regime})` : "")
+        : "no decode";
       const p = s.prefill_tps != null ? `, prefill ${Math.round(s.prefill_tps)} tok/s` : "";
       out.textContent = `● measured — ${d}${p}; saved to config`
         + (s.detail ? ` (${s.detail})` : "");

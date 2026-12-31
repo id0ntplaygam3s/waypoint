@@ -12,10 +12,16 @@ measures them instead:
                 in-flight requests for it are drained, so the measurement
                 sees an idle engine.
   2. decode   - one discarded warm-up completion, then DECODE_REPS measured
-                streaming completions with a fixed prompt; the median wins.
-                tokens/sec = generated tokens over the first-to-last
-                generation chunk window (usage.completion_tokens when the
-                engine reports it, generation-chunk count otherwise).
+                streaming completions with a reasoning-eliciting prompt;
+                the median wins. tokens/sec = generated tokens over the
+                first-to-last generation chunk window (usage.completion_tokens
+                when the engine reports it, generation-chunk count
+                otherwise). Reasoning chunks count as generation, so a
+                thinking engine is measured in its reasoning regime -
+                its slowest decode, and the regime real traffic spends
+                most of its tokens in - and the run reports which regime
+                it measured. The seed stays a prior: the learner refines
+                it toward the real traffic blend within a few requests.
   3. prefill  - PREFILL_SAMPLES tagged streaming completions with
                 max_tokens=1 at each of two prompt sizes: a fixed ~43-token
                 anchor and a large prompt scaled to the backend's context
@@ -83,11 +89,16 @@ PREFILL_LARGE_MAX_TOKENS = 32768
 # the engine's own prompt_tokens (or the same chars/4 estimate the rest of
 # waypoint uses) on both ends. The decode prompt must elicit well over
 # DECODE_TOKENS of output on its own, so the window is never cut short by
-# the model finishing its answer early.
+# the model finishing its answer early. It also asks for reasoning: a
+# thinking engine spends its window thinking, which is the slowest regime
+# it decodes in, so the seed lands on the worst case rather than the burst
+# speed a trivial prompt draws out.
 _SENTENCE = ("The quick brown fox jumps over the lazy dog while the pair "
              "builds software together. ")
-DECODE_PROMPT = ("Count from one to two hundred, one number per line. "
-                 "Do not add any other text.")
+DECODE_PROMPT = ("Explain step by step, in detail, why the sky appears blue "
+                 "during the day and red at sunset. Reason through the "
+                 "physics carefully before answering, and write out your "
+                 "whole line of thought - at least 400 words.")
 PREFILL_SMALL = _SENTENCE * 2          # ~43 tokens
 
 
@@ -117,6 +128,20 @@ def _tagged(prompt: str) -> str:
 def _est_tokens(text: str) -> int:
     """The chars/4 heuristic every other waypoint token estimate uses."""
     return max(len(text) // 4, 1)
+
+
+def _regime_label(share: float | None) -> str:
+    """What the decode window actually measured, by the reasoning share of
+    its generation chunks: a thinking engine spends most of the window
+    reasoning (the slowest regime); a smaller share is a mix; zero means
+    the engine never reasoned on this prompt. Empty = nothing measured."""
+    if share is None:
+        return ""
+    if share >= 0.5:
+        return "thinking"
+    if share > 0:
+        return "mixed"
+    return "none"
 
 
 # Interruption safety: the intent marker records the pre-bench enabled
@@ -164,7 +189,8 @@ class SeedBench:
     @staticmethod
     def _idle() -> dict:
         return {"state": "idle", "detail": "", "decode_tps": None,
-                "prefill_tps": None, "started_at": None, "finished_at": None}
+                "prefill_tps": None, "regime": "",
+                "started_at": None, "finished_at": None}
 
     @property
     def running(self) -> bool:
@@ -185,7 +211,7 @@ class SeedBench:
         self._bid = bid
         self._status = {"state": "settling",
                         "detail": "backend disabled; draining in-flight requests",
-                        "decode_tps": None, "prefill_tps": None,
+                        "decode_tps": None, "prefill_tps": None, "regime": "",
                         "started_at": time.time(), "finished_at": None}
         self._task = asyncio.create_task(self._run(bid))
         return True
@@ -234,6 +260,7 @@ class SeedBench:
         disabled = True
         saved_after_restore = False
         decode_tps = None
+        decode_share = None
         prefill_tps = None
         detail = ""
         try:
@@ -243,7 +270,7 @@ class SeedBench:
                 return
             self._phase("decoding", f"measuring decode speed "
                                     f"({DECODE_TOKENS} tokens x {DECODE_REPS} reps)")
-            decode_tps = await self._measure_decode(st, b)
+            decode_tps, decode_share = await self._measure_decode(st, b)
             if self.states.get(bid) is None:
                 self._finish_error(bid, "backend deleted during the benchmark")
                 return
@@ -272,8 +299,11 @@ class SeedBench:
                 b.set_manual("seed_prefill_tps", round(prefill_tps))
             self._save()
             saved_after_restore = True
+            regime = _regime_label(decode_share)
             text = (f"seed benchmark: decode {decode_tps:.1f} tok/s"
                     if decode_tps is not None else "seed benchmark: no speeds measured")
+            if regime:
+                text += f" ({regime})"
             if prefill_tps is not None:
                 text += f", prefill {prefill_tps:.0f} tok/s"
             if detail:
@@ -283,6 +313,7 @@ class SeedBench:
             self._status.update(state="done",
                                 detail=detail or "seeds written to config",
                                 decode_tps=decode_tps, prefill_tps=prefill_tps,
+                                regime=regime,
                                 finished_at=time.time())
         except asyncio.CancelledError:
             raise
@@ -403,14 +434,15 @@ class SeedBench:
         Heartbeats, role-only chunks and empty deltas are not."""
         return has_content or has_reasoning
 
-    async def _measure_decode(self, st, b) -> float:
+    async def _measure_decode(self, st, b) -> tuple[float, float]:
         """Warm-up rep (discarded) + DECODE_REPS measured reps, median wins.
+        Returns (median tok/s, the reasoning share of that median rep).
         A single failed rep is skipped; the probe only errors when no rep
         produced a usable window."""
         model = self._wire_model(st)
         if not model:
             raise RuntimeError("no model id known for this backend")
-        reps: list[float] = []
+        reps: list[tuple[float, float]] = []
         errors: list[str] = []
         async with self._client() as client:
             # warm-up: the same probe, thrown away - lets the engine reach
@@ -430,16 +462,22 @@ class SeedBench:
         reps.sort()
         return reps[len(reps) // 2]
 
-    async def _decode_rep(self, client, b, model) -> float:
-        """One decode probe request; tokens/sec over the generation window."""
+    async def _decode_rep(self, client, b, model) -> tuple[float, float]:
+        """One decode probe request; returns (tokens/sec over the generation
+        window, the reasoning share of its chunks). Reasoning counts as
+        generation, so on a thinking engine the window is the reasoning
+        phase - and the share says which regime was actually measured."""
         t_first = t_last = None
         gen_chunks = 0
+        reasoning_chunks = 0
         usage_tokens = None
         async for t, line in self._chat_stream(client, b, model,
                                                DECODE_PROMPT, DECODE_TOKENS):
             has_c, has_r, usage = _sse_line_info(line)
             if self._gen_chunk(has_c, has_r):
                 gen_chunks += 1
+                if has_r:
+                    reasoning_chunks += 1
                 t_first = t if t_first is None else t_first
                 t_last = t
             if usage:
@@ -455,7 +493,8 @@ class SeedBench:
             raise RuntimeError("decode window too small to measure "
                                f"({window * 1000:.0f} ms)")
         tokens = usage_tokens if usage_tokens else float(gen_chunks)
-        return tokens / window
+        share = reasoning_chunks / gen_chunks if gen_chunks else 0.0
+        return tokens / window, share
 
     async def _measure_prefill(self, st, b):
         """Slope of prompt tokens vs time-to-first-generation-chunk across
