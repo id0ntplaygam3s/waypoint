@@ -83,8 +83,9 @@ class BackendState:
     # Hardware facts from the same /metrics poll (wp/thermal.py, 0.6.9).
     # Runtime-only, dashboard display; the router does not act on them.
     # gpus_detail: per-card list [{"index", "temp_c", "util_pct",
-    # "vram_used", "vram_total", "power_w"}] from the engine's hardware.gpus
-    # array (Strata 0.2.x / Basalt shape), None on flat-shape engines.
+    # "vram_used", "vram_total", "power_w", "pcie_gen_max", "pcie_width",
+    # "pcie_rx_mb", "pcie_tx_mb"}] from the engine's hardware.gpus array
+    # (Strata 0.2.x / Basalt shape), None on flat-shape engines.
     # cpu_pct: system-wide CPU utilization %; ram_used/ram_total: host
     # memory in bytes (both shapes report these); vram_used/vram_total and
     # power_w: bytes/watts summed over cards; gpu_util: mean card utilization;
@@ -99,6 +100,15 @@ class BackendState:
     vram_total: int | None = None
     power_w: float | None = None
     gpu_count: int | None = None
+    # PCIe link facts from the same poll (wp/thermal.py, 0.8.13): the
+    # generation CEILING and lane width of the SLOWEST card (current gen
+    # idles down between requests; the ceiling is the stable display
+    # figure), rx/tx throughput summed over cards. Per-card detail rides
+    # in gpus_detail. None when the engine reports no such field.
+    pcie_gen_max: int | None = None
+    pcie_width: int | None = None
+    pcie_rx_mb: float | None = None
+    pcie_tx_mb: float | None = None
     # Engine-reported occupancy runtime state (wp/occupancy.py). Runtime-only:
     # occ_busy is the last reading's busy-slot count (processing + queued,
     # traffic that bypassed the gateway included), occ_state the raw engine

@@ -103,10 +103,12 @@ PROFILES: dict = {p.family: p for p in (
             "requests[] (last ~12 completed, newest first); a running job "
             "fills phase/prompt_read/prompt_total/generated/max_tokens/"
             "elapsed_s/tok_s/prefill_tok_s_mean (occupancy.py). "
-            "hardware: 0.2.x sends a per-card gpus[] array, 0.1.x flat "
-            "scalars (gpu_temp/gpu_util/gpu_mem_*/gpu_power + PCIe link "
-            "stats, observed 2026-12-25 on 0.1.79) - thermal.py reads "
-            "both; NO card name/identity in either shape. "
+            "hardware: 0.2.x sends a per-card gpus[] array (entries carry "
+            "pcie_gen_max/pcie_width/pcie_rx_mb/pcie_tx_mb, fleet probe "
+            "2026-12-31), 0.1.x flat scalars (gpu_temp/gpu_util/"
+            "gpu_mem_*/gpu_power + gpu_pcie_* link stats, observed "
+            "2026-12-25 on 0.1.79) - thermal.py reads both; NO card "
+            "name/identity in either shape. "
             "/health: status/model/loaded/service/max_context; 0.2.x adds "
             "loading + a version string; 0.1.79 adds family (the MODEL "
             "family, e.g. 'qwen4' - NOT this registry's engine family), "
@@ -139,8 +141,9 @@ PROFILES: dict = {p.family: p for p in (
             "carries gpus = the PCI bus address (e.g. '0000:0B:00.0') - "
             "an identity without a name; hardware.gpus[] entries carry no "
             "name field either. hardware: "
-            "per-card gpus[] like Strata 0.2.x (Strata 0.1.x was flat "
-            "scalars - thermal.py reads both shapes)."),
+            "per-card gpus[] like Strata 0.2.x (pcie_* per card, fleet "
+            "probe 2026-12-31; Strata 0.1.x was flat scalars - thermal.py "
+            "reads both shapes)."),
     ),
     EngineProfile(
         family="generic",

@@ -26,7 +26,10 @@ decode speed, probe latency, GPU temperature for every backend whose engine
 reports one - the hottest card on multi-GPU boxes, with each card's own
 reading in the tooltip - the temperature at which a configured thermal
 guard holds the box out of routing (a dash when no guard is set), VRAM
-used/total, system-wide CPU utilisation, host RAM used/total, last request
+used/total, the PCIe link (generation ceiling and lane width of the
+slowest card — the current generation idles down between requests, so the
+ceiling is the stable figure; per-card detail and sampled RX/TX in the
+tooltip), system-wide CPU utilisation, host RAM used/total, last request
 age, and an hourly decode-speed sparkline. While a box is actively working
 (and occupancy polling is on — `occupancy_interval_s`), the sparkline area
 swaps for a live progress strip built from the engine's own current-job
