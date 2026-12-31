@@ -95,6 +95,18 @@ changed URL and a blank key field the stored key is withheld, the probe
 runs keyless, and the result says "stored key withheld" instead of
 claiming the URL needs no key.
 
+Editing a saved backend also offers **Measure seeds**: it disables the
+backend (out of routing while it measures), waits for the gateway's
+in-flight requests to drain, then benchmarks the engine directly - one
+streaming completion for decode speed, two prompt sizes for
+prompt-processing speed - and writes the results into the seed decode /
+seed prefill fields. It is an initial calibration: learned data is
+ignored, `seed_cold_load_s` is left untouched (an unload cannot be forced
+over the API), and the backend is re-enabled when the run finishes. One
+benchmark runs at a time, gateway-wide; a second start while one is
+running is refused with `409`. The measured values land in the dialog's
+inputs - review them, then Save like any other edit.
+
 ## Learned stats tab
 
 What the learner has observed per backend: decode and prefill tokens per

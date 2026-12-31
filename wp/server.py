@@ -38,6 +38,7 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__
 from .backends import BackendState, Prober
+from .bench import SeedBench
 from .config import (AUTO_FIELDS, Backend, Config, SETTINGS_DENY, Settings,
                      _coerce_field, normalize_shadow_strategies,
                      settings_ui_schema)
@@ -372,6 +373,11 @@ class App:
         # operational event ring for the dashboard (0.6.0): state
         # transitions + admin config changes. Runtime-only, secret-free.
         self.events = EventLog()
+        # seed benchmark (0.8.11): on-demand admin tool - disables one
+        # backend, measures raw decode/prefill speed against the engine and
+        # writes the config seeds. One run at a time, gateway-wide.
+        self.bench = SeedBench(config, self.states, self.events,
+                               self._save_config)
         # Hot config reload (0.8.0): content-polling watcher task.
         # _file_bytes tracks the file as the gateway last saw it - a save
         # the gateway made itself is byte-identical, so it never
@@ -967,6 +973,23 @@ class App:
             self._save_config()
             self.events.add("config", f"backend added: {b.id}", backend=b.id)
             return JSONResponse({"ok": True, "id": b.id})
+        if (path.startswith("backends/") and request.method in ("GET", "POST")
+                and len(path.split("/")) == 3 and path.split("/")[2] == "benchmark"):
+            # seed benchmark (0.8.11): POST starts a run (409 while one is
+            # in flight), GET polls its status. Admin-gated + CSRF like the
+            # rest of this API; the run itself lives in wp/bench.py.
+            bid = path.split("/")[1]
+            if not cfg.backend(bid):
+                return JSONResponse({"error": "not found"}, status_code=404)
+            if request.method == "GET":
+                return JSONResponse(self.bench.status(bid))
+            # start() is the check-and-claim: False means another run owns
+            # the gateway (covers the check-then-start race too)
+            if not self.bench.start(bid):
+                return JSONResponse({"error": "a benchmark is already running"},
+                                    status_code=409)
+            self.events.add("bench", "seed benchmark started", backend=bid)
+            return JSONResponse({"ok": True, **self.bench.status(bid)})
         if path.startswith("backends/") and request.method in ("PATCH", "DELETE"):
             bid = path.split("/", 1)[1]
             b = cfg.backend(bid)
@@ -1526,6 +1549,7 @@ class App:
                 await self._watch_task
             except asyncio.CancelledError:
                 pass
+        await self.bench.shutdown()
         await self.discoverer.stop()
         await self.prober.stop()
         await self.thermal.stop()
