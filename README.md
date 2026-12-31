@@ -26,7 +26,8 @@ pinned dependencies, no GPU required on the gateway host.
 - **Learning from traffic**: per-backend EWMA decode/prefill speeds, the
   fixed per-request prefill floor and cold loads (per model where the
   engine names its resident model), persisted across restarts; config
-  seeds are priors.
+  seeds are priors, and the dashboard's **Measure seeds** button fills
+  them from a live benchmark of the engine before any traffic arrives.
 - **Auto-discovery**: a backend needs only `id`, `name`, `base_url` - models,
   context window, vision, slots and idle-unload window are detected.
 - **Engine awareness**: fingerprinting labels each backend's engine family

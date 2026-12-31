@@ -1942,6 +1942,10 @@ async function openBackendForm(bid) {
            <input id="f_quality" class="mono" type="number" value="${esc(g("quality", 0))}">
            <span class="why">decides "best" when best order is empty</span></div>
        </div>
+       ${b ? `<div class="row" style="margin-top:10px">
+         <button class="small" id="f-bench" data-tip="Disables this backend and waits for in-flight requests to drain, then measures raw decode and prompt-processing speed directly against the engine and writes them into the two seed fields above. Learned data is ignored - this is an initial calibration. The cold-load seed is NOT measured (the API surface cannot force an engine unload). The backend is re-enabled when the run finishes; one benchmark runs at a time, gateway-wide.">Measure seeds</button>
+         <span id="bench-result" class="muted"></span>
+       </div>` : ""}
      </fieldset>
      <fieldset><legend>capabilities</legend>
        <div class="row">
@@ -2067,6 +2071,55 @@ async function openBackendForm(bid) {
       }
     } catch (e) { out.textContent = e.message; out.className = "err-t"; }
     $("f-test").disabled = false;
+  });
+  // seed benchmark (0.8.11): only rendered for a saved backend (the row
+  // above is conditional on `b`). The server runs the measurement and
+  // saves the seeds itself; this polls the status and refreshes the two
+  // seed inputs on success.
+  const benchBtn = $("f-bench");
+  if (benchBtn) benchBtn.addEventListener("click", async () => {
+    const out = $("bench-result");
+    const path = "/admin/api/backends/" + encodeURIComponent(bid) + "/benchmark";
+    benchBtn.disabled = true;
+    out.textContent = "starting…"; out.className = "muted";
+    try {
+      await adminApi(path, "POST", {});
+    } catch (e) {
+      out.textContent = e.message; out.className = "err-t";
+      benchBtn.disabled = false; return;
+    }
+    // covers the server's worst case: settle cap 45s + three 90s requests
+    const deadline = Date.now() + 480000;
+    let s = null;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 1500));
+      try {
+        s = await adminApi(path, "GET");
+      } catch (e) {
+        out.textContent = e.message; out.className = "err-t";
+        benchBtn.disabled = false; return;
+      }
+      const label = { settling: "settling", decoding: "measuring decode",
+                      measuring_prefill: "measuring prefill" }[s.state] || s.state;
+      out.textContent = s.detail ? `${label} — ${s.detail}` : label;
+      if (s.state === "done" || s.state === "error") break;
+    }
+    benchBtn.disabled = false;
+    if (!s) { out.textContent = "no status from the gateway"; out.className = "err-t"; return; }
+    if (s.state === "done") {
+      if (s.decode_tps != null)
+        $("f_seed_decode_tps").value = Math.round(s.decode_tps * 10) / 10;
+      if (s.prefill_tps != null)
+        $("f_seed_prefill_tps").value = Math.round(s.prefill_tps);
+      const d = s.decode_tps != null ? `decode ${s.decode_tps.toFixed(1)} tok/s` : "no decode";
+      const p = s.prefill_tps != null ? `, prefill ${Math.round(s.prefill_tps)} tok/s` : "";
+      out.textContent = `● measured — ${d}${p}; saved to config`
+        + (s.detail ? ` (${s.detail})` : "");
+      out.className = "ok";
+    } else {
+      out.textContent = `failed — ${s.detail || "unknown error"}`;
+      out.className = "err-t";
+    }
   });
   $("m-save").addEventListener("click", () => saveBackend(bid));
   $("f_id").focus();

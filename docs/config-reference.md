@@ -66,9 +66,9 @@ few overrides.
 | `models` | list | `[]` | Auto field: model ids served here; pin to override detection |
 | `serves` | object | `{}` | Client-facing name -> upstream wire id rename map |
 | `slots` | int | `1` | Auto field: parallel inference slots |
-| `seed_decode_tps` | float | `0.0` | Prior decode speed, replaced by learned EWMA |
-| `seed_prefill_tps` | float | `0.0` | Prior prompt-processing speed |
-| `seed_cold_load_s` | float | `0.0` | Prior seconds to load an unloaded model; also the fallback prior for a model swap |
+| `seed_decode_tps` | float | `0.0` | Prior decode speed, replaced by learned EWMA. The dashboard's **Measure seeds** button fills this from a live measurement |
+| `seed_prefill_tps` | float | `0.0` | Prior prompt-processing speed. Also filled by **Measure seeds** |
+| `seed_cold_load_s` | float | `0.0` | Prior seconds to load an unloaded model; also the fallback prior for a model swap. Never measured - the API surface cannot force an engine unload, so a number here would be a guess |
 | `idle_unload_s` | float | `0.0` | Auto field: engine unloads the model after this idle time; `0` = never |
 | `health_url` | string | `""` | Non-waking probe URL; default derives `<base host>/health` |
 | `thermal_guard` | bool | `false` | Opt-in GPU temperature guard: hold out while hot (temperature display covers every backend; this gates enforcement only) |
