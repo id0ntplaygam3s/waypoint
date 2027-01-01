@@ -7,6 +7,7 @@ to mostly forget an old regime (a machine that was swapped/rebooted).
 """
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -485,9 +486,16 @@ class Learner:
         for bid, bucket, tps, n in self.db.execute(
                 "SELECT backend_id, bucket, tps_ewma, n_obs "
                 "FROM prefill_depth"):
-            self._prefill_depth[(bid, bucket)] = (
-                0.0 if tps is None else tps,
-                0 if n is None else n)
+            # Corrupt-door policy (tests/test_stats_corrupt_state.py): the
+            # writer only ever stores positive finite rates (uncached work
+            # >= the sample minimum over prefill_s > 0), so a NULL,
+            # non-positive or non-finite row is hand-edited or corrupted
+            # state, not evidence - drop it instead of pricing from it.
+            # The next healthy observation rewrites the row (INSERT OR
+            # REPLACE), so a dropped row self-heals.
+            if tps is None or not math.isfinite(tps) or tps <= 0:
+                continue
+            self._prefill_depth[(bid, bucket)] = (tps, 0 if n is None else n)
 
     def get(self, backend_id: str) -> BackendStats:
         return self._cache.setdefault(backend_id, BackendStats())
@@ -521,12 +529,21 @@ class Learner:
         chars/4 estimate by the learned token_ratio first, exactly as the
         work term it prices does."""
         st = self._cache.get(backend_id)
-        if st is None or st.prefill_tps <= 0:
+        # Corrupt door: a hand-edited stats row can carry a non-positive or
+        # non-finite global rate; 0.0 sends the caller down the seed/default
+        # chain exactly like "nothing learned" (the writer can only store
+        # positive finite rates - same policy as the prefill_depth loader).
+        if (st is None or not math.isfinite(st.prefill_tps)
+                or st.prefill_tps <= 0):
             return 0.0
         ent = self._prefill_depth.get((backend_id, depth_bucket(prompt_tokens)))
         if ent is None or ent[1] <= 0:
             return st.prefill_tps
         bucket_tps, n_b = ent
+        # same door on the bucket side: the loader drops corrupt rows, and
+        # this gate also covers a map poked at runtime
+        if not math.isfinite(bucket_tps) or bucket_tps <= 0:
+            return st.prefill_tps
         w = n_b / (n_b + DEPTH_SHRINK_K)
         return w * bucket_tps + (1.0 - w) * st.prefill_tps
 
@@ -935,10 +952,13 @@ class Learner:
 
         Nothing to compare = nothing to warn about: a zero seed (never
         seeded) or a zero learned value (nothing observed yet) skips the
-        check and re-arms any stale latch."""
+        check and re-arms any stale latch. A non-finite learned value
+        (corrupt persisted state - inf survives SQLite, unlike NaN)
+        skips the same way: warning at ratio inf is noise, not signal."""
         key = (backend_id, metric)
         ratio = self.seed_divergence_ratio
-        if ratio > 0 and learned > 0 and seed > 0:
+        if (ratio > 0 and math.isfinite(learned) and learned > 0
+                and math.isfinite(seed) and seed > 0):
             r = max(learned, seed) / min(learned, seed)
             if r > ratio:
                 ent = self._divergence.get(key)
