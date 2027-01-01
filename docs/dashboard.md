@@ -148,7 +148,10 @@ What the learner has observed per backend: decode and prefill tokens per
 second, cold-load seconds, average output tokens, sample counts and total
 requests. Seeded values from the config are priors; these are the EWMAs
 that routing actually uses. Values persist across restarts in the `wp-data`
-volume.
+volume. When a learned metric has drifted past `seed_divergence_ratio`
+times its seed, the row carries a warning tag naming the metric and the
+ratio; hovering it shows both values. The tag clears once the gap closes
+and re-arms for the next episode.
 
 ## Settings tab
 
@@ -174,8 +177,9 @@ The tab is split into five panels:
   panel below (the summary itself never changes what is stored).
 - **Advanced settings** - every settings key the panels above do not
   carry, grouped the way `config.json` is (Listener & access, Probing &
-  discovery, Queue & routing, Hot reload): one card per section, each a
-  responsive field grid that collapses to a single column on narrow
+  discovery, Queue & routing, Learning & seeds, Hot reload): one card per
+  section, each a responsive field grid that collapses to a single column
+  on narrow
   screens. Typed controls: checkboxes for booleans, number boxes for
   ints/floats, comma-separated lists, a JSON box for objects. The schema
   comes from the server (`GET /admin/api/settings/schema`), derived from

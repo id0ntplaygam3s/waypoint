@@ -42,7 +42,7 @@ from .bench import (SeedBench, marker_path_for, remove_intent_marker)
 from .config import (AUTO_FIELDS, Backend, Config, SETTINGS_DENY, Settings,
                      _coerce_field, normalize_shadow_strategies,
                      settings_ui_schema)
-from .discovery import Detected, Discoverer
+from .discovery import Detected, Discoverer, FamilyWatch
 from .engines import PROFILES as ENGINE_PROFILES, family_from_service
 from .events import EventLog
 from .occupancy import OccupancyMonitor, live_now
@@ -353,10 +353,16 @@ class App:
                              on_event=self._on_state_change,
                              on_cold_load=self._on_cold_load,
                              detected=self.detected)
-        # slow metadata poller (/props, /v1/models); interval 0 disables it
+        # slow metadata poller (/props, /v1/models); interval 0 disables it.
+        # The family watch is App-owned so the purge sites can forget()
+        # removed ids; the callback reads learner/events/config at CALL
+        # time - all exist before the first poll can fire.
+        self.family_watch = FamilyWatch()
         self.discoverer = Discoverer(self.states, self.detected,
                                      interval=config.settings.discover_interval_s,
-                                     timeout=config.settings.probe_timeout_s)
+                                     timeout=config.settings.probe_timeout_s,
+                                     family_watch=self.family_watch,
+                                     on_family_change=self._on_family_change)
         # GPU temperature poll + optional thermal guard (0.4.5, widened
         # 0.6.8): every enabled backend is polled for its temp on the slow
         # cadence (fleet-wide display on the overview); the hysteresis
@@ -379,6 +385,12 @@ class App:
         # operational event ring for the dashboard (0.6.0): state
         # transitions + admin config changes. Runtime-only, secret-free.
         self.events = EventLog()
+        # the learner warns about seed divergence through this ring (fleet
+        # audit 2027-01-01) and takes its threshold from Settings - the
+        # value is pushed again on every hot-reload
+        self.learner.events = self.events
+        self.learner.seed_divergence_ratio = \
+            config.settings.seed_divergence_ratio
         # seed benchmark (0.8.11): on-demand admin tool - disables one
         # backend, measures raw decode/prefill speed against the engine and
         # writes the config seeds. One run at a time, gateway-wide. The
@@ -439,6 +451,38 @@ class App:
                                  model=model)
         log.info("backend %s: cold load observed %.1fs (prober-timed)%s",
                  backend_id, load_s, f" model={model}" if model else "")
+
+    def _on_family_change(self, backend_id: str, old: str, new: str) -> None:
+        """Discovery confirmed the engine behind a backend changed family
+        (FAMILY_FLIP_POLLS consecutive polls - fleet audit 2027-01-01).
+        The learned rates still describe the OLD engine: reset them so the
+        next samples price the new one honestly. The event fires in BOTH
+        knob states - "don't touch my stats" is not "don't tell me" - and
+        manual seed config is never touched. Family stays display-only
+        for routing; this is pricing fidelity only."""
+        log.info("backend %s: engine family changed %s -> %s",
+                 backend_id, old, new)
+        if not self.config.settings.auto_reset_on_engine_change:
+            self.events.add("stats",
+                            f"engine family changed {old} -> {new}; learned "
+                            f"stats kept (auto-reset off)",
+                            backend=backend_id, frm=old, to=new)
+            return
+        pre = self.learner.snapshot().get(backend_id, {})
+        had = self.learner.reset(backend_id)
+        if had and pre:
+            detail = (f" (pre-reset: prefill {pre.get('prefill_tps')} tok/s, "
+                      f"decode {pre.get('decode_tps')} tok/s, cold "
+                      f"{pre.get('cold_load_s')} s, "
+                      f"{pre.get('n_samples')} samples)")
+        elif not had:
+            detail = " (nothing learned yet)"
+        else:
+            detail = ""
+        self.events.add("stats",
+                        f"engine family changed {old} -> {new}; learned "
+                        f"stats reset{detail}",
+                        backend=backend_id, frm=old, to=new)
 
     # ---------- hot config reload (0.8.0) ----------
 
@@ -557,6 +601,7 @@ class App:
             self.states.pop(bid, None)
             self.learner.reset(bid)      # no orphan learned stats
             self.detected.purge(bid)     # ...or detected facts
+            self.family_watch.forget(bid)  # ...or family-watch state
         cur.backends[:] = new_cfg.backends
         for bid in added:
             self.states[bid] = self._new_state(new_by_id[bid])
@@ -604,6 +649,9 @@ class App:
         r.stall_limit_s = s.queue_stall_limit_s
         r.divert_wait_s = s.divert_wait_s
         r.divert_slop = s.divert_slop
+        # the divergence knob lives on the learner (it is read inside the
+        # record paths, which Settings never reaches from there)
+        self.learner.seed_divergence_ratio = s.seed_divergence_ratio
         self.proxy.client.timeout = httpx.Timeout(s.request_timeout_s,
                                                   connect=5.0)
         # the watch knob itself may have changed: match the poller to it
@@ -1018,6 +1066,7 @@ class App:
                 self.states.pop(bid, None)
                 self.learner.reset(bid)   # no orphan learned stats for a removed machine
                 self.detected.purge(bid)  # ...or detected facts
+                self.family_watch.forget(bid)  # ...or family-watch state
                 self.prober.wake()   # rescan deadlines without the removed backend
                 self.discoverer.wake()
             else:
