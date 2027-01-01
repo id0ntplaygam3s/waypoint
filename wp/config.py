@@ -343,6 +343,21 @@ class Settings:
     stickiness_ttl_s: float = 900.0
     output_len_default: int = 400                          # guess before learning
     request_timeout_s: float = 600.0
+    # seed-divergence warning (fleet audit 2027-01-01): how far a learned
+    # metric (prefill rate, cold load) may drift from its config seed
+    # before the gateway warns - ONE event per episode plus a tag in the
+    # Learned-stats table. Bidirectional; the latch re-arms below the
+    # threshold. 0 = off. Hot-reloadable.
+    seed_divergence_ratio: float = 3.0
+    # auto-reset learned stats on engine change (fleet audit 2027-01-01):
+    # discovery resolves the engine family badge-order-minus-pin (the
+    # /health service string first, shape fingerprint as fallback) and
+    # feeds the family-change watch; when it changes on consecutive polls
+    # the learned rates - which still describe the OLD engine - are reset
+    # and an event records the flip (the event fires in both knob states;
+    # the knob gates only the reset). Manual seed config is never
+    # touched. Hot-reloadable.
+    auto_reset_on_engine_change: bool = True
     # off by default: the comparison is a debugging/observability aid, so
     # operators opt in explicitly (dashboard checkboxes or config file)
     shadow_strategies: list[str] = field(default_factory=list)
@@ -498,6 +513,27 @@ SETTINGS_UI: dict[str, dict] = {
                                  "slower box because a much faster one was "
                                  "unloaded, load the faster one in the "
                                  "background. Default 0 (off)."},
+    # ---- Learning & seeds ----
+    "seed_divergence_ratio": {"section": "Learning & seeds",
+                              "label": "Seed divergence ratio",
+                              "tip": "How far a learned metric (prefill "
+                                     "rate, cold load) may drift from its "
+                                     "config seed before the gateway "
+                                     "warns: one event per episode plus a "
+                                     "tag in the Learned-stats table. "
+                                     "Bidirectional; the warning re-arms "
+                                     "once the gap closes. Default 3.0; "
+                                     "0 = off."},
+    "auto_reset_on_engine_change": {"section": "Learning & seeds",
+                                    "label": "Reset stats on engine change",
+                                    "tip": "When discovery sees a backend's "
+                                           "engine family change (three "
+                                           "consecutive polls), reset the "
+                                           "learned stats - they still "
+                                           "describe the old engine - and "
+                                           "log an event either way. "
+                                           "Manual seed config is never "
+                                           "touched. Default on."},
     # ---- Hot reload ----
     "config_watch_s": {"section": "Hot reload", "label": "Config watch (s)",
                        "tip": "How often the running gateway re-reads "

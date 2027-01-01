@@ -26,7 +26,8 @@ class EventLog:
 
     kind: "state"   - backend state transition (carries from/to as well)
           "config"  - admin add/edit/delete of a backend or a settings change
-          "stats"   - learned-stats reset (deliberate admin action)
+          "stats"   - learned-stats reset (deliberate admin action) or a
+                      seed-divergence warning (fleet audit 2027-01-01)
     """
 
     def __init__(self, cap: int = CAP):

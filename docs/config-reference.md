@@ -38,6 +38,8 @@ few overrides.
 | `queue_ceiling_s` | float | `0.0` | Hard cap on the deadline; `0` = derive freely |
 | `queue_stall_limit_s` | float | `0.0` | Shed waiters after this much fleet silence; `0` = derive (2x p90, min 90 s) |
 | `wake_faster_after` | int | `0` | Background wake: load a much faster backend behind the scenes (one-token request) after this many burst requests skipped it only because it was cold; `0` = off |
+| `seed_divergence_ratio` | float | `3.0` | How far a learned metric (prefill rate, cold-load seconds) may drift from its config seed before the gateway warns: one event per episode plus a tag in the Learned-stats table. Bidirectional; re-arms once the gap closes. `0` = off |
+| `auto_reset_on_engine_change` | bool | `true` | When discovery sees a backend's engine family change (three consecutive polls; identity resolves service-string first, shape fingerprint as fallback, manual pin ignored), reset the learned stats - they still describe the old engine - and log an event either way. Manual seed config is never touched |
 | `divert_wait_s` | float | `20.0` | Backstop: a queued job behind a full best machine takes any free machine after this long |
 | `divert_slop` | float | `0.25` | A free machine up to this fraction slower (total ETA) still wins a young job immediately |
 | `stickiness_ttl_s` | float | `900.0` | How long an `x-waypoint-session` keeps hitting the same backend |

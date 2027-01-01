@@ -166,6 +166,32 @@ manual pin in the config still wins over detection, but *learned* speeds
 replace learned quantities. The dashboard's **Learned stats** tab shows the
 current picture.
 
+Prefill rate is learned per prompt-depth bucket as well as globally:
+shallow prompts and very long ones process at genuinely different
+speeds on an offload box, and one blended rate prices both wrong. Each
+backend keeps per-bucket rates (`<1K`, `1K-8K`, `8K-64K`, `>=64K`
+uncached tokens) that shrink toward the global estimate while their
+evidence is thin (8 pseudo-observations of weight), so a bucket never
+prices from a single lucky sample; the floor and the router formula stay
+global. A backend that only ever sees one prompt depth behaves exactly
+as before.
+
+Two guard rails keep the learned numbers honest. When a learned metric
+(prefill rate, cold-load seconds) drifts past `seed_divergence_ratio`
+times its config seed in either direction, the gateway logs one warning
+event per episode and tags the row in the Learned-stats tab - seeds
+rot silently otherwise (an engine upgrade, a config that outlived its
+measurement). And when discovery sees a backend's engine family change
+on three consecutive polls, the learned stats - which still describe the
+old engine - are reset automatically (`auto_reset_on_engine_change`, on
+by default; the event records the flip and the pre-reset values either
+way). The watch resolves family in badge order minus the manual pin: the
+engine's self-reported `/health` service string first, shape fingerprint
+as fallback - so an in-place swap between engines that share shapes
+(strata to basalt) is visible, not just a cross-family one. The pin is
+display-only: editing it never wipes learned stats. Manual seed config
+is never touched, and family remains display-only for routing.
+
 ## 7. Discovery and state
 
 A background prober polls `/health` fast (`probe_interval_s`) for busy or
@@ -173,7 +199,14 @@ suspect boxes and slowly (`probe_idle_interval_s`) for quiet healthy ones.
 After `probe_fail_strikes` consecutive failures a backend goes offline; it
 returns when probes succeed again. A separate discovery poll
 (`discover_interval_s`) reads `/props` and `/v1/models` to fill auto fields
-(models, context window, vision, slots, idle-unload window). Optional
+(models, context window, vision, slots, idle-unload window) and to
+fingerprint the engine family for the badge. The family-change watch
+described under Learning is fed from the same poll but resolves
+identity service-first (the `/health` service string outranks the shape
+fingerprint), so in-place swaps between same-shape engines are visible
+too (a flip on three consecutive polls resets that backend's learned
+stats, never the routing).
+Optional
 polling of the engine `/metrics` live block (`occupancy_interval_s`) makes
 traffic that bypasses the gateway visible to routing; the same poll feeds
 the dashboard's per-tile progress strip from the engine's current-job

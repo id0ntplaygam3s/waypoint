@@ -7,6 +7,7 @@ to mostly forget an old regime (a machine that was swapped/rebooted).
 """
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -215,6 +216,38 @@ MIN_PREFILL_REMAINDER = 0.05
 LEN_WINDOW_N = 32          # bounded ring: most recent above-floor completions
 LEN_SHRINK_K = 8.0         # thin-window weight w = n/(n+K) against the default
 
+# Depth-aware prefill pricing (fleet audit 2027-01-01). The global prefill
+# EWMA mixes every prompt depth into one number, but engines do not run at
+# one rate across sizes: the live fleet measured ~11.8K tok/s on shallow
+# prompts against ~419-1691 tok/s on deep ones on the SAME box, and the
+# router then priced deep prompts at whatever the traffic mix left in the
+# global estimate. The learner keeps a per-(backend, depth-bucket) EWMA fed
+# by the same samples that teach the global rate; the router reads the
+# bucket matching the prompt it is about to price, shrunk toward the global
+# learned-or-seed chain by the evidence weight n/(n+K) - thin evidence
+# mostly keeps the global estimate, thick evidence converges to the bucket's
+# own rate. The bucket key is the rate's NUMERATOR (uncached work tokens),
+# so a cache-heavy sample teaches the rate at the depth it actually
+# processed, never at the full prompt's. Boundaries are regime lines, not
+# tuned constants.
+DEPTH_SHRINK_K = 8.0
+
+
+def depth_bucket(prompt_tokens: float) -> str:
+    """Depth-bucket key for an engine-scale prompt token count.
+
+    Pure function - the same key on the write side (samples feeding the
+    bucket EWMA, keyed by the uncached work the engine processed) and the
+    read side (the router pricing a prompt, keyed by its engine-scale
+    estimate), so the two can never drift apart."""
+    if prompt_tokens < 1024:
+        return "<1024"
+    if prompt_tokens < 8192:
+        return "1024-8191"
+    if prompt_tokens < 65536:
+        return "8192-65535"
+    return ">=65536"
+
 
 def median(values: list[float]) -> float:
     s = sorted(values)
@@ -250,6 +283,19 @@ def _parse_len_window(raw) -> list[float]:
 class Learner:
     def __init__(self, db_path: str, alpha: float = 0.2):
         self.alpha = alpha
+        # seed-divergence warning (fleet audit 2027-01-01): how far a
+        # learned metric may drift from its config seed before the
+        # gateway warns (bidirectional ratio; 0 = off). The App pushes
+        # the live Settings value in at construction and on every
+        # hot-reload, so this default only covers standalone use.
+        self.seed_divergence_ratio: float = 3.0
+        # optional EventLog the warning lands in (None = silent; tests
+        # and embedded use may leave it unset)
+        self.events = None
+        # (backend_id, metric) -> divergence detail while latched.
+        # Runtime-only like the event ring: the ratio is re-derived from
+        # the next observation, and reset() forgets it with the rest.
+        self._divergence: dict[tuple[str, str], dict] = {}
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         # The create+migrate block below must be all-or-nothing. SQLite DDL
         # is transactional, but Python's sqlite3 only opens implicit
@@ -388,6 +434,14 @@ class Learner:
                             "backend_id TEXT, model TEXT, "
                             "cold_load_s REAL, n_cold_obs INTEGER, "
                             "PRIMARY KEY (backend_id, model))")
+            # Depth-aware prefill EWMAs (fleet audit 2027-01-01): one rate
+            # per (backend, prompt-depth bucket). Same precedent as
+            # model_cold: a separate table => zero churn on the positional
+            # stats INSERT/SELECT. Additive - existing stats rows untouched.
+            self.db.execute("CREATE TABLE IF NOT EXISTS prefill_depth ("
+                            "backend_id TEXT, bucket TEXT, "
+                            "tps_ewma REAL, n_obs INTEGER, updated_at REAL, "
+                            "PRIMARY KEY (backend_id, bucket))")
             self.db.execute("COMMIT")
         except BaseException:
             try:
@@ -399,6 +453,9 @@ class Learner:
         self._cache: dict[str, BackendStats] = {}
         # per-model cold priors (0.8.3): (backend_id, model) -> (seconds, n)
         self._model_cold: dict[tuple[str, str], tuple[float, int]] = {}
+        # depth-bucket prefill EWMAs (fleet audit 2027-01-01):
+        # (backend_id, bucket) -> (tps, n_obs)
+        self._prefill_depth: dict[tuple[str, str], tuple[float, int]] = {}
         # column order MUST match BackendStats field order (dataclass is positional)
         for row in self.db.execute("SELECT backend_id, decode_tps, prefill_tps, cold_load_s, "
                                    "out_mean, out_var, n, last_seen, total_requests, "
@@ -426,6 +483,19 @@ class Learner:
             self._model_cold[(bid, model)] = (
                 0.0 if cold_s is None else cold_s,
                 0 if n is None else n)
+        for bid, bucket, tps, n in self.db.execute(
+                "SELECT backend_id, bucket, tps_ewma, n_obs "
+                "FROM prefill_depth"):
+            # Corrupt-door policy (tests/test_stats_corrupt_state.py): the
+            # writer only ever stores positive finite rates (uncached work
+            # >= the sample minimum over prefill_s > 0), so a NULL,
+            # non-positive or non-finite row is hand-edited or corrupted
+            # state, not evidence - drop it instead of pricing from it.
+            # The next healthy observation rewrites the row (INSERT OR
+            # REPLACE), so a dropped row self-heals.
+            if tps is None or not math.isfinite(tps) or tps <= 0:
+                continue
+            self._prefill_depth[(bid, bucket)] = (tps, 0 if n is None else n)
 
     def get(self, backend_id: str) -> BackendStats:
         return self._cache.setdefault(backend_id, BackendStats())
@@ -438,6 +508,44 @@ class Learner:
             return 0.0
         ent = self._model_cold.get((backend_id, model))
         return ent[0] if ent else 0.0
+
+    def prefill_tps_for(self, backend_id: str, prompt_tokens: float) -> float:
+        """Depth-aware prefill rate for pricing a prompt of this size
+        (fleet audit 2027-01-01). 0.0 = nothing learned: callers fall back
+        to the seed/default chain exactly as before.
+
+        The bucket matching the prompt's depth carries the evidence. Thin
+        bucket evidence shrinks toward the GLOBAL learned rate by
+        w = n/(n+K) (K = DEPTH_SHRINK_K) - the same shrinkage shape the
+        cache-remainder and length predictors use: a couple of samples at
+        one depth mostly keep the global estimate (which every depth's
+        samples feed), thick evidence converges to the bucket's own rate.
+        An UNSEEN bucket is the global rate outright - a depth never
+        observed must not invent a correction.
+
+        Unit consistency: buckets are keyed by engine-scale token counts
+        (the write side keys by the uncached work the engine processed),
+        so callers pass engine-scale counts - the router scales its
+        chars/4 estimate by the learned token_ratio first, exactly as the
+        work term it prices does."""
+        st = self._cache.get(backend_id)
+        # Corrupt door: a hand-edited stats row can carry a non-positive or
+        # non-finite global rate; 0.0 sends the caller down the seed/default
+        # chain exactly like "nothing learned" (the writer can only store
+        # positive finite rates - same policy as the prefill_depth loader).
+        if (st is None or not math.isfinite(st.prefill_tps)
+                or st.prefill_tps <= 0):
+            return 0.0
+        ent = self._prefill_depth.get((backend_id, depth_bucket(prompt_tokens)))
+        if ent is None or ent[1] <= 0:
+            return st.prefill_tps
+        bucket_tps, n_b = ent
+        # same door on the bucket side: the loader drops corrupt rows, and
+        # this gate also covers a map poked at runtime
+        if not math.isfinite(bucket_tps) or bucket_tps <= 0:
+            return st.prefill_tps
+        w = n_b / (n_b + DEPTH_SHRINK_K)
+        return w * bucket_tps + (1.0 - w) * st.prefill_tps
 
     def record_model_cold(self, backend_id: str, model: str, load_s: float,
                           seed_cold_load_s: float = 0.0) -> None:
@@ -534,11 +642,24 @@ class Learner:
                         st.prefill_tps = self._ewma(st.prefill_tps, rate,
                                                     st.n_prefill_obs, seed_prefill_tps)
                         st.n_prefill_obs += 1
+                        # the depth bucket follows the global rate: the
+                        # same sample teaches both (fleet audit
+                        # 2027-01-01). The bucket has no per-depth seed,
+                        # so its first sample is face value - the read
+                        # side's shrinkage keeps thin buckets near the
+                        # global estimate anyway.
+                        self._feed_prefill_depth(backend_id, work, rate)
                     else:
                         # 0.6.5: the window is floor + work/rate - teach the
                         # floor and the rate from their own shares instead of
                         # charging the whole window to the rate.
-                        self._attribute_prefill(st, work, prefill_s)
+                        taught = self._attribute_prefill(st, work, prefill_s)
+                        if taught is not None:
+                            # bucket fed ONLY when the sample actually taught
+                            # a rate: floor evidence and ambiguous windows
+                            # say nothing about the rate at this depth - the
+                            # same rule the global rate follows.
+                            self._feed_prefill_depth(backend_id, work, taught)
         # Cache-evidence tracking (0.5.0 workstream A): the engine's own
         # report is the only trustworthy cache signal - stickiness is an
         # inference. Every COMPLETED evidenced request updates the
@@ -610,13 +731,28 @@ class Learner:
                 del st.len_window[:len(st.len_window) - LEN_WINDOW_N]
         if length_ok and (vis > 0 or output_tokens > 0):
             st.n_len_obs += 1
+        # seed-divergence watch (fleet audit 2027-01-01): compare the
+        # learned global estimates against the seeds THIS call carried -
+        # an operator who re-seeds a backend (an audit case: 2000 ->
+        # 9420 while the learned ring still held the old regime) sees the
+        # mismatch on the very next request, not after the EWMA drifts
+        # there. Idempotent: latched episodes update, never re-warn.
+        self._check_divergence(backend_id, "prefill_tps",
+                               st.prefill_tps, seed_prefill_tps)
+        self._check_divergence(backend_id, "cold_load_s",
+                               st.cold_load_s, seed_cold_load_s)
         self._persist(backend_id)
 
     def _attribute_prefill(self, st: BackendStats, work: int,
-                           prefill_s: float) -> None:
+                           prefill_s: float) -> float | None:
         """0.6.5 residual attribution: split the prefill window into the
         fixed floor and the work it carried, instead of charging the whole
         window to the rate.
+
+        Returns the rate the sample taught, or None when it taught only the
+        floor (or nothing): the depth-bucket EWMA follows the same rule
+        (fleet audit 2027-01-01) - a sample that does not teach the global
+        rate does not teach any bucket rate either.
 
         The window is floor + work/true_rate, but the old learner taught
         rate = work/window - contaminated by however much of the window was
@@ -661,20 +797,22 @@ class Learner:
                                                 st.n_floor_obs)
                 st.n_floor_obs += 1
             # else: contention-sized residual - teaches nothing, slots free
-            return
+            return None                   # floor evidence: rate untouched
         if share <= WORK_SHARE_THRESHOLD:
-            return                        # ambiguous band: teach nothing
+            return None                   # ambiguous band: teach nothing
         net_s = prefill_s - st.prefill_floor_s
         if net_s <= 0:
             # the learned floor alone exceeds the whole window:
             # contradictory evidence (the floor cannot be that large if
             # this window also carried work - or the engine lied about a
             # cache hit). Teach nothing rather than a spike.
-            return
+            return None
         rate = work / net_s
-        if rate <= MAX_PLAUSIBLE_PREFILL_TPS:
-            st.prefill_tps = self._ewma(st.prefill_tps, rate, st.n_prefill_obs)
-            st.n_prefill_obs += 1
+        if rate > MAX_PLAUSIBLE_PREFILL_TPS:
+            return None                   # implausible: dropped, slots free
+        st.prefill_tps = self._ewma(st.prefill_tps, rate, st.n_prefill_obs)
+        st.n_prefill_obs += 1
+        return rate
 
     def record_overrun(self, backend_id: str, prompt_tokens: int,
                        window_s: float) -> None:
@@ -743,7 +881,115 @@ class Learner:
             # the next completion (n_prefill_obs == 0 would blend with it).
             st.prefill_tps = max(bound, 1.0)
             st.n_prefill_obs = 1
+        # The depth bucket follows the kill too (fleet audit 2027-01-01):
+        # the bound caps the rate at THIS prompt depth from above. Same
+        # censored semantics as the global update, keyed in engine-scale
+        # tokens (the bound's own numerator) so bucket boundaries mean the
+        # same thing on both sides.
+        self._feed_depth_bound(st, backend_id,
+                               int(prompt_tokens * ratio), bound)
         self._persist(backend_id)
+
+    def _feed_prefill_depth(self, backend_id: str, work_tokens: int,
+                            rate: float) -> None:
+        """Feed one observed rate sample into the (backend, depth-bucket)
+        EWMA (fleet audit 2027-01-01). Same EWMA semantics as every other
+        rate, minus the seed: no seed exists per depth, so the first
+        sample at a bucket is face value and later samples decay toward
+        it. Keyed by the engine-scale uncached work the sample actually
+        processed - the rate's numerator - so a cache-heavy sample teaches
+        the rate at the depth it ran, never at the full prompt's. Persisted
+        by the caller's _persist commit (one commit per record call)."""
+        bucket = depth_bucket(work_tokens)
+        key = (backend_id, bucket)
+        old, n = self._prefill_depth.get(key, (0.0, 0))
+        val = self._ewma(old, rate, n)
+        self._prefill_depth[key] = (val, n + 1)
+        self.db.execute("INSERT OR REPLACE INTO prefill_depth "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (backend_id, bucket, val, n + 1, time.time()))
+
+    def _feed_depth_bound(self, st: BackendStats, backend_id: str,
+                          work_tokens: int, bound: float) -> None:
+        """Fold a watchdog-kill bound into the bucket EWMA (fleet audit
+        2027-01-01). A kill bounds prefill speed at this prompt depth from
+        ABOVE - mirror the global censored rules: pull DOWN only, and only
+        toward the bound (an estimate already below it is consistent with
+        the kill and left alone), gentle alpha step on the first kill,
+        full pull onto the bound at the escalation point. An UNSEEN bucket
+        is left unseen: seeding a bucket from a censored sample would
+        invent depth evidence from one kill, and the read side already
+        falls back to the global rate - which is where the global path's
+        own escalation prices unlearned boxes."""
+        key = (backend_id, depth_bucket(work_tokens))
+        ent = self._prefill_depth.get(key)
+        if ent is None:
+            return
+        old, n = ent
+        if bound >= old:
+            return                        # already below the bound: silent
+        if st.kill_streak >= 2:
+            val = max(bound, 1.0)
+        else:
+            val = max((1 - self.alpha) * old + self.alpha * bound, 1.0)
+        self._prefill_depth[key] = (val, n + 1)
+        self.db.execute("INSERT OR REPLACE INTO prefill_depth "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (backend_id, key[1], val, n + 1, time.time()))
+
+    def _check_divergence(self, backend_id: str, metric: str,
+                          learned: float, seed: float) -> None:
+        """Edge-triggered seed-divergence latch (fleet audit 2027-01-01).
+
+        A learned metric that has drifted more than `seed_divergence_ratio`
+        x away from its config seed - in EITHER direction (the learned rate
+        far below the seed means the seed over-prices the box; far above
+        means it under-prices it) - warns exactly ONCE per episode: the
+        event fires on the crossing, the latch holds while the divergence
+        persists (updating its detail for the dashboard), and re-arms only
+        once the ratio drops back below the threshold. No flapping inside
+        one regime, no event spam while an operator works the problem.
+
+        Nothing to compare = nothing to warn about: a zero seed (never
+        seeded) or a zero learned value (nothing observed yet) skips the
+        check and re-arms any stale latch. A non-finite learned value
+        (corrupt persisted state - inf survives SQLite, unlike NaN)
+        skips the same way: warning at ratio inf is noise, not signal."""
+        key = (backend_id, metric)
+        ratio = self.seed_divergence_ratio
+        if (ratio > 0 and math.isfinite(learned) and learned > 0
+                and math.isfinite(seed) and seed > 0):
+            r = max(learned, seed) / min(learned, seed)
+            if r > ratio:
+                ent = self._divergence.get(key)
+                if ent is None:
+                    self._divergence[key] = {"metric": metric,
+                                             "learned": learned,
+                                             "seed": seed, "ratio": r}
+                    self._emit_divergence(backend_id, metric,
+                                          learned, seed, r)
+                else:
+                    # already latched: keep the detail current for the
+                    # dashboard, but never re-warn
+                    ent.update(learned=learned, seed=seed, ratio=r)
+                return
+        self._divergence.pop(key, None)   # back under the threshold: re-arm
+
+    def _emit_divergence(self, backend_id: str, metric: str,
+                         learned: float, seed: float, ratio: float) -> None:
+        """One secret-free event-ring row per divergence episode. The
+        numbers are rates and durations - never keys, hosts or prompts."""
+        if self.events is None:
+            return
+        if metric == "prefill_tps":
+            label, unit = "prefill rate", "tok/s"
+        else:
+            label, unit = "cold load", "s"
+        self.events.add(
+            "stats",
+            f"seed divergence: {label} learned {learned:.1f} {unit} vs "
+            f"seed {seed:.1f} {unit} ({ratio:.1f}x)",
+            backend=backend_id)
 
     def record_load(self, backend_id: str, load_s: float,
                     seed_cold_load_s: float = 0.0, model: str = "") -> None:
@@ -751,6 +997,8 @@ class Learner:
         st.cold_load_s = self._ewma(st.cold_load_s, load_s,
                                     st.n_cold_obs, seed_cold_load_s)
         st.n_cold_obs += 1
+        self._check_divergence(backend_id, "cold_load_s",
+                               st.cold_load_s, seed_cold_load_s)
         if model:
             # (0.8.3) prober-timed wake the engine named: attribute per-model too
             self.record_model_cold(backend_id, model, load_s, seed_cold_load_s)
@@ -816,28 +1064,37 @@ class Learner:
 
     def reset(self, backend_id: str) -> bool:
         """Forget everything learned about one backend (cache + DB row +
-        per-model cold priors). Config seeds take over again: the next
-        observation sets estimates outright (blending with the seed as
-        prior), so re-learning starts clean. Returns True if there was
-        anything to forget."""
+        per-model cold priors + depth-bucket rates + divergence latch).
+        Config seeds take over again: the next observation sets estimates
+        outright (blending with the seed as prior), so re-learning starts
+        clean. Returns True if there was anything to forget."""
         had = self._cache.pop(backend_id, None) is not None
         for key in [k for k in self._model_cold if k[0] == backend_id]:
             del self._model_cold[key]
+        for key in [k for k in self._prefill_depth if k[0] == backend_id]:
+            del self._prefill_depth[key]
+        for key in [k for k in self._divergence if k[0] == backend_id]:
+            del self._divergence[key]
         cur = self.db.execute("DELETE FROM stats WHERE backend_id = ?",
                               (backend_id,))
         cur2 = self.db.execute("DELETE FROM model_cold WHERE backend_id = ?",
                                (backend_id,))
+        cur3 = self.db.execute("DELETE FROM prefill_depth WHERE backend_id = ?",
+                               (backend_id,))
         self.db.commit()
-        return had or cur.rowcount > 0 or cur2.rowcount > 0
+        return had or cur.rowcount > 0 or cur2.rowcount > 0 or cur3.rowcount > 0
 
     def reset_all(self) -> int:
         """Forget everything learned about every backend; rows removed."""
         self._cache.clear()
         self._model_cold.clear()
+        self._prefill_depth.clear()
+        self._divergence.clear()
         cur = self.db.execute("DELETE FROM stats")
         cur2 = self.db.execute("DELETE FROM model_cold")
+        cur3 = self.db.execute("DELETE FROM prefill_depth")
         self.db.commit()
-        return cur.rowcount + cur2.rowcount
+        return cur.rowcount + cur2.rowcount + cur3.rowcount
 
     def _persist(self, backend_id: str) -> None:
         st = self.get(backend_id)
@@ -894,7 +1151,19 @@ class Learner:
                       # refill it) and how full the window is.
                       "gen_len_median": (round(median(s.len_window), 1)
                                          if s.len_window else None),
-                      "n_len_window": len(s.len_window)}
+                      "n_len_window": len(s.len_window),
+                      # seed-divergence warning (fleet audit 2027-01-01):
+                      # latched episodes only - metric + both values + the
+                      # ratio - so the dashboard can tag the row without
+                      # re-deriving anything. Empty list = all consistent.
+                      "seed_divergence": [
+                          {"metric": e["metric"],
+                           "learned": round(e["learned"], 2),
+                           "seed": round(e["seed"], 2),
+                           "ratio": round(e["ratio"], 2)}
+                          for m in ("prefill_tps", "cold_load_s")
+                          for e in [self._divergence.get((bid, m))]
+                          if e is not None]}
                 for bid, s in self._cache.items()}
 
     def close(self) -> None:

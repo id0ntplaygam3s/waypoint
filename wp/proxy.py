@@ -1117,7 +1117,6 @@ class Proxy:
                 if was_idle:
                     est = self.learner.get(st.id)
                     b = st.backend
-                    prefill_tps = est.prefill_tps or b.seed_prefill_tps or 1500.0
                     decode_tps = est.decode_tps or b.seed_decode_tps or 50.0
                     # engine-scale prompt count: the engine report when
                     # available, else the chars/4 estimate scaled by the
@@ -1136,6 +1135,12 @@ class Proxy:
                     # learning). cached_tokens None = unreported = full work.
                     if cached_tokens is not None:
                         ptok = max(ptok - cached_tokens, 0)
+                    # Depth-aware rate (fleet audit 2027-01-01): the bucket
+                    # is keyed on the same engine-scale uncached work the
+                    # estimate below prices with, so the wake split charges
+                    # the prefill side at the rate this depth actually runs.
+                    prefill_tps = (self.learner.prefill_tps_for(st.id, int(ptok))
+                                   or b.seed_prefill_tps or 1500.0)
                     # 0.6.5: the estimate must predict the FULL prefill
                     # window (floor + work/rate) - the same decomposition
                     # the router prices with - or the learned floor leaks
@@ -1174,8 +1179,12 @@ class Proxy:
                     work = prompt if prompt else job.input_tokens * ratio
                     if cached_tokens is not None:
                         work = max(work - cached_tokens, 0)
+                    # Depth-aware rate (fleet audit 2027-01-01): same
+                    # engine-scale uncached work keys the bucket this
+                    # estimate prices with (fallback chain unchanged).
                     est_prefill = (est.prefill_floor_s
-                                   + work / max(est.prefill_tps or 1500.0, 1.0))
+                                   + work / max(self.learner.prefill_tps_for(st.id, int(work))
+                                                or 1500.0, 1.0))
                     cold = max(prefill_s - est_prefill, 0.0)
                     prefill_s -= cold
             # Token-ratio hint (storm fix 3): the engine-reported count is
