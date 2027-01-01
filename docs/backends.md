@@ -98,6 +98,11 @@ its name. It is display-only - routing never reads it. Resolution order
    and drifts between versions. Ambiguity resolves to generic; an engine
    with no signal can always be pinned.
 
+The family-change watch resolves identity the same way minus the pin -
+service string first, shape fingerprint as fallback - so an in-place
+swap between same-shape engines is visible to it too (see
+[concepts.md](concepts.md), Learning).
+
 Profiles exist only for engines actually run and verified; documented-only
 engines get a row in [compatibility.md](compatibility.md) instead of a
 profile. The "adding a new engine" procedure lives in

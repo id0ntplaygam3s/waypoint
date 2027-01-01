@@ -350,11 +350,13 @@ class Settings:
     # threshold. 0 = off. Hot-reloadable.
     seed_divergence_ratio: float = 3.0
     # auto-reset learned stats on engine change (fleet audit 2027-01-01):
-    # discovery fingerprints the engine family; when it changes on
-    # consecutive polls the learned rates - which still describe the OLD
-    # engine - are reset and an event records the flip (the event fires
-    # in both knob states; the knob gates only the reset). Manual seed
-    # config is never touched. Hot-reloadable.
+    # discovery resolves the engine family badge-order-minus-pin (the
+    # /health service string first, shape fingerprint as fallback) and
+    # feeds the family-change watch; when it changes on consecutive polls
+    # the learned rates - which still describe the OLD engine - are reset
+    # and an event records the flip (the event fires in both knob states;
+    # the knob gates only the reset). Manual seed config is never
+    # touched. Hot-reloadable.
     auto_reset_on_engine_change: bool = True
     # off by default: the comparison is a debugging/observability aid, so
     # operators opt in explicitly (dashboard checkboxes or config file)
