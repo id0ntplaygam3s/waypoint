@@ -14,7 +14,8 @@ import time
 from conftest import mk_state
 from wp.backends import State
 from wp.config import AUTO_FIELDS
-from wp.discovery import Detected, Discoverer, parse_models, parse_props
+from wp.discovery import (Detected, Discoverer, FamilyWatch, parse_models,
+                          parse_props)
 
 
 # ---------- parsers (shapes verified against llama.cpp b13595) ----------
@@ -293,3 +294,226 @@ async def test_discoverer_generic_engine_gets_no_family(fake_launcher, tmp_path)
     finally:
         await disc.stop()
         det.close()
+
+
+# ---------- fleet audit 2027-01-01: family-change watch (item 3) ----------
+
+def test_family_watch_first_detection_never_fires():
+    """Going from unknown to known is not a CHANGE: the first fingerprint
+    establishes the family without firing (no old family to report)."""
+    w = FamilyWatch()
+    assert w.observe("a", "strata") is None
+    assert w.confirmed("a") == "strata"
+    assert w.observe("a", "strata") is None      # stability
+    assert w.observe("a", "") is None            # blip clears pending
+    assert w.confirmed("a") == "strata"          # ...keeps confirmed
+
+
+def test_family_watch_fires_on_three_consecutive_new_polls():
+    w = FamilyWatch()
+    w.observe("a", "strata")                     # confirmed
+    assert w.observe("a", "basalt") is None      # streak 1
+    assert w.observe("a", "strata") is None      # back to confirmed: clear
+    assert w.observe("a", "basalt") is None      # streak 1 again
+    assert w.observe("a", "basalt") is None      # streak 2
+    assert w.observe("a", "basalt") == "strata"  # streak 3: FIRES, old family
+    assert w.confirmed("a") == "basalt"
+    # post-fire: the next flip needs its own fresh streak
+    assert w.observe("a", "strata") is None
+    assert w.observe("a", "strata") is None
+    assert w.observe("a", "strata") == "basalt"
+
+
+def test_family_watch_differing_family_restarts_streak():
+    w = FamilyWatch()
+    w.observe("a", "strata")
+    w.observe("a", "basalt")                     # streak 1
+    w.observe("a", "qwen4")                      # different: restart at 1
+    assert w.observe("a", "basalt") is None      # streak 1 (not 2)
+    assert w.observe("a", "basalt") is None      # streak 2
+    assert w.observe("a", "basalt") == "strata"  # streak 3 fires
+
+
+def test_family_watch_blip_clears_pending():
+    """A poll that fingerprints nothing must not accumulate toward a
+    flip - the streak restarts from 1 after the gap."""
+    w = FamilyWatch()
+    w.observe("a", "strata")
+    w.observe("a", "basalt")                     # streak 1
+    assert w.observe("a", "") is None            # blip clears
+    assert w.observe("a", "basalt") is None      # streak 1 again (not 2)
+    assert w.observe("a", "basalt") is None      # streak 2
+    assert w.observe("a", "basalt") == "strata"  # streak 3 fires
+
+
+def test_family_watch_forget():
+    """Purge sites drop the backend: a re-added id starts fresh (the
+    pre-forget streak is gone; first detection establishes without firing)."""
+    w = FamilyWatch()
+    w.observe("a", "strata")
+    w.observe("a", "basalt")                     # mid-streak
+    w.forget("a")
+    assert w.confirmed("a") == ""
+    assert w.observe("a", "basalt") is None      # first detection again
+    assert w.confirmed("a") == "basalt"
+
+
+def _scripted_discoverer(tmp_path, monkeypatch, script, cb):
+    """Discoverer driven poll-by-poll with a scripted fingerprint and a
+    dead backend URL (both endpoints fail silently - the watch is fed the
+    scripted family either way). Returns (disc, st, det)."""
+    import httpx
+    import wp.discovery as disc_mod
+    fams = iter(script)
+    monkeypatch.setattr(disc_mod, "fingerprint",
+                        lambda props=None, models=None: next(fams, ""))
+    st = mk_state("a", base_url="http://127.0.0.1:9/v1")
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"a": st}, det, interval=60.0, on_family_change=cb)
+    disc._client = httpx.AsyncClient(timeout=0.5, trust_env=False)
+    return disc, st, det
+
+
+async def test_discoverer_family_flip_fires_callback_once(tmp_path, monkeypatch):
+    """Five scripted polls (strata x2, basalt x3): the callback fires
+    exactly once - on the third consecutive basalt poll - carrying
+    old->new, and the Detected store stays consistent throughout."""
+    flips = []
+    disc, st, det = _scripted_discoverer(
+        tmp_path, monkeypatch,
+        ["strata", "strata", "basalt", "basalt", "basalt"],
+        lambda bid, old, new: flips.append((bid, old, new)))
+    try:
+        for _ in range(5):
+            await disc._discover(st)
+    finally:
+        await disc._client.aclose()
+        det.close()
+    assert flips == [("a", "strata", "basalt")]
+    assert disc.family_watch.confirmed("a") == "basalt"
+    assert det.get("a").get("family") == "basalt"
+
+
+async def test_discoverer_family_blip_does_not_accumulate(tmp_path, monkeypatch):
+    """A poll that fingerprints nothing (engine down / junk body) clears
+    the streak: the flip needs three CONSECUTIVE polls after the gap."""
+    flips = []
+    disc, st, det = _scripted_discoverer(
+        tmp_path, monkeypatch,
+        ["strata", "strata", "basalt", "basalt", "",
+         "basalt", "basalt", "basalt"],
+        lambda bid, old, new: flips.append((bid, old, new)))
+    try:
+        for _ in range(8):
+            await disc._discover(st)
+    finally:
+        await disc._client.aclose()
+        det.close()
+    assert flips == [("a", "strata", "basalt")]   # fired at poll 8, not 5
+
+
+async def test_discoverer_single_poll_flap_never_fires(tmp_path, monkeypatch):
+    flips = []
+    disc, st, det = _scripted_discoverer(
+        tmp_path, monkeypatch, ["strata", "basalt", "strata", "basalt"],
+        lambda bid, old, new: flips.append((bid, old, new)))
+    try:
+        for _ in range(4):
+            await disc._discover(st)
+    finally:
+        await disc._client.aclose()
+        det.close()
+    assert flips == []
+    assert disc.family_watch.confirmed("a") == "strata"
+
+
+async def test_discoverer_family_callback_exception_swallowed(tmp_path,
+                                                              monkeypatch):
+    """Discovery must never break: a raising callback is logged and the
+    poll (and the store update) survive."""
+    def boom(bid, old, new):
+        raise RuntimeError("callback down")
+    disc, st, det = _scripted_discoverer(
+        tmp_path, monkeypatch,
+        ["strata", "strata", "basalt", "basalt", "basalt"], boom)
+    try:
+        for _ in range(5):
+            await disc._discover(st)      # must not raise
+    finally:
+        await disc._client.aclose()
+        det.close()
+    assert disc.family_watch.confirmed("a") == "basalt"
+    assert det.get("a").get("family") == "basalt"
+
+
+def test_on_family_change_resets_stats_and_logs_event(tmp_path):
+    """Knob ON: exactly one event carrying old->new (frm/to slots) plus
+    the PRE-RESET learned values; learned stats gone afterwards; the
+    config object is only ever read, never written."""
+    from types import SimpleNamespace
+
+    from wp.events import EventLog
+    from wp.server import App
+    from wp.stats import Learner
+
+    l = Learner(str(tmp_path / "s.db"))
+    l.record_request("a", prompt_tokens=2000, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)
+    pre = l.snapshot()["a"]
+    ns = SimpleNamespace(
+        config=SimpleNamespace(
+            settings=SimpleNamespace(auto_reset_on_engine_change=True)),
+        learner=l, events=EventLog())
+    App._on_family_change(ns, "a", "strata", "basalt")
+
+    evs = ns.events.recent(10)
+    assert len(evs) == 1
+    ev = evs[0]
+    assert ev["kind"] == "stats"
+    assert ev["from"] == "strata" and ev["to"] == "basalt"
+    assert "strata" in ev["text"] and "basalt" in ev["text"]
+    assert str(pre["prefill_tps"]) in ev["text"]   # pre-reset value kept
+    assert l.snapshot().get("a", {}).get("n_samples", 0) == 0
+    l.close()
+
+
+def test_on_family_change_knob_off_keeps_stats_but_still_logs(tmp_path):
+    """'Don't touch my stats' is not 'don't tell me': the event fires in
+    both knob states; only the reset is gated."""
+    from types import SimpleNamespace
+
+    from wp.events import EventLog
+    from wp.server import App
+    from wp.stats import Learner
+
+    l = Learner(str(tmp_path / "s.db"))
+    l.record_request("a", prompt_tokens=2000, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)
+    ns = SimpleNamespace(
+        config=SimpleNamespace(
+            settings=SimpleNamespace(auto_reset_on_engine_change=False)),
+        learner=l, events=EventLog())
+    App._on_family_change(ns, "a", "strata", "basalt")
+
+    evs = ns.events.recent(10)
+    assert len(evs) == 1
+    assert "kept" in evs[0]["text"]
+    assert l.snapshot()["a"]["n_samples"] == 1      # stats untouched
+    l.close()
+
+
+def test_on_family_change_no_stats_yet(tmp_path):
+    from types import SimpleNamespace
+
+    from wp.events import EventLog
+    from wp.server import App
+    from wp.stats import Learner
+
+    l = Learner(str(tmp_path / "s.db"))
+    ns = SimpleNamespace(
+        config=SimpleNamespace(
+            settings=SimpleNamespace(auto_reset_on_engine_change=True)),
+        learner=l, events=EventLog())
+    App._on_family_change(ns, "a", "strata", "basalt")
+    assert "nothing learned" in ns.events.recent(1)[0]["text"]
+    l.close()

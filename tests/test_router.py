@@ -1343,3 +1343,62 @@ def test_lifetime_observation_gates_on_completed_jobs(tmp_path):
     assert observe(None) == []                         # no token, no verdict: out
     assert observe(None, first_token=time.time()) != []  # spoke, ran: counted
     assert observe("done") != []                       # completed: counted
+
+
+# ---------- fleet audit 2027-01-01: depth-aware prefill pricing ----------
+
+def test_learned_depth_rates_price_per_bucket(tmp_path):
+    """The router prices each prompt at the learned rate for ITS depth
+    (shrunk toward the global rate while bucket evidence is thin), not at
+    the blended global rate alone - a box that is fast at shallow prompts
+    and slow at deep ones (the fleet-audit signature: ~11.8K tok/s
+    shallow vs ~419-1691 deep) gets priced honestly at both.
+
+    Feed (deep evidence FIRST - see the note below): two deep samples
+    @1000 tok/s (20000 tok / 20.0s), then two shallow @10000 tok/s
+    (2000 tok / 0.2s) - the audit's signature direction: ~10x slower deep.
+    Trace: D1 first observation -> global 1000, bucket 8192-65535 = 1000
+    n=1; D2 share (20000/1000)/20.0 = 1.0 > 0.75 -> WORK, rate 1000,
+    global stays 1000, bucket n=2; S1 share (2000/1000)/0.2 = 10.0 ->
+    WORK, rate 10000, global 0.8*1000+0.2*10000 = 2800, bucket
+    1024-8191 = 10000 n=1; S2 share (2000/2800)/0.2 = 3.57 -> WORK,
+    rate 10000, global 0.8*2800+0.2*10000 = 4240, bucket n=2.
+    Reads: shallow w = 2/10 -> 0.2*10000+0.8*4240 = 5392; deep w = 2/10
+    -> 0.2*1000+0.8*4240 = 3592. br.prefill = work/rate (floor 0):
+    shallow 2000/5392 ~= 0.37s, deep 20000/3592 ~= 5.57s - each prompt
+    priced at the rate its own depth earned. Seed-only pricing (1000)
+    would say 2.0s and 20.0s for the same two jobs.
+
+    Note on order: fed AFTER a fast global rate, a 10x-slower deep
+    sample reads as floor evidence (share < 0.5 - the fixed cost eats
+    the time, which is honest) and never teaches the deep bucket. Deep
+    evidence first keeps every sample in the WORK band. A shallow-first
+    feed converges too, just through a milder spread."""
+    st = _loaded(mk_state("a", seed_prefill_tps=1000))
+    r = mk_router({"a": st}, tmp_path)
+    for _ in range(2):
+        r.learner.record_request("a", prompt_tokens=20000, output_tokens=32,
+                                 prefill_s=20.0, decode_s=0.32)  # 1000 tok/s
+    for _ in range(2):
+        r.learner.record_request("a", prompt_tokens=2000, output_tokens=32,
+                                 prefill_s=0.2, decode_s=0.32)   # 10000 tok/s
+    assert r.learner.get("a").prefill_tps == pytest.approx(4240.0)
+
+    job = mk_job("j", out=10)
+    job.input_tokens = 2000
+    br_shallow = r._backend_eta(st, job)
+    job.input_tokens = 20000
+    br_deep = r._backend_eta(st, job)
+
+    assert br_shallow.prefill == pytest.approx(2000 / 5392.0)   # ~0.371s
+    assert br_deep.prefill == pytest.approx(20000 / 3592.0)     # ~5.568s
+    # seed-only pricing would be 2.0s / 20.0s: learning moved both, and
+    # each moved to ITS depth's rate (per-token seconds differ by depth)
+    assert br_shallow.prefill < 2.0
+    assert br_deep.prefill < 20.0
+    assert br_shallow.prefill / 2000 < br_deep.prefill / 20000
+    # formula invariants hold under depth pricing: floor 0 reproduces the
+    # pure work term (the floor re-add and undiscounted-deadline rules are
+    # covered by the 0.6.5 tests above and are untouched here)
+    assert br_shallow.cache_discount == 0.0
+    assert br_shallow.total == pytest.approx(br_shallow.prefill + br_shallow.decode)

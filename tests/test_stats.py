@@ -11,8 +11,10 @@ import sqlite3
 
 import pytest
 
-from wp.stats import (CACHE_MAX_AGE_S, LEN_WINDOW_N, MIN_LENGTH_SAMPLE_TOKENS,
-                      MIN_PREFILL_REMAINDER, Learner, _parse_len_window)
+from wp.events import EventLog
+from wp.stats import (CACHE_MAX_AGE_S, DEPTH_SHRINK_K, LEN_WINDOW_N,
+                      MIN_LENGTH_SAMPLE_TOKENS, MIN_PREFILL_REMAINDER, Learner,
+                      _parse_len_window, depth_bucket)
 
 
 def test_first_sample_equals_observation(tmp_path):
@@ -1568,4 +1570,337 @@ def test_reset_clears_model_cold(tmp_path):
     assert l2.model_cold_s("b", "aaa") == 0.0
     l2.reset_all()
     assert l2.model_cold_s("c", "aaa") == 0.0
+    l2.close()
+
+
+# ---------- fleet audit 2027-01-01: depth-aware prefill pricing ----------
+
+def test_depth_bucket_boundaries():
+    """The bucket key is a pure function of the engine-scale token count -
+    same boundaries on the write side (samples) and the read side (pricing),
+    so the two can never drift apart. Boundaries are regime lines."""
+    assert depth_bucket(0) == "<1024"
+    assert depth_bucket(1023) == "<1024"
+    assert depth_bucket(1024) == "1024-8191"
+    assert depth_bucket(8191) == "1024-8191"
+    assert depth_bucket(8192) == "8192-65535"
+    assert depth_bucket(65535) == "8192-65535"
+    assert depth_bucket(65536) == ">=65536"
+
+
+def test_prefill_depth_read_fallbacks(tmp_path):
+    """0.0 = nothing learned: callers fall back to the seed/default chain
+    exactly as before. Unknown backend, unlearned backend, and an UNSEEN
+    bucket on a learned backend all degrade to the pre-depth behavior -
+    a depth never observed must not invent a correction."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    assert l.prefill_tps_for("nope", 5000) == 0.0        # unknown backend
+    l.get("x")                                            # row exists, nothing learned
+    assert l.prefill_tps_for("x", 5000) == 0.0            # prefill_tps <= 0
+    l.record_request("b", prompt_tokens=2000, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)        # global 2000, bucket 1024-8191
+    assert l.prefill_tps_for("b", 200000) == pytest.approx(2000.0)  # unseen >=65536 -> global
+    assert l.prefill_tps_for("b", 500) == pytest.approx(2000.0)     # unseen <1024 -> global
+    l.close()
+
+
+def test_prefill_depth_shrinkage_math(tmp_path):
+    """Thin bucket evidence shrinks toward the GLOBAL learned rate by
+    w = n/(n+K); thick evidence converges to the bucket's own rate.
+    Trace (alpha 0.2, no seeds):
+      S1 shallow 2000 tok/s (2000 tok / 1.0s): FIRST observation -> global
+         2000 face value; bucket 1024-8191 = 2000, n=1.
+      S2 deep 10000 tok/s (20000 / 2.0s): attribution share 5.0 > 0.75 ->
+         WORK, rate 10000 -> global 0.8*2000+0.2*10000 = 3600; bucket
+         8192-65535 = 10000 face value, n=1.
+      S3 deep again: global 0.8*3600+0.2*10000 = 4880; bucket stays 10000,
+         n=2.
+    Reads: shallow w = 1/9 -> (1/9)*2000 + (8/9)*4880 = 4560; deep w = 0.2
+         -> 0.2*10000 + 0.8*4880 = 5904. Both sit BETWEEN their bucket
+         rate and the global - and the deep read (n=2) is closer to its
+         bucket rate than the global estimate is."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=2000, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)          # 2000 tok/s
+    l.record_request("b", prompt_tokens=20000, output_tokens=32,
+                     prefill_s=2.0, decode_s=0.32)          # 10000 tok/s
+    l.record_request("b", prompt_tokens=20000, output_tokens=32,
+                     prefill_s=2.0, decode_s=0.32)          # 10000 tok/s again
+    assert l.get("b").prefill_tps == pytest.approx(4880.0)
+    assert l._prefill_depth[("b", "1024-8191")] == (pytest.approx(2000.0), 1)
+    assert l._prefill_depth[("b", "8192-65535")] == (pytest.approx(10000.0), 2)
+    w1 = 1.0 / (1.0 + DEPTH_SHRINK_K)
+    w2 = 2.0 / (2.0 + DEPTH_SHRINK_K)
+    read_shallow = l.prefill_tps_for("b", 2000)
+    read_deep = l.prefill_tps_for("b", 20000)
+    assert read_shallow == pytest.approx(w1 * 2000 + (1 - w1) * 4880)
+    assert read_deep == pytest.approx(w2 * 10000 + (1 - w2) * 4880)
+    assert read_shallow < read_deep                    # depths separate
+    assert abs(read_shallow - 2000) < abs(4880 - 2000)   # both reads lean
+    assert abs(read_deep - 10000) < abs(4880 - 10000)   # toward their bucket
+    l.close()
+
+
+def test_floor_evidence_feeds_no_bucket(tmp_path):
+    """A sample that teaches the FLOOR and nothing about the rate must not
+    teach any bucket rate either (the global rule, mirrored): its implied
+    rate is an artifact of the fixed overhead, not of the machine at that
+    depth. An unseen bucket stays unseen - the read side falls back to the
+    global rate, which is the honest estimate for a depth never taught."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=2000, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)          # global 2000
+    # work_s = 500/2000 = 0.25; share 0.25 < 0.5 -> FLOOR evidence:
+    # residual 1.0 - 0.25 = 0.75 <= 5.0 -> teach the floor, rate untouched.
+    l.record_request("b", prompt_tokens=500, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)
+    st = l.get("b")
+    assert st.prefill_tps == pytest.approx(2000.0)        # rate untouched
+    assert st.n_prefill_obs == 1                          # slot not consumed
+    assert st.prefill_floor_s == pytest.approx(0.75)      # floor learned
+    assert ("b", "<1024") not in l._prefill_depth         # no bucket from it
+    assert l.prefill_tps_for("b", 500) == pytest.approx(2000.0)  # unseen -> global
+    l.close()
+
+
+def test_cache_heavy_sample_keys_bucket_by_work(tmp_path):
+    """The bucket key is the rate's NUMERATOR - the uncached work the
+    engine actually processed - never the full prompt. A 70k prompt with a
+    68k cache hit ran at ~2k tokens of work: it teaches the 1024-8191
+    bucket, and the >=65536 bucket stays unseen (read side falls back to
+    the global rate)."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=70000, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32, cached_tokens=68000)
+    assert set(l._prefill_depth) == {("b", "1024-8191")}
+    assert l._prefill_depth[("b", "1024-8191")] == (pytest.approx(2000.0), 1)
+    assert l.prefill_tps_for("b", 70000) == pytest.approx(2000.0)  # unseen -> global
+    l.close()
+
+
+def test_censored_bound_feds_existing_bucket(tmp_path):
+    """A watchdog kill bounds prefill speed at THIS depth from above, and
+    the bucket follows the global censored rules: pull DOWN only (already
+    below the bound -> silent), gentle alpha step on the first kill, FULL
+    pull onto the bound at the escalation point. An UNSEEN bucket stays
+    unseen even at the escalation point - seeding depth evidence from one
+    kill would invent it; the read side falls back to the global rate,
+    which is where the global path's own escalation prices unlearned boxes.
+    Trace (ratio 1.0, bound = 40000/10.0 = 4000):
+      S1 20000/2.0s -> global 10000, bucket 8192-65535 = 10000, n=1.
+      K1 gentle: global 0.8*10000+0.2*4000 = 8800; bucket same, n=2.
+      K2 streak 2: global max(4000,1) = 4000; bucket same, n=3.
+      K3 bound 10000/1.0 = 10000 >= 4000 -> silent on both."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    l.record_request("b", prompt_tokens=20000, output_tokens=32,
+                     prefill_s=2.0, decode_s=0.32)          # global 10000
+    l.record_overrun("b", prompt_tokens=40000, window_s=10.0)   # streak 1
+    assert l.get("b").prefill_tps == pytest.approx(8800.0)
+    assert l._prefill_depth[("b", "8192-65535")] == (pytest.approx(8800.0), 2)
+    l.record_overrun("b", prompt_tokens=40000, window_s=10.0)   # streak 2: full pull
+    assert l.get("b").prefill_tps == pytest.approx(4000.0)
+    assert l._prefill_depth[("b", "8192-65535")] == (pytest.approx(4000.0), 3)
+    l.record_overrun("b", prompt_tokens=10000, window_s=1.0)    # bound 10000 >= 4000
+    assert l.get("b").prefill_tps == pytest.approx(4000.0)      # silent: global
+    assert l._prefill_depth[("b", "8192-65535")] == (pytest.approx(4000.0), 3)
+    # unseen bucket: a single kill leaves everything untouched (no seed at
+    # streak 1, no bucket invention); at the escalation point the GLOBAL
+    # path seeds (censored measurement beats the unused prior) but the
+    # bucket stays unseen and the read falls back to that global rate.
+    l.record_overrun("c", prompt_tokens=40000, window_s=10.0)
+    assert l.get("c").prefill_tps == 0.0
+    assert ("c", "8192-65535") not in l._prefill_depth
+    assert l.prefill_tps_for("c", 40000) == 0.0
+    l.record_overrun("c", prompt_tokens=40000, window_s=10.0)
+    assert l.get("c").prefill_tps == pytest.approx(4000.0)      # seeded bound
+    assert ("c", "8192-65535") not in l._prefill_depth          # still unseen
+    assert l.prefill_tps_for("c", 40000) == pytest.approx(4000.0)  # -> global
+    l.close()
+
+
+def test_mixed_depth_convergence(tmp_path):
+    """Acceptance: interleaved traffic at two depths separates them. Shallow
+    2000 tok/s (2000 tok / 1.0s) and deep 3000 tok/s (12000 / 4.0s), 20
+    rounds each. Both depths stay work-dominated against the evolving
+    global estimate (the 2-cycle it settles into keeps the work share
+    above 0.75 at both depths), so every sample teaches its own rate and
+    the floor stays 0. After 20 samples per bucket (w = 20/28) each read
+    sits within ~13% of its bucket's true rate while the blended global
+    (~2500) is ~44% away from both - the router prices the shallow prompt
+    at the shallow rate and the deep prompt at the deep rate."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    for _ in range(20):
+        l.record_request("b", prompt_tokens=2000, output_tokens=32,
+                         prefill_s=1.0, decode_s=0.32)     # 2000 tok/s
+        l.record_request("b", prompt_tokens=12000, output_tokens=32,
+                         prefill_s=4.0, decode_s=0.32)     # 3000 tok/s
+    st = l.get("b")
+    assert st.prefill_floor_s == 0.0                       # work band held throughout
+    assert l._prefill_depth[("b", "1024-8191")] == (pytest.approx(2000.0), 20)
+    assert l._prefill_depth[("b", "8192-65535")] == (pytest.approx(3000.0), 20)
+    assert 2400 < st.prefill_tps < 2600                    # global blends toward ~2500
+    w = 20.0 / (20.0 + DEPTH_SHRINK_K)
+    read_shallow = l.prefill_tps_for("b", 2000)
+    read_deep = l.prefill_tps_for("b", 12000)
+    assert read_shallow == pytest.approx(w * 2000 + (1 - w) * st.prefill_tps)
+    assert read_deep == pytest.approx(w * 3000 + (1 - w) * st.prefill_tps)
+    assert read_shallow < read_deep                        # depths separate
+    assert abs(read_shallow - 2000) < 200                  # both reads within
+    assert abs(read_deep - 3000) < 200                     # ~200 of their bucket
+    assert abs(st.prefill_tps - 2000) > abs(read_shallow - 2000)   # ...while the
+    assert abs(st.prefill_tps - 3000) > abs(read_deep - 3000)     # global is not
+    l.close()
+
+
+def test_prefill_depth_persistence_and_reset(tmp_path):
+    """Buckets survive close/reopen (they are real evidence) and die with
+    reset() - the manual stats door and the auto-reset path both forget
+    them, so a re-learn starts clean exactly as the model_cold precedent."""
+    p = str(tmp_path / "db.sqlite")
+    l = Learner(p)
+    l.record_request("b", prompt_tokens=2000, output_tokens=32,
+                     prefill_s=1.0, decode_s=0.32)
+    l.record_request("b", prompt_tokens=20000, output_tokens=32,
+                     prefill_s=2.0, decode_s=0.32)
+    l.close()
+    l2 = Learner(p)
+    assert l2._prefill_depth[("b", "1024-8191")] == (pytest.approx(2000.0), 1)
+    assert l2._prefill_depth[("b", "8192-65535")] == (pytest.approx(10000.0), 1)
+    w1 = 1.0 / (1.0 + DEPTH_SHRINK_K)
+    assert l2.prefill_tps_for("b", 2000) == pytest.approx(
+        w1 * 2000 + (1 - w1) * l2.get("b").prefill_tps)
+    assert l2.reset("b")
+    assert l2.prefill_tps_for("b", 2000) == 0.0            # row gone -> 0.0
+    assert not [k for k in l2._prefill_depth if k[0] == "b"]
+    l2.close()
+    l3 = Learner(p)   # and it really left the DB
+    assert not [k for k in l3._prefill_depth if k[0] == "b"]
+    l3.close()
+
+
+# ---------- seed-divergence warning (fleet audit 2027-01-01) ----------
+
+
+def test_seed_divergence_one_event_per_episode(tmp_path):
+    """End-to-end through record_request: a seed more than the threshold
+    away from the observed rate warns EXACTLY once, even though every
+    further observation lands in the same diverged regime (the latch).
+    The event names the backend and both values - nothing else."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    # seed 10 tok/s against a box measuring ~20000: the first EWMA step
+    # lands at 0.8*10 + 0.2*20000 = 4008 (400x) and warns immediately
+    for _ in range(4):
+        l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                         prefill_s=0.05, decode_s=0.32,
+                         seed_prefill_tps=10.0)
+    rows = ring.recent(10)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["kind"] == "stats"
+    assert row["backend"] == "b1"
+    assert "prefill rate" in row["text"]
+    assert "4008.0" in row["text"] and "seed 10.0" in row["text"]
+
+
+def test_seed_divergence_rearms_when_gap_closes(tmp_path):
+    """The latch re-arms only when the ratio drops back below the
+    threshold: an operator who re-seeds to match reality (an audit
+    case) silences the warning, and a NEW divergence afterwards warns
+    again - one episode, one event, never a stream."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=10.0)
+    assert len(ring) == 1                        # learned ~4008 vs seed 10
+    # re-seed to the learned magnitude: ratio ~1 -> silent re-arm, and the
+    # snapshot row stops carrying the divergence
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=4008.0)
+    assert len(ring) == 1
+    assert l.snapshot()["b1"]["seed_divergence"] == []
+    # wrong seed again -> a fresh episode, a fresh event
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=10.0)
+    assert len(ring) == 2
+
+
+def test_seed_divergence_cold_load_metric(tmp_path):
+    """The cold-load metric runs through the same latch, fed by
+    record_load (the prober path): seed 20 s vs measured 300 s loads."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    # first step: 0.8*20 + 0.2*300 = 76 s -> 3.8x, over the 3x threshold
+    l.record_load("b1", 300.0, seed_cold_load_s=20.0)
+    assert len(ring) == 1
+    assert "cold load" in ring.recent(1)[0]["text"]
+    # second load: 120.8 s -> 6.04x, still diverged: latched, silent
+    l.record_load("b1", 300.0, seed_cold_load_s=20.0)
+    assert len(ring) == 1
+    snap = l.snapshot()["b1"]["seed_divergence"]
+    assert len(snap) == 1
+    assert snap[0]["metric"] == "cold_load_s"
+    assert snap[0]["learned"] == pytest.approx(120.8)
+    assert snap[0]["seed"] == pytest.approx(20.0)
+    assert snap[0]["ratio"] == pytest.approx(6.04)
+
+
+def test_seed_divergence_knob_off_and_zero_guards(tmp_path):
+    """ratio 0 disables the whole check; a zero seed (never seeded) or a
+    zero learned value (nothing observed yet) has nothing to compare and
+    must stay silent - an unseeded backend learning from scratch is the
+    normal path, not a warning."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    l.seed_divergence_ratio = 0.0
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=10.0)
+    assert len(ring) == 0
+    assert l.snapshot()["b1"]["seed_divergence"] == []
+    # knob back on, but seed 0 = never seeded: learned 4008 alone is not
+    # a divergence
+    l.seed_divergence_ratio = 3.0
+    l.record_request("b2", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32)
+    assert len(ring) == 0
+    # learned 0 (prompt under the minimum sample size -> nothing taught)
+    # against a big seed: still silent
+    l.record_request("b3", prompt_tokens=64, output_tokens=10,
+                     prefill_s=0.1, decode_s=0.1, seed_prefill_tps=20000.0)
+    assert len(ring) == 0
+    assert l.snapshot()["b3"]["prefill_tps"] == 0.0
+
+
+def test_seed_divergence_bidirectional_and_reset_clears(tmp_path):
+    """The ratio is bidirectional - a learned rate FAR BELOW the seed
+    over-prices the box just as loudly - and both reset doors forget the
+    latch, so a post-reset divergence warns as a fresh episode. With no
+    events ring wired up the check stays silent instead of raising."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    l._check_divergence("b1", "prefill_tps", 100.0, 1000.0)   # 10x below
+    assert len(ring) == 1
+    l._check_divergence("b1", "prefill_tps", 400.0, 1000.0)   # 2.5x: re-arm
+    assert len(ring) == 1
+    l._check_divergence("b1", "prefill_tps", 100.0, 1000.0)   # fresh episode
+    assert len(ring) == 2
+    l.reset("b1")
+    l._check_divergence("b1", "prefill_tps", 100.0, 1000.0)   # latch forgotten
+    assert len(ring) == 3
+    # reset_all() forgets every latch the same way
+    l._check_divergence("b2", "cold_load_s", 500.0, 10.0)     # 50x
+    l._check_divergence("b3", "cold_load_s", 500.0, 10.0)
+    assert len(ring) == 5
+    l.reset_all()
+    l._check_divergence("b2", "cold_load_s", 500.0, 10.0)
+    l._check_divergence("b3", "cold_load_s", 500.0, 10.0)
+    assert len(ring) == 7
+    l.close()
+    l2 = Learner(str(tmp_path / "no-ring.sqlite"))            # events=None
+    l2._check_divergence("b", "prefill_tps", 100.0, 1000.0)   # silent, no raise
     l2.close()

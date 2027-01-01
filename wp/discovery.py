@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 
@@ -53,6 +54,8 @@ from .engines import fingerprint
 # endpoints the discoverer polls (paths appended to base / host root)
 MODELS_PATH = "/models"        # appended to base_url (…/v1) - OpenAI standard
 PROPS_PATH = "/props"          # host root - llama.cpp family only; 404 elsewhere
+
+log = logging.getLogger("waypoint.discovery")
 
 
 class Detected:
@@ -284,6 +287,66 @@ def parse_models(body: dict) -> dict:
     return facts
 
 
+FAMILY_FLIP_POLLS = 3
+
+
+class FamilyWatch:
+    """Confirmed engine-family per backend, with a flap guard (fleet audit
+    2027-01-01, item 3).
+
+    Pure state: the Discoverer feeds it one fingerprint per poll. It fires
+    only when the SAME new family is seen on FAMILY_FLIP_POLLS consecutive
+    polls. First detection establishes the family without firing (there is
+    no old family to report and nothing stale to reset); an empty
+    fingerprint clears the pending streak (a blip must never accumulate);
+    a differing family restarts the streak. `forget` drops a backend
+    entirely (purge sites), so a re-added id starts fresh.
+    """
+
+    def __init__(self) -> None:
+        # backend id -> [confirmed, pending, streak]
+        self._states: dict[str, list] = {}
+
+    def observe(self, backend_id: str, family: str) -> str | None:
+        """Feed one poll's fingerprint. Returns the previous confirmed
+        family when a flip is CONFIRMED, else None."""
+        st = self._states.setdefault(backend_id, ["", "", 0])
+        if not family:
+            st[1] = ""          # nothing reported: a blip clears pending
+            st[2] = 0
+            return None
+        confirmed, pending, streak = st
+        if not confirmed:
+            st[0] = family      # first detection: never a "change"
+            st[1] = ""
+            st[2] = 0
+            return None
+        if family == confirmed:
+            st[1] = ""
+            st[2] = 0
+            return None
+        if family == pending:
+            streak += 1
+        else:
+            pending, streak = family, 1
+        st[1], st[2] = pending, streak
+        if streak >= FAMILY_FLIP_POLLS:
+            st[0] = pending
+            st[1] = ""
+            st[2] = 0
+            return confirmed
+        return None
+
+    def confirmed(self, backend_id: str) -> str:
+        """The currently confirmed family ("" = none/unknown)."""
+        st = self._states.get(backend_id)
+        return st[0] if st else ""
+
+    def forget(self, backend_id: str) -> None:
+        """Drop a backend (purged/removed): a re-added id starts fresh."""
+        self._states.pop(backend_id, None)
+
+
 class Discoverer:
     """Slow, non-waking metadata poller.
 
@@ -296,11 +359,16 @@ class Discoverer:
     """
 
     def __init__(self, states: dict, detected: Detected, *,
-                 interval: float = 60.0, timeout: float = 2.0):
+                 interval: float = 60.0, timeout: float = 2.0,
+                 family_watch: FamilyWatch | None = None,
+                 on_family_change=None):
         self.states = states
         self.detected = detected
         self.interval = interval
         self.timeout = timeout
+        self.family_watch = family_watch if family_watch is not None \
+            else FamilyWatch()
+        self._on_family_change = on_family_change
         self.hits: dict[str, int] = {}     # backend id -> discovery requests made (tests)
         self._task: asyncio.Task | None = None
         self._client: httpx.AsyncClient | None = None
@@ -437,3 +505,14 @@ class Discoverer:
                 source = "fingerprint"
         if facts:
             self.detected.update(b.id, facts, source=source)
+        # family-change watch (fleet audit 2027-01-01): fed EVERY poll -
+        # an empty fingerprint clears the pending streak, so a blip can
+        # never accumulate toward a flip. The store update above already
+        # happened, so a raising callback cannot corrupt it; discovery
+        # must never break, hence the guard.
+        old = self.family_watch.observe(b.id, fam or "")
+        if old is not None and self._on_family_change is not None:
+            try:
+                self._on_family_change(b.id, old, fam)
+            except Exception as e:  # noqa: BLE001 - discovery must survive
+                log.warning("on_family_change failed for %s: %s", b.id, e)

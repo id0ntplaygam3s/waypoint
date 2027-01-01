@@ -351,7 +351,6 @@ class Router:
             pass
 
         # prefill + cache discount (stickiness)
-        prefill_tps = stats.prefill_tps or b.seed_prefill_tps or 1500.0
         # Token-ratio correction (storm fix 3): prefill_tps is learned in
         # ENGINE tokens (usage.prompt_tokens) while job.input_tokens is the
         # chars/4 estimate - on structured prompts (JSON tools/args) the
@@ -361,6 +360,16 @@ class Router:
         # (hand-edited row) into 0, and a 0 ratio would zero the window and
         # make every box look instant.
         ratio = stats.token_ratio if stats.token_ratio > 0 else 1.0
+        # Depth-aware prefill rate (fleet audit 2027-01-01): the bucket
+        # matching THIS prompt's engine-scale size carries its own learned
+        # rate, shrunk toward the global rate while bucket evidence is
+        # thin; unseen depths fall back to the global rate and unlearned
+        # boxes to the same seed/default chain as before. Keyed on the
+        # ratio-scaled estimate because that is the token count the work
+        # term below prices - a structured prompt must not land in a
+        # shallower bucket than the work it will actually run.
+        prefill_tps = (self.learner.prefill_tps_for(b.id, job.input_tokens * ratio)
+                       or b.seed_prefill_tps or 1500.0)
         # 0.6.5: prefill_tps is learned NET of the fixed per-request floor
         # (residual attribution in wp/stats.py), so the floor is re-added
         # here: br.prefill stays the FULL undiscounted prefill (the 0.4.3

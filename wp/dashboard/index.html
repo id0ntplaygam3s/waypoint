@@ -140,6 +140,9 @@
              background: color-mix(in srgb, var(--accent) 10%, transparent); }
   .tag { font-size: 12px; color: var(--faint); border: 1px solid var(--border);
          border-radius: var(--radius-sm); padding: 0 6px; margin-left: 7px; }
+  .tag.warn { color: var(--amber);
+              border-color: color-mix(in srgb, var(--amber) 55%, transparent);
+              background: color-mix(in srgb, var(--amber) 10%, transparent); }
 
   /* ---- backend cards (overview) ---------------------------------------- */
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
@@ -2423,6 +2426,15 @@ function renderLearned(keepScroll) {
     const seedD = seedTag(s.n_decode_obs === 0);
     const seedP = seedTag(s.n_prefill_obs === 0);
     const seedC = seedTag(s.n_cold_obs === 0);
+    // seed-divergence tags (fleet audit 2027-01-01): latched episodes
+    // only - the chip names the metric + how far off it is, the tip
+    // carries both values. Backend identity is the row itself.
+    const divTags = (s.seed_divergence || []).map(d => {
+      const label = d.metric === "prefill_tps" ? "prefill" : "cold load";
+      const tip = label + ": learned " + d.learned + " vs seed " + d.seed
+        + " (" + d.ratio + "x) - re-seed the backend or reset its stats";
+      return `<span class="tag warn" data-tip="${esc(tip)}">&#9888; ${esc(label)} ${esc(String(d.ratio))}x</span>`;
+    }).join("");
     // ETA's own output-length guess, shown only when it differs from the mean
     const etaNote = s.gen_len_median != null && s.out_tokens_mean
       && Math.abs(s.gen_len_median - s.out_tokens_mean) / s.out_tokens_mean > 0.1
@@ -2431,7 +2443,7 @@ function renderLearned(keepScroll) {
       ? `<span data-tip="engine hasn't reported cache state">—</span>`
       : Math.round((1 - s.cache_hit_rate) * 100) + "%";
     return `<tr>
-      <td class="mono"><b>${esc(b.id)}</b></td>
+      <td class="mono"><b>${esc(b.id)}</b>${divTags}</td>
       <td class="num mono">${esc(fmt1(s.decode_tps))}${seedD}</td>
       <td class="num mono">${esc(fmtNum(s.prefill_tps))}${seedP}</td>
       <td class="num mono">${s.cold_load_s ? esc(fmtS(s.cold_load_s)) : "—"}${seedC}</td>
