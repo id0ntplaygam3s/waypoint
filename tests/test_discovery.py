@@ -446,6 +446,118 @@ async def test_discoverer_family_callback_exception_swallowed(tmp_path,
     assert det.get("a").get("family") == "basalt"
 
 
+def _service_discoverer(tmp_path, monkeypatch, cb, fam="llamacpp"):
+    """Like _scripted_discoverer but with a CONSTANT fingerprint: the watch
+    identity must come from st.observed["service"] (real family_from_service;
+    the dead URL means props/models resolve to nothing). Returns
+    (disc, st, det)."""
+    import httpx
+    import wp.discovery as disc_mod
+    monkeypatch.setattr(disc_mod, "fingerprint",
+                        lambda props=None, models=None: fam)
+    st = mk_state("a", base_url="http://127.0.0.1:9/v1")
+    det = Detected(str(tmp_path / "d.db"))
+    disc = Discoverer({"a": st}, det, interval=60.0, on_family_change=cb)
+    disc._client = httpx.AsyncClient(timeout=0.5, trust_env=False)
+    return disc, st, det
+
+
+async def test_discoverer_service_flip_fires_under_constant_fingerprint(
+        tmp_path, monkeypatch):
+    """The audit's headline case: an in-place strata -> basalt swap serves
+    the SAME llama.cpp shapes, so the shape fingerprint never changes.
+    The watch resolves identity service-first (badge order minus the pin),
+    sees the flip and fires once - while the Detected store keeps the
+    pure fingerprint."""
+    flips = []
+    disc, st, det = _service_discoverer(
+        tmp_path, monkeypatch,
+        lambda bid, old, new: flips.append((bid, old, new)))
+    try:
+        st.observed["service"] = "strata"
+        await disc._discover(st)                    # establishes strata
+        st.observed["service"] = "basalt"
+        await disc._discover(st)                    # streak 1
+        await disc._discover(st)                    # streak 2
+        await disc._discover(st)                    # streak 3 -> fires
+    finally:
+        await disc._client.aclose()
+        det.close()
+    assert flips == [("a", "strata", "basalt")]
+    assert disc.family_watch.confirmed("a") == "basalt"
+    assert det.get("a").get("family") == "llamacpp"   # store = fingerprint
+
+
+async def test_discoverer_unknown_service_falls_back_to_fingerprint(
+        tmp_path, monkeypatch):
+    """An unrecognised service string is not guessed (the matcher is
+    exact): the watch identity falls back to the shape fingerprint."""
+    flips = []
+    disc, st, det = _service_discoverer(
+        tmp_path, monkeypatch,
+        lambda bid, old, new: flips.append((bid, old, new)))
+    try:
+        st.observed["service"] = "strata"
+        await disc._discover(st)                    # establishes strata
+        st.observed["service"] = "not-a-family"     # unknown -> fingerprint
+        await disc._discover(st)                    # sees llamacpp: streak 1
+        await disc._discover(st)                    # streak 2
+        await disc._discover(st)                    # streak 3 -> fires
+    finally:
+        await disc._client.aclose()
+        det.close()
+    assert flips == [("a", "strata", "llamacpp")]
+
+
+async def test_watch_identity_ignores_the_manual_pin(tmp_path, monkeypatch):
+    """The manual `engine` pin is display-only: it never feeds the watch
+    (editing a pin must not wipe learned stats) and never masks a
+    service flip."""
+    flips = []
+    disc, st, det = _service_discoverer(
+        tmp_path, monkeypatch,
+        lambda bid, old, new: flips.append((bid, old, new)))
+    st.backend.engine = "operator-pin"
+    try:
+        st.observed["service"] = "strata"
+        await disc._discover(st)                    # establishes strata
+        st.observed["service"] = "basalt"
+        await disc._discover(st)                    # streak 1
+        await disc._discover(st)                    # streak 2
+        await disc._discover(st)                    # streak 3 -> fires
+    finally:
+        await disc._client.aclose()
+        det.close()
+    assert flips == [("a", "strata", "basalt")]
+    assert disc.family_watch.confirmed("a") == "basalt"
+
+
+async def test_discoverer_service_blip_clears_streak(tmp_path, monkeypatch):
+    """A poll where nothing resolves (no service, no shapes - dead URL)
+    feeds "" and clears the streak, exactly like the fingerprint blip
+    path: the flip needs three CONSECUTIVE polls after the gap."""
+    flips = []
+    disc, st, det = _service_discoverer(
+        tmp_path, monkeypatch,
+        lambda bid, old, new: flips.append((bid, old, new)), fam="")
+    try:
+        st.observed["service"] = "strata"
+        await disc._discover(st)                    # establishes strata
+        st.observed["service"] = "basalt"
+        await disc._discover(st)                    # streak 1
+        await disc._discover(st)                    # streak 2
+        st.observed.pop("service")                  # blip: nothing resolves
+        await disc._discover(st)                    # clears pending
+        st.observed["service"] = "basalt"           # service returns
+        await disc._discover(st)                    # streak 1 again
+        await disc._discover(st)                    # streak 2
+        await disc._discover(st)                    # streak 3 -> fires
+    finally:
+        await disc._client.aclose()
+        det.close()
+    assert flips == [("a", "strata", "basalt")]   # fired at poll 7, not 5
+
+
 def test_on_family_change_resets_stats_and_logs_event(tmp_path):
     """Knob ON: exactly one event carrying old->new (frm/to slots) plus
     the PRE-RESET learned values; learned stats gone afterwards; the

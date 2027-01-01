@@ -185,8 +185,12 @@ measurement). And when discovery sees a backend's engine family change
 on three consecutive polls, the learned stats - which still describe the
 old engine - are reset automatically (`auto_reset_on_engine_change`, on
 by default; the event records the flip and the pre-reset values either
-way). Manual seed config is never touched, and family remains
-display-only for routing.
+way). The watch resolves family in badge order minus the manual pin: the
+engine's self-reported `/health` service string first, shape fingerprint
+as fallback - so an in-place swap between engines that share shapes
+(strata to basalt) is visible, not just a cross-family one. The pin is
+display-only: editing it never wipes learned stats. Manual seed config
+is never touched, and family remains display-only for routing.
 
 ## 7. Discovery and state
 
@@ -196,9 +200,12 @@ After `probe_fail_strikes` consecutive failures a backend goes offline; it
 returns when probes succeed again. A separate discovery poll
 (`discover_interval_s`) reads `/props` and `/v1/models` to fill auto fields
 (models, context window, vision, slots, idle-unload window) and to
-fingerprint the engine family for the badge - the same fingerprint feeds
-the family-change watch described under Learning (a flip on three
-consecutive polls resets that backend's learned stats, never the routing).
+fingerprint the engine family for the badge. The family-change watch
+described under Learning is fed from the same poll but resolves
+identity service-first (the `/health` service string outranks the shape
+fingerprint), so in-place swaps between same-shape engines are visible
+too (a flip on three consecutive polls resets that backend's learned
+stats, never the routing).
 Optional
 polling of the engine `/metrics` live block (`occupancy_interval_s`) makes
 traffic that bypasses the gateway visible to routing; the same poll feeds

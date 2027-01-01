@@ -49,7 +49,7 @@ import httpx
 
 from .backends import State
 from .config import AUTO_FIELDS
-from .engines import fingerprint
+from .engines import family_from_service, fingerprint
 
 # endpoints the discoverer polls (paths appended to base / host root)
 MODELS_PATH = "/models"        # appended to base_url (…/v1) - OpenAI standard
@@ -294,7 +294,9 @@ class FamilyWatch:
     """Confirmed engine-family per backend, with a flap guard (fleet audit
     2027-01-01, item 3).
 
-    Pure state: the Discoverer feeds it one fingerprint per poll. It fires
+    Pure state: the Discoverer feeds it one resolved family identity per
+    poll (badge order minus the manual pin: the /health service string
+    first, shape fingerprint as fallback - see _discover). It fires
     only when the SAME new family is seen on FAMILY_FLIP_POLLS consecutive
     polls. First detection establishes the family without firing (there is
     no old family to report and nothing stale to reset); an empty
@@ -506,13 +508,27 @@ class Discoverer:
         if facts:
             self.detected.update(b.id, facts, source=source)
         # family-change watch (fleet audit 2027-01-01): fed EVERY poll -
-        # an empty fingerprint clears the pending streak, so a blip can
+        # an empty identity clears the pending streak, so a blip can
         # never accumulate toward a flip. The store update above already
         # happened, so a raising callback cannot corrupt it; discovery
         # must never break, hence the guard.
-        old = self.family_watch.observe(b.id, fam or "")
+        #
+        # Watch identity resolves in badge order MINUS the manual pin
+        # (audit follow-up): the engine's self-reported /health service
+        # string outranks the shape fingerprint, so the headline in-place
+        # swap (strata -> basalt, both serving the same llama.cpp shapes
+        # and so the same fingerprint) is visible here and the stale
+        # prices reset. The pin stays display-only - editing it must
+        # never wipe learned stats - and the store above keeps the pure
+        # shape fingerprint (the dashboard badge already prefers the
+        # service). Known blind spot: _note_health never clears a
+        # previously-set service, so an engine that reports none keeps
+        # the stale value and the watch stays blind to that swap.
+        svc = (st.observed or {}).get("service", "")
+        watch_fam = family_from_service(svc) or fam
+        old = self.family_watch.observe(b.id, watch_fam)
         if old is not None and self._on_family_change is not None:
             try:
-                self._on_family_change(b.id, old, fam)
+                self._on_family_change(b.id, old, watch_fam)
             except Exception as e:  # noqa: BLE001 - discovery must survive
                 log.warning("on_family_change failed for %s: %s", b.id, e)
