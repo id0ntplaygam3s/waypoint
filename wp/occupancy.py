@@ -11,7 +11,7 @@ export a rich JSON live block (the verified Strata and Basalt shapes;
 field lists consolidated in wp/engines.py) answer GET /metrics with the
 occupancy truth:
 
-    {"live": {"state": "generating"|"idle"|"unloaded", "queued": 0, ...},
+    {"live": {"state": "generating"|"idle"|"asleep"|"unloaded", "queued": 0, ...},
      "requests": [last ~12 COMPLETED jobs, newest first, each with
                   "duration_s", ...], ...}
 
@@ -60,12 +60,22 @@ log = logging.getLogger("waypoint.occupancy")
 
 _POLL_TIMEOUT_S = 2.0
 
-# The engine states that mean "nothing running". Anything else the engine
-# reports (verified live: "generating"; the test fake also uses "loading")
-# means the box is doing work, and unknown vocabulary stays busy: a stuck
-# exotic reading expires on its own via the freshness window rather than
-# being guessed at.
-IDLE_STATES = frozenset({"idle", "unloaded"})
+# The engine states that mean "nothing running". "asleep" is Basalt's
+# parked state (idle-sleep): VRAM freed, weights stay RAM-resident, the
+# engine wakes itself on the next request - a parked engine is not doing
+# work and its own slots block agrees (active=0, queued=0), verified live
+# on a parked box. "loading" must stay busy: waking IS work. Anything else
+# the engine reports (verified live: "generating"; the test fake also uses
+# "loading") means the box is doing work, and unknown vocabulary stays
+# busy: a stuck exotic reading expires on its own via the freshness window
+# rather than being guessed at.
+IDLE_STATES = frozenset({"idle", "unloaded", "asleep"})
+
+# The engine states that mean "parked but loaded": VRAM free, weights
+# RAM-resident, wakes on request. Display-only (the chip); routing treats
+# them exactly like idle. Strata never says "asleep" - its unloaded state
+# arrives via /health loaded=false instead.
+PARKED_STATES = frozenset({"asleep"})
 
 # A reading older than this many poll intervals is missed-cycle territory
 # (engine down, key rotated, network flap): ignore it rather than route on
@@ -236,6 +246,19 @@ def live_now(st: BackendState, interval_s: float) -> dict | None:
     if not _fresh(st, interval_s):
         return None
     return st.occ_live
+
+
+def parked_now(st: BackendState, interval_s: float) -> bool:
+    """True when the engine's last report says it is PARKED: loaded, VRAM
+    free, weights RAM-resident, wakes on the next request (Basalt's
+    "asleep" under idle-sleep). Display-only composition - the prober
+    state genuinely does not change (the model IS loaded); the card just
+    stops claiming "Ready" when the engine says otherwise. Same freshness
+    gate as busy_now(): polling off, never polled or stale reading all
+    read False, so the chip degrades to today's Ready."""
+    if not _fresh(st, interval_s):
+        return False
+    return st.occ_state in PARKED_STATES
 
 
 class OccupancyMonitor:

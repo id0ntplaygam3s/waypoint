@@ -1904,3 +1904,86 @@ def test_seed_divergence_bidirectional_and_reset_clears(tmp_path):
     l2 = Learner(str(tmp_path / "no-ring.sqlite"))            # events=None
     l2._check_divergence("b", "prefill_tps", 100.0, 1000.0)   # silent, no raise
     l2.close()
+
+
+def test_reseed_corrected_seed_clears_latch_without_observations(tmp_path):
+    """The motivating bug: the latch is edge-triggered on observations, but
+    seed edits land on observation-free paths (admin PATCH, bench write, hot
+    config reload) - and a DISABLED backend never generates an observation
+    at all. An operator correcting the stale seed must pop the latch right
+    there, without waiting for traffic the box may never get."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=10.0)
+    assert len(ring) == 1                          # learned ~4008 vs seed 10
+    assert l.snapshot()["b1"]["seed_divergence"]   # latched
+    # the operator corrects the seed to the learned magnitude - and no
+    # request ever arrives: reseed() alone must clear the latch
+    l.reseed("b1", 4008.0, 0.0)
+    assert len(ring) == 1                          # no new event
+    assert l.snapshot()["b1"]["seed_divergence"] == []
+
+
+def test_reseed_still_diverged_updates_detail_without_rewarning(tmp_path):
+    """Re-seeding to ANOTHER diverged value keeps one episode: the latch
+    detail updates for the dashboard, but the warning does not fire twice
+    while the operator works the problem."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=10.0)
+    assert len(ring) == 1
+    # 4008 vs seed 100 = 40.08x: still diverged, still one episode
+    l.reseed("b1", 100.0, 0.0)
+    assert len(ring) == 1                          # no second warning
+    snap = l.snapshot()["b1"]["seed_divergence"]
+    assert len(snap) == 1
+    assert snap[0]["metric"] == "prefill_tps"
+    assert snap[0]["seed"] == pytest.approx(100.0)
+    assert snap[0]["ratio"] == pytest.approx(40.08)
+
+
+def test_reseed_zero_and_nonfinite_seeds_rearm(tmp_path):
+    """A seed removed (0.0 = never seeded) or corrupt (non-finite) has
+    nothing to compare against: the latch re-arms exactly like the
+    observation path, and a NEW divergence afterwards warns as a fresh
+    episode."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=10.0)
+    assert len(ring) == 1
+    # seed removed: nothing to compare -> silent re-arm
+    l.reseed("b1", 0.0, 0.0)
+    assert l.snapshot()["b1"]["seed_divergence"] == []
+    assert len(ring) == 1
+    # wrong seed again -> fresh episode, fresh event
+    l.reseed("b1", 10.0, 0.0)
+    assert len(ring) == 2
+    assert len(l.snapshot()["b1"]["seed_divergence"]) == 1
+    # non-finite seed (corrupt persisted state) re-arms the same way
+    l.reseed("b1", float("inf"), 0.0)
+    assert l.snapshot()["b1"]["seed_divergence"] == []
+    assert len(ring) == 2
+    l.close()
+
+
+def test_reseed_unknown_backend_is_noop(tmp_path):
+    """An unknown backend has no learned state - and a latch cannot exist
+    without state (latches are born from observations). reseed() must not
+    raise and must not create cache state for it (get() would setdefault)."""
+    l = Learner(str(tmp_path / "db.sqlite"))
+    ring = EventLog()
+    l.events = ring
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=10.0)
+    before = set(l._cache)
+    l.reseed("nope", 100.0, 10.0)
+    assert set(l._cache) == before
+    assert "nope" not in l._cache
+    assert len(ring) == 1                          # only the b1 episode
+    l.close()

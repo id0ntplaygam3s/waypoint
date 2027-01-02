@@ -991,6 +991,32 @@ class Learner:
             f"seed {seed:.1f} {unit} ({ratio:.1f}x)",
             backend=backend_id)
 
+    def reseed(self, backend_id: str, seed_prefill_tps: float,
+               seed_cold_load_s: float) -> None:
+        """Re-evaluate the divergence latches against new seed values.
+
+        The latch is edge-triggered on observations (record_request /
+        record_load), but seeds also change on paths that generate no
+        observations at all - an admin PATCH, a bench seed write, a hot
+        config reload - and a DISABLED backend never generates any, so a
+        latch fired against a stale seed would otherwise persist on the
+        dashboard forever after the operator corrected it (fleet audit
+        follow-up: a stale cold-load tag survived a manual seed fix on a
+        disabled box for exactly this reason). Re-runs the check against
+        the current learned estimates: a corrected seed under the
+        threshold pops the latch (re-arms), a still-diverged seed updates
+        the detail without re-warning, and a zero or non-finite seed
+        re-arms exactly like the observation path. An unknown backend is
+        a no-op: no learned state means nothing can diverge, and a latch
+        cannot exist without state (latches are born from observations)."""
+        st = self._cache.get(backend_id)
+        if st is None:
+            return
+        self._check_divergence(backend_id, "prefill_tps",
+                               st.prefill_tps, seed_prefill_tps)
+        self._check_divergence(backend_id, "cold_load_s",
+                               st.cold_load_s, seed_cold_load_s)
+
     def record_load(self, backend_id: str, load_s: float,
                     seed_cold_load_s: float = 0.0, model: str = "") -> None:
         st = self.get(backend_id)

@@ -3,6 +3,83 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow semver.
 
+## 0.8.17 — 2027-01-01
+
+- **Fixed: stale seed-divergence latches survive a seed correction.** The
+  divergence latch is edge-triggered on observations, but seeds also
+  change on paths that generate none - an admin PATCH, a benchmark seed
+  write, a hot config reload - and a disabled backend never generates
+  any. A latch fired against a stale seed therefore persisted on the
+  dashboard forever after the operator corrected it. `Learner.reseed()`
+  now re-evaluates the latches against the new seeds on every seed-write
+  door: a corrected seed under the current learned estimates clears the
+  tag and event immediately, no new traffic required.
+- **Added: opt-in cold-load measurement to the seed benchmark.** The
+  benchmark dialog carries a "measure cold load" tickbox; with it ticked,
+  a cold phase runs after prefill: the backend is forced cold through
+  its engine's own control route and one minimal request is timed to its
+  first token - the price a real request pays when it arrives cold - and
+  written to `seed_cold_load_s`. The endpoint knowledge lives in
+  per-family `ColdControl` descriptors, never in user config: Basalt
+  `/sleep` + `/wake` (body must name the model; named sleep keeps the
+  weights RAM-resident - the cold price real traffic actually meets),
+  Strata `/unload` + `/load` (a full engine reload, the true cold price).
+  Families without a verified route skip the phase with a reason; the
+  tickbox renders disabled with that reason as its tooltip. Restore is
+  best-effort - a failed wake is logged, never errors the run - and the
+  cold probe gets its own generous timeout (240 s) since a cold engine is
+  the one thing allowed to be slow. POST body: `{"cold": true}`.
+- **Added: parked-engine display ("Asleep").** Basalt's idle-sleep state
+  ("asleep": loaded, VRAM free, wakes on the next request) now reads as
+  idle for the busy count - no phantom progress strip - and the backend
+  card shows an amber "Asleep" chip with a parked reason line instead of
+  "Ready". Display-only composition with the same freshness gate as the
+  busy count: polling off, never polled, or a stale reading all read
+  Ready. Chip precedence: Disabled > offline > Held > Asleep > probe
+  state.
+- **Changed: benchmark worst-case deadline.** The dashboard's bench poll
+  deadline grew to cover the cold phase (settle cap + warm phases + the
+  240 s cold probe).
+
+## 0.8.16 — 2027-01-01
+
+- **Added: depth-bucket prefill pricing.** The router prices each prompt
+  at the learned rate for ITS prompt-depth bucket instead of one blended
+  global rate, shrinking toward the global rate while bucket evidence is
+  thin. A box that is ~10x slower on deep prompts - the fleet-audit
+  signature - is now priced honestly at both depths, so deep-prompt TTFT
+  windows stop being under-estimated by the shallow-prompt average. The
+  deadline shape is unchanged (OVERRUN_GRACE_S 3.0 / TTFT_SLACK_FRACTION
+  0.30); `record_overrun` keeps its censored-bound semantics, and the
+  bound now also caps the bucket at that depth.
+- **Added: seed-divergence warning.** A learned metric (prefill rate,
+  cold load) drifting more than `seed_divergence_ratio` (default 3.0) x
+  from its config seed in either direction warns exactly once per
+  episode - one `stats` event plus a tag in the Learned-stats table -
+  and re-arms when the gap closes. Non-positive seeds and learned values
+  skip and re-arm; the latch never re-warns inside one regime. 0 = off;
+  hot-reloadable.
+- **Added: learned stats auto-reset on engine change.** The
+  family-change watch resolves identity in badge order minus the manual
+  pin - the engine's self-reported `/health` service string first, the
+  shape fingerprint as fallback - so an in-place strata -> basalt swap
+  (identical llama.cpp shapes, invisible to a fingerprint-only watch)
+  fires the flip. After three consecutive new-family polls the learned
+  rates, depth buckets and divergence latches reset - they still
+  describe the old engine - and a `stats` event records the flip with
+  the pre-reset values. `auto_reset_on_engine_change` (default True)
+  gates only the reset; the event fires in both knob states. Manual
+  seeds are never touched. Hot-reloadable.
+- **Fixed: corrupt-state hardening on the new pricing doors.** An
+  adversarial pass before promotion found hand-edited or corrupted
+  persisted rates pricing straight through the router: a negative rate
+  inverted the deadline math, NULL/0 priced a healthy depth near zero,
+  and inf - which SQLite stores verbatim - priced it infinitely fast.
+  The depth-bucket loader drops non-finite/non-positive rows (the next
+  honest sample replaces them), global and bucket reads gate at the use
+  site with 0.0 falling back to the seed/default chain, and the
+  divergence latch skips + re-arms on a non-finite learned value.
+
 ## 0.8.15 — 2026-12-31
 
 - **Added: shadow strategies now compare.** `shadow_strategies` was

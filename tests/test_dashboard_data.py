@@ -509,6 +509,30 @@ def test_backend_dict_family_pin_wins_over_fingerprint():
     assert d4["family"] == ""
 
 
+def test_backend_dict_asleep_flag():
+    """0.8.17: the parked flag rides the feed door, age-gated like the
+    rest of the occupancy picture: a fresh "asleep" reading with polling
+    on = True; stale, polling off or any other state = False (the chip
+    degrades to today's Ready)."""
+    from wp.config import Backend
+    from wp.server import _backend_dict
+    b = Backend(id="a", name="A", base_url="http://192.0.2.10/v1")
+    st = mk_state("a")
+    st.occ_state = "asleep"
+    st.occ_seen = time.time()
+    assert _backend_dict(b, public=False, st=st,
+                         occ_interval=2.0)["asleep_now"] is True
+    st.occ_seen = time.time() - 30.0            # stale
+    assert _backend_dict(b, public=False, st=st,
+                         occ_interval=2.0)["asleep_now"] is False
+    st.occ_seen = time.time()
+    assert _backend_dict(b, public=False, st=st,
+                         occ_interval=0.0)["asleep_now"] is False   # off
+    st.occ_state = "idle"
+    assert _backend_dict(b, public=False, st=st,
+                         occ_interval=2.0)["asleep_now"] is False
+
+
 def test_backend_dict_family_service_beats_stored_fingerprint():
     """0.7.1: the engine's self-reported /health service (captured by the
     prober into st.observed) outranks the stored shape fingerprint -

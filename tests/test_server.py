@@ -616,6 +616,38 @@ async def test_admin_open_mode_allows_anonymous_edits(fake_launcher,
         assert r.status_code == 200
 
 
+async def test_admin_seed_edit_reseeds_divergence_latch(fake_launcher,
+                                                        waypoint_launcher,
+                                                        tmp_path):
+    """0.8.17: a seed edit through the admin door re-evaluates the
+    divergence latch (Learner.reseed) - the latch is edge-triggered on
+    observations, but a disabled backend never generates one, so the
+    stale-seed tag must not survive the operator's correction."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)])
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                            str(tmp_path / "config.json"))
+    # latch the dashboard tag: learned ~4008 tok/s against seed 10
+    appobj.learner.record_request("a", prompt_tokens=1000, output_tokens=100,
+                                  prefill_s=0.05, decode_s=0.32,
+                                  seed_prefill_tps=10.0)
+    assert appobj.learner.snapshot()["a"]["seed_divergence"]
+    # the operator corrects the seed through the admin door (open mode:
+    # no session or CSRF needed) - no request ever reaches the backend
+    async with _client(base) as c:
+        r = await c.patch("/admin/api/backends/a",
+                          json={"seed_prefill_tps": 4000.0})
+    assert r.status_code == 200
+    assert appobj.learner.snapshot()["a"]["seed_divergence"] == []
+    # and the correction landed in the live config + on disk
+    assert appobj.config.backend("a").seed_prefill_tps == 4000.0
+    on_disk = json.loads(
+        open(str(tmp_path / "config.json"), encoding="utf-8").read())
+    rec = next(x for x in on_disk["backends"] if x["id"] == "a")
+    assert rec["seed_prefill_tps"] == 4000.0
+
+
+
 async def test_admin_mutations_are_same_origin_and_json_only(
         fake_launcher, waypoint_launcher, tmp_path):
     """Cross-site gate on /admin POST/PATCH/DELETE (0.6.21): an Origin
