@@ -37,6 +37,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   busy count: polling off, never polled, or a stale reading all read
   Ready. Chip precedence: Disabled > offline > Held > Asleep > probe
   state.
+- **Improved: the Alternatives card's chosen row now carries its predicted
+  total** ("s1 (chosen) · 4.1s · queued 4.1s for a slot, …") next to the win
+  reason, matching the per-backend totals the other rows already show.
 - **Changed: benchmark worst-case deadline.** The dashboard's bench poll
   deadline grew to cover the cold phase (settle cap + warm phases + the
   240 s cold probe).

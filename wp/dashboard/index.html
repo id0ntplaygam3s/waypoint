@@ -1886,7 +1886,9 @@ function renderDecisionDetail(boxId) {
   const altHtml = alts.length ? alts
     .sort((a, b) => (a[0] === d.backend ? -1 : b[0] === d.backend ? 1 : a[1] - b[1]))
     .map(([bid, eta]) => bid === d.backend
-      ? `<div class="altrow"><b class="mono">${esc(bid)}</b> (chosen) · ${esc(d.reason || "")}</div>`
+      ? `<div class="altrow"><b class="mono">${esc(bid)}</b> (chosen)` +
+        (d.eta_s != null ? ` · ${esc(fmtS(d.eta_s))}` : "") +
+        (d.reason ? ` · ${esc(d.reason)}` : "") + `</div>`
       : `<div class="altrow"><span class="mono">${esc(bid)}</span> · ${esc(fmtS(eta))}</div>`).join("")
     : '<div class="dline">no alternatives recorded for this decision</div>';
 
