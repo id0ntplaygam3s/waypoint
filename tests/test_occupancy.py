@@ -14,7 +14,7 @@ from conftest import mk_job, mk_state
 from wp.backends import InFlightHandle, State
 from wp.config import Backend, Config, Settings
 from wp.occupancy import (OccupancyMonitor, busy_now, live_now,
-                          metrics_url, parse_live)
+                          metrics_url, parse_live, parked_now)
 from wp.router import Router
 from wp.stats import Learner
 
@@ -49,6 +49,24 @@ def test_parse_live_unknown_state_counts_busy():
     assert parse_live({"live": {"state": "draining", "queued": 0}}).busy == 1
     # no state at all but a queue: the queue alone is proof of work
     assert parse_live({"live": {"queued": 2}}).busy == 2
+
+
+def test_parse_live_asleep_is_idle_not_busy():
+    """Basalt's parked state (idle-sleep): the engine says "asleep" and
+    its own slots block agrees (active=0, queued=0) - verified live on a
+    parked box 2027-01-01. A parked engine is not doing work: busy 0, no
+    progress strip (the tile keeps its sparkline), and the router may
+    dispatch to it (it wakes itself on the next request). "loading" must
+    stay busy - waking IS work."""
+    r = parse_live({"live": {"state": "asleep", "queued": 0,
+                             "slots": {"total": 1, "active": 0,
+                                       "queue_depth": 0},
+                             "kv": {"used_tokens": 0,
+                                    "capacity_tokens": 131072}}})
+    assert r.busy == 0
+    assert r.state == "asleep"
+    assert r.progress is None
+    assert parse_live({"live": {"state": "loading", "queued": 0}}).busy == 1
 
 
 def test_parse_live_slots_block_fallback():
@@ -240,6 +258,27 @@ def test_live_now_gates_on_age():
     assert live_now(st, 2.0) is None
 
 
+def test_parked_now_gates_on_age():
+    """The parked flag (the chip's Asleep vocabulary) rides the SAME
+    freshness gate as busy_now(): polling off, never polled or a stale
+    reading all read False - the chip degrades to today's Ready."""
+    st = mk_state("a")
+    st.occ_state = "asleep"
+    st.occ_seen = time.time()
+    assert parked_now(st, 2.0) is True            # fresh
+    st.occ_seen = time.time() - 7.0               # past 3 intervals: stale
+    assert parked_now(st, 2.0) is False
+    assert parked_now(st, 0.0) is False           # polling off
+    st.occ_state = "idle"
+    st.occ_seen = time.time()
+    assert parked_now(st, 2.0) is False           # idle is not parked
+    st.occ_state = "loading"
+    assert parked_now(st, 2.0) is False           # waking is work
+    never = mk_state("b")
+    never.occ_state = "asleep"
+    assert parked_now(never, 2.0) is False        # occ_seen is None
+
+
 # ---------- the poller ----------
 
 class _StubClient:
@@ -297,6 +336,24 @@ async def test_reading_lands_on_state():
     # the current-job fields publish too: busy via processing + queue, no
     # job detail in this shape, so only the queue count rides
     assert st.occ_live == {"queued": 1}
+
+
+async def test_parked_reading_publishes_idle():
+    """A parked engine (Basalt "asleep") publishes busy 0 and no strip,
+    and the parked flag lights up: the box stays dispatchable while the
+    card honestly says Asleep."""
+    mon = OccupancyMonitor({}, interval=5.0)
+    st = mk_state("a")
+    await _poll_with(mon, st,
+                     (200, {"live": {"state": "asleep", "queued": 0,
+                                     "slots": {"total": 1, "active": 0,
+                                               "queue_depth": 0},
+                                     "kv": {"used_tokens": 0,
+                                            "capacity_tokens": 131072}}}))
+    assert st.occ_busy == 0
+    assert st.occ_state == "asleep"
+    assert st.occ_live is None
+    assert parked_now(st, 5.0) is True
 
 
 async def test_unreadable_polls_keep_the_last_reading():
@@ -458,6 +515,22 @@ def test_best_free_slot_skips_occupancy_full_boxes(tmp_path):
     assert br is not None and br.backend_id == "free"
 
 
+def test_parked_engine_reads_free_to_the_router(tmp_path):
+    """The latent starvation bug, unit scale: a parked Basalt (idle-sleep)
+    must not look FULL. The engine's own slots block agrees (active=0,
+    queued=0) and it wakes itself on the next request - so the router
+    dispatches to it instead of starving the only parked box."""
+    st = _loaded(slots=1)
+    st.occ_busy = 0
+    st.occ_state = "asleep"
+    st.occ_seen = time.time()
+    r = _mk_router({"s1": st}, tmp_path, occupancy_interval_s=2.0)
+    assert not r._full(st)
+    br = r._backend_eta(st, mk_job("r1"))
+    assert br.queue_wait == 0.0
+    assert br.reason == "ready now"
+
+
 def test_config_loads_the_setting(tmp_path):
     """The door: a hand-edited config.json key lands as a float; absent
     keeps the off default."""
@@ -551,6 +624,38 @@ async def test_e2e_direct_traffic_is_visible_and_holds_the_box(
         st = await _wait_status(c, "s1", lambda e: e["occ_busy"] == 0)
         assert st["occ_state"] in ("idle", "unloaded")
         assert st["occ_live"] is None        # drained: no work to show
+
+
+async def test_e2e_parked_engine_stays_dispatchable_and_flags_asleep(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """0.8.17 end to end: the engine reports live.state="asleep" (Basalt's
+    parked word) while /health still says loaded. The status feed carries
+    asleep_now (the chip says Asleep), the box reads busy 0 (no strip -
+    the tile keeps its sparkline) AND a gateway request still dispatches
+    to it: a parked engine wakes on request, it is not full. Clearing the
+    lever returns the flag to False on the next poll."""
+    eng = fake_launcher(decode_tps=64)
+    cfg = _make_cfg(eng)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"),
+                                     str(tmp_path / "config.json"))
+    hdrs = {"Authorization": f"Bearer {API_KEY}"}
+    async with _client(base) as c, _client(eng.base_url) as direct:
+        await direct.post("/_lever", json={"state_override": "asleep"})
+        st = await _wait_status(c, "s1", lambda e: e.get("asleep_now") is True)
+        assert st["occ_busy"] == 0
+        assert st["occ_state"] == "asleep"
+        assert st["occ_live"] is None        # no strip: sparkline stays
+        # the public view carries the flag too
+        view = (await c.get("/_view")).json()
+        assert view["backend_list"][0]["asleep_now"] is True
+        # and the box is dispatchable: parked is not full
+        r = await c.post("/v1/chat/completions", json=_chat(), headers=hdrs)
+        assert r.status_code == 200
+        assert r.headers["x-waypoint-backend"] == "s1"
+        # wake: the lever clears, the flag drops on the next poll
+        await direct.post("/_lever", json={"state_override": None})
+        st = await _wait_status(c, "s1", lambda e: e.get("asleep_now") is False)
+        assert st["occ_state"] in ("idle", "generating")
 
 
 async def test_e2e_feature_off_keeps_the_slot_blind_picture(

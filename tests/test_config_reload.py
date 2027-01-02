@@ -130,6 +130,34 @@ async def test_backend_edit_swaps_config_keeps_runtime(
     assert st.backend.slots == 2
 
 
+async def test_hot_reload_seed_edit_reseeds_divergence_latch(
+        fake_launcher, waypoint_launcher, tmp_path):
+    """0.8.17: a seed edit through the hot config-reload door re-evaluates
+    the divergence latch (Learner.reseed) - same observation-free path as
+    the admin PATCH door, reached by editing config.json on disk."""
+    a = fake_launcher()
+    cfg = make_config([H("a", a, 100)], config_watch_s=0.1)
+    path = str(tmp_path / "config.json")
+    write_cfg(path, cfg)
+    base, appobj = waypoint_launcher(cfg, str(tmp_path / "db.sqlite"), path)
+
+    # latch the dashboard tag: learned ~4008 tok/s against seed 10
+    appobj.learner.record_request("a", prompt_tokens=1000, output_tokens=100,
+                                  prefill_s=0.05, decode_s=0.32,
+                                  seed_prefill_tps=10.0)
+    assert appobj.learner.snapshot()["a"]["seed_divergence"]
+
+    def edit(d):
+        for b in d["backends"]:
+            if b["id"] == "a":
+                b["seed_prefill_tps"] = 4000.0
+    mutate_cfg_file(path, edit)
+    # the watcher applies the edit AND pops the latch in the same pass
+    assert await _wait_until(
+        lambda: appobj.learner.snapshot()["a"]["seed_divergence"] == [], 2.0)
+    assert appobj.config.backend("a").seed_prefill_tps == 4000.0
+
+
 # ---------- watcher: bad files ----------
 
 async def test_malformed_file_warns_once_and_keeps_running(

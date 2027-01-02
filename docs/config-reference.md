@@ -38,7 +38,7 @@ few overrides.
 | `queue_ceiling_s` | float | `0.0` | Hard cap on the deadline; `0` = derive freely |
 | `queue_stall_limit_s` | float | `0.0` | Shed waiters after this much fleet silence; `0` = derive (2x p90, min 90 s) |
 | `wake_faster_after` | int | `0` | Background wake: load a much faster backend behind the scenes (one-token request) after this many burst requests skipped it only because it was cold; `0` = off |
-| `seed_divergence_ratio` | float | `3.0` | How far a learned metric (prefill rate, cold-load seconds) may drift from its config seed before the gateway warns: one event per episode plus a tag in the Learned-stats table. Bidirectional; re-arms once the gap closes. `0` = off |
+| `seed_divergence_ratio` | float | `3.0` | How far a learned metric (prefill rate, cold-load seconds) may drift from its config seed before the gateway warns: one event per episode plus a tag in the Learned-stats table. Bidirectional; re-arms once the gap closes. Also re-evaluated whenever a seed is written (config edit, benchmark write, hot reload), so a corrected seed clears a stale tag without waiting for new traffic. `0` = off |
 | `auto_reset_on_engine_change` | bool | `true` | When discovery sees a backend's engine family change (three consecutive polls; identity resolves service-string first, shape fingerprint as fallback, manual pin ignored), reset the learned stats - they still describe the old engine - and log an event either way. Manual seed config is never touched |
 | `divert_wait_s` | float | `20.0` | Backstop: a queued job behind a full best machine takes any free machine after this long |
 | `divert_slop` | float | `0.25` | A free machine up to this fraction slower (total ETA) still wins a young job immediately |
@@ -70,7 +70,7 @@ few overrides.
 | `slots` | int | `1` | Auto field: parallel inference slots |
 | `seed_decode_tps` | float | `0.0` | Prior decode speed, replaced by learned EWMA. The dashboard's **Measure seeds** button fills this from a live measurement |
 | `seed_prefill_tps` | float | `0.0` | Prior prompt-processing speed. Also filled by **Measure seeds** |
-| `seed_cold_load_s` | float | `0.0` | Prior seconds to load an unloaded model; also the fallback prior for a model swap. Never measured - the API surface cannot force an engine unload, so a number here would be a guess |
+| `seed_cold_load_s` | float | `0.0` | Prior seconds to load a cold model; also the fallback prior for a model swap. The dashboard's **Measure seeds** carries an opt-in "measure cold load" tickbox that measures it on engine families with a verified cold-control route (Basalt sleep/wake, Strata unload/load); families without one skip the phase with a reason - see [backends.md](backends.md) |
 | `idle_unload_s` | float | `0.0` | Auto field: engine unloads the model after this idle time; `0` = never |
 | `health_url` | string | `""` | Non-waking probe URL; default derives `<base host>/health` |
 | `thermal_guard` | bool | `false` | Opt-in GPU temperature guard: hold out while hot (temperature display covers every backend; this gates enforcement only) |

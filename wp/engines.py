@@ -37,6 +37,39 @@ _GAP_TAGS = ("verified", "documented")
 
 
 @dataclass(frozen=True)
+class ColdControl:
+    """How to force one engine cold and bring it back (bench cold phase).
+
+    The endpoint knowledge lives in the profile, NEVER in user config: the
+    wire shapes are engine-specific, and an operator who typos an endpoint
+    would get a confusing failure instead of a clean skip. Families without
+    a verified cold control carry None and the cold phase skips with a
+    reason.
+
+    Both families gate the control routes the same way (source-read
+    2027-01-01): JSON content type required, no foreign Origin, and the
+    backend's API key when the engine has one configured - so the bench
+    always sends Content-Type: application/json plus the resolved key
+    when present; no per-family auth flag needed.
+
+    sleep_path:  POST that forces the cold state ("/sleep" frees VRAM,
+                 "/unload" releases the engine entirely).
+    wake_path:   POST that restores the loaded state.
+    needs_model: the control body must name the model. Basalt: an empty
+                 control body is a GLOBAL hold - never send one.
+    note:        what "cold" honestly means for this engine - the measured
+                 price differs by family (RAM-resident sleep wakes in
+                 seconds; a full unload reloads from disk in tens of
+                 seconds). Docs and UI quote it.
+    """
+
+    sleep_path: str
+    wake_path: str
+    needs_model: bool = False
+    note: str = ""
+
+
+@dataclass(frozen=True)
 class EngineProfile:
     """What we know about one engine's wire shapes, and how sure we are.
 
@@ -52,6 +85,9 @@ class EngineProfile:
                   used to be scattered. Prose, for humans and for the
                   compatibility matrix; parsers stay duck-typed at their call
                   sites (field-presence differences need no name lookup).
+    cold:         ColdControl or None - how to force this family cold and
+                  back (bench cold phase). None = no verified control; the
+                  phase skips with a reason.
     """
 
     family: str
@@ -59,6 +95,7 @@ class EngineProfile:
     verified: str
     gaps: tuple = ()
     shape_notes: str = ""
+    cold: ColdControl | None = None
 
 
 # Ordered for lookup only; fingerprint() decides, not this order.
@@ -92,10 +129,19 @@ PROFILES: dict = {p.family: p for p in (
     EngineProfile(
         family="strata",
         label="Strata",
-        verified="2026-12-22 live (s1/s2, 0.2.28/0.2.31)",
+        verified="2026-12-22 live (s1/s2, 0.2.28/0.2.31); cold control "
+                 "2027-01-01 source-read",
         gaps=(
             ("verified", "stream sends a usage chunk even without "
                          "stream_options.include_usage (benign deviation)"),
+        ),
+        cold=ColdControl(
+            sleep_path="/unload",
+            wake_path="/load",
+            note=("full engine unload - the next request blocks on load() "
+                  "until the engine is up again: the true cold price (the "
+                  "fleet's boxes reload in tens of seconds). Control body "
+                  "is consumed, not read; no model name needed."),
         ),
         shape_notes=(
             "/metrics: engine{model,version,max_context}, "
@@ -149,6 +195,17 @@ PROFILES: dict = {p.family: p for p in (
             "per-card gpus[] like Strata 0.2.x (pcie_* per card, fleet "
             "probe 2026-12-31; Strata 0.1.x was flat scalars - thermal.py "
             "reads both shapes)."),
+        cold=ColdControl(
+            sleep_path="/sleep",
+            wake_path="/wake",
+            needs_model=True,
+            note=("named sleep keeps the weights RAM-resident and the next "
+                  "request wakes it in seconds - the cold price this "
+                  "engine actually pays under its idle-sleep policy (a "
+                  "full /unload would be deeper, but sleep/wake is the "
+                  "state real traffic meets). The control body MUST name "
+                  "the model: an empty body is a GLOBAL hold."),
+        ),
     ),
     EngineProfile(
         family="generic",
@@ -250,6 +307,21 @@ def family_for(pin: str = "", **payloads) -> str:
     if pin:
         return pin
     return fingerprint(**payloads)
+
+
+def resolved_family(backend, observed=None, detected=None) -> str:
+    """The family for one backend, in display order: manual engine pin
+    wins; then the engine's own /health service string (first-party
+    identity, exact family-id match, captured by the prober into the
+    observed dict); then the fingerprint discovery stored in detected.
+    Shared by the dashboard badge and the bench cold phase so the two
+    never drift. Display/measurement-only - routing never reads it."""
+    fam = (getattr(backend, "engine", "") or "").strip()
+    if not fam:
+        fam = family_from_service((observed or {}).get("service", ""))
+    if not fam:
+        fam = (detected or {}).get("family", "")
+    return fam
 
 
 def gaps_for(family: str) -> tuple:

@@ -19,7 +19,11 @@ time (read "runs slower than predicted" as the ETA underestimating, below 1
 as beating it), cache hit (engine-reported only), queue depth and error
 rate. Below them, one card per backend: state badge (a thermal-held box
 shows an amber "Held" instead of its probe state until the guard releases
-it), an engine-family chip next to the name (a pinned `engine` label, the
+it; a parked engine - Basalt's "asleep" under idle-sleep, loaded but
+VRAM-free - shows an amber "Asleep" instead of "Ready": display-only
+composition, freshness-gated like the busy count, so polling off or a
+stale reading reads Ready), an engine-family chip next to the name (a
+pinned `engine` label, the
 engine's self-reported `/health` service, or a fingerprint of its reports -
 see [compatibility.md](compatibility.md)), and a 3×3 grid of facts: slots
 in use, learned decode speed, GPU temperature for every backend whose engine
@@ -131,9 +135,19 @@ the result names the regime it measured (`thinking`, `mixed` or
 `none`). The measured decode is a prior, not a ceiling: the learner
 refines it toward the real traffic blend within a few requests. Failed
 reps and samples are skipped; the run only errors when a whole phase
-produces nothing usable. It is an initial calibration:
-learned data is ignored, `seed_cold_load_s` is left untouched (an unload
-cannot be forced over the API), and the backend's pre-bench enabled
+produces nothing usable. The dialog also carries a **measure cold load**
+tickbox, enabled only when the backend's engine family has a verified
+cold-control route (Basalt and Strata today - see
+[backends.md](backends.md)); any other family shows the tickbox disabled
+with the skip reason in its tooltip. With the box ticked, a cold phase runs after prefill: it
+forces the engine cold through its own control route and times one
+minimal request to its first token - the price a real request pays when
+it arrives cold - and writes `seed_cold_load_s`. Cold means what the
+engine means by it: a sleeping Basalt keeps the weights in RAM and wakes
+in seconds; a Strata unload is a full engine reload. Restoring warm
+afterwards is best-effort (a failed wake is logged, never errors the
+run). It is an initial calibration:
+learned data is ignored, and the backend's pre-bench enabled
 state is restored when the run finishes - in every case, including a
 kill or crash mid-run: an intent marker next to the config file records
 the state before the disable, and startup recovery applies it (a

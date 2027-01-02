@@ -43,9 +43,9 @@ from .config import (AUTO_FIELDS, Backend, Config, SETTINGS_DENY, Settings,
                      _coerce_field, normalize_shadow_strategies,
                      settings_ui_schema)
 from .discovery import Detected, Discoverer, FamilyWatch
-from .engines import PROFILES as ENGINE_PROFILES, family_from_service
+from .engines import PROFILES as ENGINE_PROFILES, profile, resolved_family
 from .events import EventLog
-from .occupancy import OccupancyMonitor, live_now
+from .occupancy import OccupancyMonitor, live_now, parked_now
 from .proxy import Proxy
 from .router import Router
 from .stats import Learner
@@ -62,7 +62,8 @@ SESSION_TTL_S = 7 * 86400          # admin session lifetime; slides on activity
 from .passwd import hash_password, verify_password  # noqa: E402,F401
 
 
-def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> dict:
+def _backend_dict(b: Backend, public: bool, st: BackendState | None = None,
+                  occ_interval: float = 0.0) -> dict:
     """Backend fields safe to return. The direct key never leaves the server
     (admins get "" so a blank form field means 'keep existing'); the public
     logged-out view also drops the env-var name.
@@ -78,19 +79,19 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
     if public:
         d.pop("api_key_env", None)
     # family badge (0.7.0; 0.7.1 self-reported service): manual engine pin
-    # wins; then the engine's own /health service string - first-party
-    # identity, exact family-id match, captured by the prober into
-    # st.observed - which outranks shape inference because llama.cpp
-    # derivatives serve the same /props shape; then the fingerprint
-    # discovery stored. Display-only - routing never reads it.
-    fam = (b.engine or "").strip()
-    if not fam and st is not None:
-        fam = family_from_service((st.observed or {}).get("service", ""))
-    if not fam and st is not None:
-        fam = (st.detected or {}).get("family", "")
+    # wins; then the engine's own /health service string; then fingerprint
+    # discovery. Display-only - routing never reads it. Resolution lives in
+    # engines.resolved_family so the bench cold phase and the badge never
+    # drift (0.8.17).
+    fam = resolved_family(b, st.observed if st is not None else None,
+                          st.detected if st is not None else None)
     d["family"] = fam
     d["family_label"] = (ENGINE_PROFILES[fam].label
                          if fam in ENGINE_PROFILES else fam)
+    # cold-load capability (0.8.17): the family's engine profile carries a
+    # verified cold control route (bench cold phase). Display-only fact the
+    # dashboard tickbox gates on; unknown pins fall back to generic = no.
+    d["cold_control"] = profile(fam).cold is not None
     if st is not None:
         d["explicit"] = sorted(b._explicit or [])
         det = st.detected or {}
@@ -128,6 +129,9 @@ def _backend_dict(b: Backend, public: bool, st: BackendState | None = None) -> d
         d["occ_state"] = st.occ_state
         d["occ_seen"] = st.occ_seen
         d["occ_median_s"] = st.occ_median_s
+        # parked flag (0.8.17): the engine says "asleep" (loaded, VRAM
+        # free, wakes on request). Display-only - the card chip uses it.
+        d["asleep_now"] = parked_now(st, occ_interval)
     return d
 
 
@@ -399,7 +403,8 @@ class App:
         self.bench = SeedBench(
             config, self.states, self.events, self._save_config,
             marker_path=lambda: marker_path_for(
-                getattr(self, "_config_path", "config.json")))
+                getattr(self, "_config_path", "config.json")),
+            learner=self.learner)
         # Hot config reload (0.8.0): content-polling watcher task.
         # _file_bytes tracks the file as the gateway last saw it - a save
         # the gateway made itself is byte-identical, so it never
@@ -594,6 +599,13 @@ class App:
                           if getattr(ob, f.name) != getattr(nb, f.name))
             if diff:
                 edited.append((bid, diff))
+                if "seed_prefill_tps" in diff or "seed_cold_load_s" in diff:
+                    # same re-evaluation as the admin PATCH door: a
+                    # hot-reloaded seed edit must clear or keep the
+                    # divergence latches without waiting for an
+                    # observation the box may never generate
+                    self.learner.reseed(bid, nb.seed_prefill_tps,
+                                        nb.seed_cold_load_s)
             st = self.states.get(bid)
             if st is not None:
                 st.backend = nb
@@ -836,6 +848,12 @@ class App:
                                "occ_busy": st.occ_busy,
                                "occ_state": st.occ_state,
                                "occ_seen": st.occ_seen,
+                               # parked flag (0.8.17): engine-reported
+                               # "asleep" (loaded, VRAM free, wakes on
+                               # request); the card chip shows Asleep.
+                               # Display-only; age-gated like the rest.
+                               "asleep_now": parked_now(
+                                   st, self.config.settings.occupancy_interval_s),
                                # current-job progress for the dashboard's
                                # tile strip; None unless the engine reports
                                # active work and the reading is fresh
@@ -868,7 +886,8 @@ class App:
             # public backend rows carry no URLs: an admin-only field now
             "backend_list": [
                 {k: v for k, v in
-                 _backend_dict(b, public=True, st=self.states.get(b.id)).items()
+                 _backend_dict(b, public=True, st=self.states.get(b.id),
+                               occ_interval=self.config.settings.occupancy_interval_s).items()
                  if k not in ("base_url", "health_url")}
                 for b in cfg.backends],
             # 0.6.0 dashboard window data - all runtime-only, all secret-free:
@@ -897,7 +916,8 @@ class App:
         cfg = self.config
         return JSONResponse({
             "backend_list": [_backend_dict(b, public=False,
-                                           st=self.states.get(b.id))
+                                           st=self.states.get(b.id),
+                                           occ_interval=self.config.settings.occupancy_interval_s)
                              for b in cfg.backends],
             "events": self.events.recent(100),
             # terminal outcomes ride next to the decisions: the routing
@@ -1015,7 +1035,8 @@ class App:
             # the direct key never echoes back (blank = "keep existing" in the
             # edit form); the env-var name is fine to show an authenticated admin
             return JSONResponse([_backend_dict(b, public=False,
-                                               st=self.states.get(b.id))
+                                               st=self.states.get(b.id),
+                                               occ_interval=self.config.settings.occupancy_interval_s)
                                  for b in cfg.backends])
         if path == "backends" and request.method == "POST":
             data = _as_obj(await request.json())
@@ -1049,9 +1070,16 @@ class App:
                 return JSONResponse({"error": "not found"}, status_code=404)
             if request.method == "GET":
                 return JSONResponse(self.bench.status(bid))
+            # the opt-in cold phase flag (0.8.17): a bodyless POST keeps the
+            # pre-0.8.17 behaviour (warm measurement only); a present body
+            # must be a JSON object - malformed lands as 400 via the
+            # boundary handlers, non-object via _as_obj.
+            raw = await request.body()
+            body = _as_obj(json.loads(raw)) if raw else {}
+            cold = body.get("cold", False) is True
             # start() is the check-and-claim: False means another run owns
             # the gateway (covers the check-then-start race too)
-            if not self.bench.start(bid):
+            if not self.bench.start(bid, cold=cold):
                 return JSONResponse({"error": "a benchmark is already running"},
                                     status_code=409)
             self.events.add("bench", "seed benchmark started", backend=bid)
@@ -1128,6 +1156,14 @@ class App:
                         b.set_manual(k, v)   # manual-only field: remember the pin
                     if k in Backend.__dataclass_fields__ and k != "id":
                         changed_fields.add(k)
+                if changed_fields & {"seed_prefill_tps", "seed_cold_load_s"}:
+                    # seeds changed on an observation-free path:
+                    # re-evaluate the divergence latches against the new
+                    # values (Learner.reseed) - a disabled backend never
+                    # generates observations, so a stale-seed latch would
+                    # otherwise persist until the box takes traffic again
+                    self.learner.reseed(bid, b.seed_prefill_tps,
+                                        b.seed_cold_load_s)
                 # guard off => nothing is enforced (0.6.8): release a hold
                 # from an earlier guard-on period instead of stranding the
                 # box out of routing until someone re-enables the guard

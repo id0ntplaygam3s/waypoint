@@ -103,6 +103,39 @@ service string first, shape fingerprint as fallback - so an in-place
 swap between same-shape engines is visible to it too (see
 [concepts.md](concepts.md), Learning).
 
+## Cold control: forcing the engine cold
+
+The seed benchmark's opt-in cold phase measures what a real request pays
+when it arrives cold. The wire knowledge lives in per-family `ColdControl`
+descriptors in the profile registry - never in user config: an operator
+who typos an endpoint would get a confusing failure instead of a clean
+skip, so families without a verified route carry `None` and the phase
+skips with a reason in the benchmark status.
+
+- **Basalt** (`/sleep` + `/wake`): the control body MUST name the model -
+  an empty body is a GLOBAL hold that refuses requests until woken. Named
+  sleep keeps the weights RAM-resident and the next request wakes it in
+  seconds: the cold price this engine actually pays under its idle-sleep
+  policy (a full unload would be deeper, but sleep/wake is the state real
+  traffic meets).
+- **Strata** (`/unload` + `/load`): the control body is consumed, not
+  read - no model name needed. A full engine unload: the next request
+  blocks on load() until the engine is up again, the true cold price.
+
+Both families gate their control routes the same way (source-read
+2027-01-01): JSON content type required, no foreign Origin, and the
+backend's API key when the engine has one configured - so the benchmark
+always sends `Content-Type: application/json` plus the backend's resolved
+key when present. Restoring warm afterwards is best-effort: a failed wake
+is logged, never errors the run (Basalt auto-wakes on the next request;
+the Strata reload is a courtesy).
+
+Basalt's "asleep" live state also feeds the dashboard: a parked engine
+shows an amber **Asleep** chip instead of "Ready" (display-only
+composition, freshness-gated - polling off or a stale reading degrades to
+Ready). Routing treats it as idle: the model is loaded, VRAM is free, and
+the next request wakes it.
+
 Profiles exist only for engines actually run and verified; documented-only
 engines get a row in [compatibility.md](compatibility.md) instead of a
 profile. The "adding a new engine" procedure lives in

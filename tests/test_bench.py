@@ -15,6 +15,7 @@ from wp.bench import (PREFILL_LARGE_MAX_TOKENS, PREFILL_LARGE_MIN_TOKENS,
                       SeedBench, _tagged, prefill_large_tokens)
 from wp.config import Backend, Config, Settings
 from wp.events import EventLog
+from wp.stats import Learner
 
 
 def _mk(fake_handle, bid="b1", base_url=None, **bkw):
@@ -93,8 +94,162 @@ async def test_bench_measures_decode_and_prefill(fake_launcher):
     assert saved == [True]
     assert b.seed_decode_tps > 0
     assert b.seed_prefill_tps > 0
-    # cold-load seed untouched: the API surface cannot measure it
+    # cold-load seed untouched on a plain run: cold measurement is
+    # opt-in (0.8.17) and the API surface alone cannot force it
     assert b.seed_cold_load_s == 0.0
+
+
+async def test_bench_seed_write_reseeds_divergence_latch(fake_launcher,
+                                                         tmp_path):
+    """0.8.17: writing seeds is an observation-free path - the run hands
+    the fresh values to the learner (Learner.reseed), so a divergence
+    latch fired against the OLD seed does not survive the bench run."""
+    h = fake_launcher(decode_tps=100.0, prefill_tps=2000.0)
+    b, st, cfg = _mk(h)
+    l = Learner(str(tmp_path / "db.sqlite"))
+    # latch: learned ~4008 tok/s against seed 10
+    l.record_request("b1", prompt_tokens=1000, output_tokens=100,
+                     prefill_s=0.05, decode_s=0.32, seed_prefill_tps=10.0)
+    assert l.snapshot()["b1"]["seed_divergence"]
+    bench = SeedBench(cfg, {b.id: st}, EventLog(), save=lambda: None,
+                      learner=l)
+    assert bench.start(b.id)
+    await _wait(bench)
+    s = bench.status(b.id)
+    assert s["state"] == "done", s
+    # the measured prefill seed (same band as the test above) lands
+    # within 3x of the learned 4008: the latch re-arms with no observation
+    assert 1400 <= b.seed_prefill_tps <= 3000
+    assert l.snapshot()["b1"]["seed_divergence"] == []
+    l.close()
+
+
+# ---------- cold-load phase (opt-in, 0.8.17) ----------
+
+
+async def test_bench_cold_phase_measured_and_written(fake_launcher):
+    """Basalt family (needs_model), keyed engine: the run POSTs the
+    family's sleep route NAMING the model (an empty control body is a
+    GLOBAL hold on a real engine) carrying the backend's key, times the
+    wake through ONE minimal completion, writes seed_cold_load_s and
+    POSTs the wake route to restore. The fake's cold_load_s lever makes
+    the wake measurable: the probe pays exactly that much before the
+    first generation chunk."""
+    h = fake_launcher(decode_tps=500.0, prefill_tps=2000.0,
+                      api_key="ctl-key-1")
+    b, st, cfg = _mk(h, engine="basalt", api_key="ctl-key-1")
+    bench = SeedBench(cfg, {b.id: st}, EventLog(), save=lambda: None)
+    async with httpx.AsyncClient(timeout=10) as c:
+        await h.lever(c, cold_load_s=0.3)
+    assert bench.start(b.id, cold=True)
+    await _wait(bench)
+    s = bench.status(b.id)
+    assert s["state"] == "done", s
+    # asyncio.sleep never returns early: the probe pays >= the lever
+    assert s["cold_s"] is not None and s["cold_s"] >= 0.25, s
+    assert s["cold_reason"] == "", s
+    assert b.seed_cold_load_s >= 0.2, s
+    # the wire facts: control paths at the host root, model named,
+    # sleep before wake - and the plain phases still landed
+    assert [(p, body) for p, body in h.engine.control_calls] == [
+        ("/sleep", {"model": "fake-model"}),
+        ("/wake", {"model": "fake-model"})]
+    assert b.seed_decode_tps > 0 and b.seed_prefill_tps > 0
+
+
+async def test_bench_cold_strata_control_bodies_are_empty(fake_launcher):
+    """Strata family (needs_model=False): the control bodies are EMPTY -
+    /unload and /load take no model (verified wire shape 2027-01-01).
+    The phase measures the same way."""
+    h = fake_launcher(decode_tps=500.0, prefill_tps=2000.0)
+    b, st, cfg = _mk(h, engine="strata")
+    bench = SeedBench(cfg, {b.id: st}, EventLog(), save=lambda: None)
+    async with httpx.AsyncClient(timeout=10) as c:
+        await h.lever(c, cold_load_s=0.3)
+    assert bench.start(b.id, cold=True)
+    await _wait(bench)
+    s = bench.status(b.id)
+    assert s["state"] == "done", s
+    assert s["cold_s"] is not None and s["cold_reason"] == "", s
+    assert [(p, body) for p, body in h.engine.control_calls] == [
+        ("/unload", {}), ("/load", {})]
+
+
+async def test_bench_cold_skipped_without_capability(fake_launcher):
+    """Generic family (no pin, no fingerprint): the OpenAI surface cannot
+    force an unload - the run completes, reports the skip reason, leaves
+    the cold seed untouched, and never touches a control route."""
+    h = fake_launcher(decode_tps=500.0, prefill_tps=2000.0)
+    b, st, cfg = _mk(h)
+    bench = SeedBench(cfg, {b.id: st}, EventLog(), save=lambda: None)
+    assert bench.start(b.id, cold=True)
+    await _wait(bench)
+    s = bench.status(b.id)
+    assert s["state"] == "done", s
+    assert s["cold_s"] is None and s["cold_reason"], s
+    assert "no verified cold control" in s["cold_reason"], s
+    assert "cold load skipped" in s["detail"], s
+    assert b.seed_cold_load_s == 0.0
+    assert h.engine.control_calls == []
+    assert b.seed_decode_tps > 0          # the plain phases still land
+
+
+async def test_bench_cold_skipped_when_engine_busy(fake_launcher):
+    """409 from the sleep route (the engine is busy and refused the cold
+    force): the phase reports the skip and keeps the seeds the plain
+    phases already measured - a refused cold force throws nothing away."""
+    h = fake_launcher(decode_tps=500.0, prefill_tps=2000.0)
+    b, st, cfg = _mk(h, engine="basalt")
+    bench = SeedBench(cfg, {b.id: st}, EventLog(), save=lambda: None)
+    async with httpx.AsyncClient(timeout=10) as c:
+        await h.lever(c, sleep_status=409)
+    assert bench.start(b.id, cold=True)
+    await _wait(bench)
+    s = bench.status(b.id)
+    assert s["state"] == "done", s
+    assert s["cold_s"] is None and "busy" in s["cold_reason"], s
+    assert b.seed_cold_load_s == 0.0
+    assert b.seed_decode_tps > 0
+    # the refused call was still recorded: the route was reached
+    assert h.engine.control_calls
+    assert h.engine.control_calls[0][0] == "/sleep"
+
+
+async def test_bench_cold_control_key_refused_skips(fake_launcher):
+    """Both profiled families gate every POST through the same key check
+    (source-read 2027-01-01): a wrong backend key makes the engine refuse
+    the control POST - the phase skips with a reason, the seed stays."""
+    h = fake_launcher(decode_tps=500.0, prefill_tps=2000.0,
+                      api_key="ctl-key-1")
+    b, st, cfg = _mk(h, engine="basalt", api_key="wrong-key")
+    bench = SeedBench(cfg, {b.id: st}, EventLog(), save=lambda: None)
+    assert bench.start(b.id, cold=True)
+    await _wait(bench)
+    s = bench.status(b.id)
+    assert s["state"] == "done", s
+    assert s["cold_s"] is None
+    assert "rejected the control key" in s["cold_reason"], s
+    assert b.seed_cold_load_s == 0.0
+    assert b.seed_decode_tps > 0          # the plain phases still land
+
+
+async def test_bench_cold_restore_failure_still_writes(fake_launcher):
+    """Wake is courtesy, not requirement: a failing /wake warns and keeps
+    the measured number - both profiled families self-load on the next
+    request without the restore."""
+    h = fake_launcher(decode_tps=500.0, prefill_tps=2000.0)
+    b, st, cfg = _mk(h, engine="basalt")
+    bench = SeedBench(cfg, {b.id: st}, EventLog(), save=lambda: None)
+    async with httpx.AsyncClient(timeout=10) as c:
+        await h.lever(c, cold_load_s=0.3, wake_status=500)
+    assert bench.start(b.id, cold=True)
+    await _wait(bench)
+    s = bench.status(b.id)
+    assert s["state"] == "done", s
+    assert s["cold_s"] is not None and s["cold_reason"] == "", s
+    assert b.seed_cold_load_s >= 0.2
+    # the wake was attempted anyway, and its failure changed nothing
+    assert [p for p, _ in h.engine.control_calls] == ["/sleep", "/wake"]
 
 
 async def test_bench_measures_thinking_regime(fake_launcher):
