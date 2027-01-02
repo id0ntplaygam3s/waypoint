@@ -33,11 +33,23 @@ measures them instead:
                 prompt-processing tokens/sec = the slope of (prompt tokens)
                 / (time to first generation chunk) between the two sizes,
                 which cancels the constant request overhead.
-  4. write    - the measured values go through set_manual() and are saved
+  4. cold     - opt-in. Force the engine cold through its family's control
+                route (Basalt /sleep, Strata /unload) and time ONE minimal
+                completion's time-to-first-generation-chunk: the price a
+                real request pays when it arrives at a cold engine. The
+                endpoint knowledge lives in the engine profile, never in
+                user config; families without a verified control skip with
+                a reason. "Cold" means what the engine means by it:
+                Basalt's named sleep keeps the weights RAM-resident (the
+                next request wakes it in seconds), Strata's unload is a
+                full engine kill (the next request blocks on load for tens
+                of seconds). Restore (wake/load) after measuring,
+                best-effort; a failed restore warns but still writes the
+                measured seed.
+  5. write    - the measured values go through set_manual() and are saved
                 to the config file; the backend's previous enabled state is
-                restored. seed_cold_load_s is NOT measured: the OpenAI API
-                surface cannot force an engine unload, so a cold-load number
-                would be a guess. It is left untouched.
+                restored. Without the cold phase seed_cold_load_s is left
+                untouched.
 
 Measurements are raw engine responses - the learner is never consulted or
 written. One benchmark runs at a time across the whole gateway.
@@ -59,6 +71,7 @@ import uuid
 
 import httpx
 
+from wp.engines import profile, resolved_family
 from wp.proxy import _sse_line_info
 
 log = logging.getLogger(__name__)
@@ -76,6 +89,12 @@ PREFILL_SAMPLES = 2        # samples per prompt size; the fastest TTFT wins
 GEN_WINDOW_MIN_S = 0.05    # below this the decode window is noise, not speed
 SLOPE_WINDOW_MIN_S = 0.05  # below this the two prefill TTFTs are indistinguishable
 REQUEST_TIMEOUT_S = 90.0   # per measurement request (connect included)
+COLD_PROBE_TIMEOUT_S = 240.0  # the cold probe is the ONE request allowed to
+                            # wait out a full engine load: Strata-class boxes
+                            # reload from disk in tens of seconds and the
+                            # measurement request blocks on it (REQUEST_TIMEOUT_S
+                            # covers the warm phases).
+COLD_PROMPT = "Reply with exactly one word: OK."
 
 # The large prefill anchor scales with the backend's context window: a
 # quarter of it, clamped. Floor = the fixed size used when the window is
@@ -170,11 +189,16 @@ class SeedBench:
     """Holds one run at a time. Constructed by the App with the live
     config/states/events and a save callback (App._save_config)."""
 
-    def __init__(self, config, states, events, save, marker_path=None):
+    def __init__(self, config, states, events, save, marker_path=None,
+                 learner=None):
         self.config = config
         self.states = states
         self.events = events
         self._save = save
+        # the live Learner (optional): writing seeds is an observation-
+        # free path, so the App passes it in and the run re-evaluates the
+        # seed-divergence latches against the fresh values (Learner.reseed)
+        self.learner = learner
         # str or zero-arg callable -> path of the intent marker file;
         # None disables the durable record (unit tests may skip it).
         # The App always passes one, resolved lazily: _config_path is
@@ -190,6 +214,7 @@ class SeedBench:
     def _idle() -> dict:
         return {"state": "idle", "detail": "", "decode_tps": None,
                 "prefill_tps": None, "regime": "",
+                "cold_s": None, "cold_reason": "",
                 "started_at": None, "finished_at": None}
 
     @property
@@ -204,16 +229,19 @@ class SeedBench:
             return dict(self._status)
         return self._idle()
 
-    def start(self, bid: str) -> bool:
-        """Begin a run. False when one is already in flight."""
+    def start(self, bid: str, cold: bool = False) -> bool:
+        """Begin a run. False when one is already in flight. cold=True adds
+        the opt-in cold-load phase (families without a verified control
+        skip with a reason)."""
         if self.running:
             return False
         self._bid = bid
         self._status = {"state": "settling",
                         "detail": "backend disabled; draining in-flight requests",
                         "decode_tps": None, "prefill_tps": None, "regime": "",
+                        "cold_s": None, "cold_reason": "",
                         "started_at": time.time(), "finished_at": None}
-        self._task = asyncio.create_task(self._run(bid))
+        self._task = asyncio.create_task(self._run(bid, cold))
         return True
 
     def cancel(self) -> None:
@@ -233,7 +261,7 @@ class SeedBench:
 
     # ---------- the run ----------
 
-    async def _run(self, bid: str) -> None:
+    async def _run(self, bid: str, cold: bool = False) -> None:
         st = self.states.get(bid)
         if st is None:
             self._finish_error(bid, "backend vanished before the benchmark started")
@@ -288,6 +316,15 @@ class SeedBench:
                           + why[:120] + ")")
             if prefill_tps is None and not detail:
                 detail = "decode measured; prefill unmeasurable (window too small)"
+            cold_s = None
+            cold_reason = ""
+            if cold:
+                self._phase("measuring_cold",
+                            "forcing the engine cold and timing the wake")
+                cold_s, cold_reason = await self._measure_cold(st, b)
+                if cold_reason:
+                    detail = ((detail + "; ") if detail else "") + \
+                        f"cold load skipped: {cold_reason}"
             # restore BEFORE writing: the saved config file must not carry
             # the benchmark's temporary disable (the finally re-restores -
             # idempotent - for the error paths)
@@ -297,6 +334,15 @@ class SeedBench:
                 b.set_manual("seed_decode_tps", round(decode_tps, 1))
             if prefill_tps is not None:
                 b.set_manual("seed_prefill_tps", round(prefill_tps))
+            if cold_s is not None:
+                b.set_manual("seed_cold_load_s", round(cold_s, 1))
+            if (decode_tps is not None or prefill_tps is not None
+                    or cold_s is not None) and self.learner is not None:
+                # seeds changed on an observation-free path: re-evaluate
+                # the divergence latches against the fresh values
+                # (Learner.reseed) - same reason as the admin PATCH door
+                self.learner.reseed(bid, b.seed_prefill_tps,
+                                    b.seed_cold_load_s)
             self._save()
             saved_after_restore = True
             regime = _regime_label(decode_share)
@@ -306,6 +352,8 @@ class SeedBench:
                 text += f" ({regime})"
             if prefill_tps is not None:
                 text += f", prefill {prefill_tps:.0f} tok/s"
+            if cold_s is not None:
+                text += f", cold load {cold_s:.1f} s"
             if detail:
                 text += f" ({detail})"
             self.events.add("bench", text, backend=bid)
@@ -313,7 +361,8 @@ class SeedBench:
             self._status.update(state="done",
                                 detail=detail or "seeds written to config",
                                 decode_tps=decode_tps, prefill_tps=prefill_tps,
-                                regime=regime,
+                                regime=regime, cold_s=cold_s,
+                                cold_reason=cold_reason,
                                 finished_at=time.time())
         except asyncio.CancelledError:
             raise
@@ -550,3 +599,118 @@ class SeedBench:
             raise RuntimeError("engine produced no output for the prefill probe")
         pt = usage_prompt if usage_prompt else float(_est_tokens(prompt))
         return pt, t_first - t_send
+
+    # ---------- cold phase (opt-in) ----------
+
+    @staticmethod
+    def _control_url(b, path: str) -> str:
+        """Engine-root URL for a control route. base_url typically ends in
+        /v1 (the OpenAI surface) while control routes live at the host
+        root - the same strip Backend.effective_health_url uses."""
+        base = b.base_url.rstrip("/")
+        host = base[: -len("/v1")] if base.endswith("/v1") else base
+        return host + path
+
+    def _control_headers(self, b) -> dict:
+        """Both profiled families gate control routes the same way
+        (source-read 2027-01-01): JSON content type, no foreign Origin,
+        and the backend's API key when the engine has one configured.
+        httpx sets the content type from json=...; a server-side request
+        carries no Origin; the key rides along when present (harmless if
+        the engine runs keyless)."""
+        headers = {}
+        key = b.resolved_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        return headers
+
+    async def _force_cold(self, client, b, cold_ctl, model) -> str:
+        """POST the family's sleep route. "" on success, else the reason
+        the cold phase skips with."""
+        url = self._control_url(b, cold_ctl.sleep_path)
+        # needs_model families (Basalt) refuse anything but a named model:
+        # an empty control body is a GLOBAL hold. The caller has already
+        # refused to get here without a model id.
+        body = {"model": model} if cold_ctl.needs_model else {}
+        try:
+            resp = await client.post(url, json=body,
+                                     headers=self._control_headers(b))
+        except Exception as e:  # noqa: BLE001 - transport failure is a skip
+            return f"cold force failed ({type(e).__name__}: {e})"
+        if resp.status_code == 200:
+            return ""
+        hints = {401: "engine rejected the control key",
+                 403: "engine rejected the control key",
+                 404: "control route or model not found",
+                 409: "engine is busy and refused the cold force",
+                 501: "engine does not support this control route"}
+        why = hints.get(resp.status_code,
+                        f"engine returned HTTP {resp.status_code}")
+        return f"cold force failed ({why})"
+
+    async def _restore_warm(self, client, b, cold_ctl, model) -> None:
+        """Best-effort POST of the family's wake route. A failure is a
+        warning, never a run failure: both profiled families self-heal
+        without it (Basalt auto-wakes on the next request; Strata's
+        ensure_loaded() starts the engine when the next generation request
+        arrives)."""
+        url = self._control_url(b, cold_ctl.wake_path)
+        body = {"model": model} if cold_ctl.needs_model else {}
+        try:
+            resp = await client.post(url, json=body,
+                                     headers=self._control_headers(b))
+            if resp.status_code != 200:
+                log.warning("bench cold phase: wake POST %s returned %s; "
+                            "the engine self-loads on the next request",
+                            url, resp.status_code)
+        except Exception as e:  # noqa: BLE001 - best-effort by contract
+            log.warning("bench cold phase: wake POST %s failed (%s); the "
+                        "engine self-loads on the next request", url, e)
+
+    async def _measure_cold(self, st, b) -> tuple[float | None, str]:
+        """Force the engine cold through its family's control route, then
+        time ONE minimal completion's time-to-first-generation-chunk: the
+        price a real request pays when it arrives cold. Returns
+        (seconds, reason) - reason is "" when measured, a skip explanation
+        otherwise. "Cold" means what the engine means by it (the profile
+        note says which): Basalt's named sleep keeps the weights
+        RAM-resident (the next request wakes it in seconds), Strata's
+        unload is a full engine kill (the next request blocks on load for
+        tens of seconds). The measurement request itself wakes the engine -
+        that wait IS the number.
+
+        Cancellation mid-probe may leave the engine cold; both profiled
+        families self-load on the next request, so no restore is forced on
+        the cancel path."""
+        fam = resolved_family(b, st.observed, st.detected)
+        cold_ctl = profile(fam).cold
+        if cold_ctl is None:
+            return None, ("no verified cold control for this engine family"
+                          + (f" ('{fam}')" if fam else " (unidentified)")
+                          + "; the OpenAI surface cannot force an unload")
+        model = self._wire_model(st)
+        if cold_ctl.needs_model and not model:
+            # never send Basalt an empty control body: that is a GLOBAL hold
+            return None, ("no model id known and this family's control "
+                          "body must name the model")
+        timeout = httpx.Timeout(COLD_PROBE_TIMEOUT_S, connect=5.0)
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False,
+                                     follow_redirects=False) as client:
+            why = await self._force_cold(client, b, cold_ctl, model)
+            if why:
+                return None, why
+            t_send = time.time()
+            t_first = None
+            try:
+                async for t, line in self._chat_stream(client, b, model,
+                                                       _tagged(COLD_PROMPT), 1):
+                    has_c, has_r, _ = _sse_line_info(line)
+                    if t_first is None and self._gen_chunk(has_c, has_r):
+                        t_first = t
+            except Exception as e:  # noqa: BLE001 - probe failure is a skip
+                await self._restore_warm(client, b, cold_ctl, model)
+                return None, f"cold probe failed ({type(e).__name__}: {e})"
+            await self._restore_warm(client, b, cold_ctl, model)
+            if t_first is None:
+                return None, "cold probe produced no output"
+            return t_first - t_send, ""

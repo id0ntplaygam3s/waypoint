@@ -788,6 +788,16 @@ function stateChip(b, st) {
   // guard releases the hold.
   if (st && st.thermal_hold && s !== "offline")
     return '<span class="chip c-amber">Held</span>';
+  // engine-reported parked (0.8.17): the engine's own /metrics says
+  // "asleep" - loaded, VRAM free, wakes on the next request. The probe
+  // state genuinely IS online_loaded (the model is loaded), so this is a
+  // composition, not a new prober state: the chip just stops claiming
+  // Ready when the engine says otherwise. Polling off or a stale reading
+  // -> asleep_now false -> today's Ready.
+  if (st && s === "online_loaded" && st.asleep_now)
+    return '<span class="chip c-amber" data-tip="'
+      + esc("Engine parked the model: VRAM free, weights stay in RAM; it wakes on the next request.")
+      + '">Asleep</span>';
   const [cls, label] = STATE_CHIP[s] || STATE_CHIP.unknown;
   return `<span class="chip ${cls}">${label}</span>`;
 }
@@ -818,6 +828,13 @@ function reasonLine(b, st) {
   let base;
   switch (s.state) {
     case "online_loaded":
+      // parked variant (0.8.17): the engine says "asleep" - keep it short,
+      // the chip's tooltip carries the detail
+      if (s.asleep_now) {
+        base = "asleep" + (s.last_busy_s != null
+          ? ` · last request ${agoDur(s.last_busy_s)}` : "");
+        break;
+      }
       base = s.last_busy_s != null ? `loaded · last request ${agoDur(s.last_busy_s)}`
                                    : "loaded";
       break;
@@ -1354,6 +1371,8 @@ function sparkSvg(pts) {
 // prompt_read / prompt_total / generated / max_tokens while a job runs;
 // Basalt's live block carries the same core fields (busy shape degraded:
 // whatever the parser found is all the strip shows - never a guess).
+// A parked engine (Basalt "asleep") parses busy=0 -> no occ_live -> the
+// tile keeps its sparkline (0.8.17; the chip says Asleep).
 const PHASE_TEXT = {
   generating: "Generating", reading: "Reading prompt",
   loading: "Loading model", queued: "Queued", draining: "Draining",
@@ -1867,7 +1886,9 @@ function renderDecisionDetail(boxId) {
   const altHtml = alts.length ? alts
     .sort((a, b) => (a[0] === d.backend ? -1 : b[0] === d.backend ? 1 : a[1] - b[1]))
     .map(([bid, eta]) => bid === d.backend
-      ? `<div class="altrow"><b class="mono">${esc(bid)}</b> (chosen) · ${esc(d.reason || "")}</div>`
+      ? `<div class="altrow"><b class="mono">${esc(bid)}</b> (chosen)` +
+        (d.eta_s != null ? ` · ${esc(fmtS(d.eta_s))}` : "") +
+        (d.reason ? ` · ${esc(d.reason)}` : "") + `</div>`
       : `<div class="altrow"><span class="mono">${esc(bid)}</span> · ${esc(fmtS(eta))}</div>`).join("")
     : '<div class="dline">no alternatives recorded for this decision</div>';
 
@@ -2070,6 +2091,12 @@ async function openBackendForm(bid) {
   const modelText = v => Array.isArray(v) ? v.join(", ") : (v || "");
   const servesText = v => v && Object.keys(v).length
     ? Object.entries(v).map(([k, w]) => k + "=" + w).join("\n") : "";
+  // cold-load capability (0.8.17): the backend dict carries cold_control -
+  // whether the family's engine profile has a verified cold control route.
+  // The tickbox gates on it; the reason text never guesses an endpoint.
+  const coldTip = !b ? "" : b.cold_control
+    ? "After the warm seeds, forces the engine cold through its own control route and times one minimal request to its first token - the price a real request pays when it arrives cold. Cold means what the engine means by it: a sleeping Basalt keeps the weights in RAM and wakes in seconds; a Strata unload is a full engine kill that reloads from disk in tens of seconds. Writes the cold-load seed; the engine is woken afterwards, best-effort."
+    : "The " + (b.family_label || "unidentified") + " family has no verified cold control route, so the benchmark skips this phase with a reason. Control endpoints are per-family engine knowledge, verified against the engine source - never configured per backend.";
 
   openModal(
     `<h3>${b ? "Edit backend" : "Add backend"}</h3>
@@ -2130,7 +2157,8 @@ async function openBackendForm(bid) {
            <span class="why">decides "best" when best order is empty</span></div>
        </div>
        ${b ? `<div class="row" style="margin-top:10px">
-         <button class="small" id="f-bench" data-tip="Disables this backend and waits for in-flight requests to drain, then measures raw decode and prompt-processing speed directly against the engine and writes them into the two seed fields above. The decode probe asks the engine to reason, so a thinking engine is measured at its slowest regime; the result names the regime it measured. Learned data is ignored - this is an initial calibration. The cold-load seed is NOT measured (the API surface cannot force an engine unload). The backend is re-enabled when the run finishes; one benchmark runs at a time, gateway-wide.">Measure seeds</button>
+         <label class="switch" data-tip="${esc(coldTip)}"><input type="checkbox" id="f-bench-cold" ${b.cold_control ? "" : "disabled"}> measure cold load</label>
+         <button class="small" id="f-bench" data-tip="Disables this backend and waits for in-flight requests to drain, then measures raw decode and prompt-processing speed directly against the engine and writes them into the seed fields above. The decode probe asks the engine to reason, so a thinking engine is measured at its slowest regime; the result names the regime it measured. Learned data is ignored - this is an initial calibration. Tick 'measure cold load' to additionally force the engine cold and time its wake (engines with a verified control route only). The backend is re-enabled when the run finishes; one benchmark runs at a time, gateway-wide.">Measure seeds</button>
          <span id="bench-result" class="muted"></span>
        </div>` : ""}
      </fieldset>
@@ -2259,10 +2287,12 @@ async function openBackendForm(bid) {
     } catch (e) { out.textContent = e.message; out.className = "err-t"; }
     $("f-test").disabled = false;
   });
-  // seed benchmark (0.8.11): only rendered for a saved backend (the row
-  // above is conditional on `b`). The server runs the measurement and
-  // saves the seeds itself; this polls the status and refreshes the two
-  // seed inputs on success.
+  // seed benchmark (0.8.11; cold phase 0.8.17): only rendered for a saved
+  // backend (the row above is conditional on `b`). The server runs the
+  // measurement and saves the seeds itself; this polls the status and
+  // refreshes the seed inputs on success. The cold tickbox rides the POST
+  // body; the server refuses nothing on its account (families without a
+  // verified control route skip with a reason in the status detail).
   const benchBtn = $("f-bench");
   if (benchBtn) benchBtn.addEventListener("click", async () => {
     const out = $("bench-result");
@@ -2270,14 +2300,16 @@ async function openBackendForm(bid) {
     benchBtn.disabled = true;
     out.textContent = "starting…"; out.className = "muted";
     try {
-      await adminApi(path, "POST", {});
+      await adminApi(path, "POST",
+                     { cold: $("f-bench-cold") ? $("f-bench-cold").checked : false });
     } catch (e) {
       out.textContent = e.message; out.className = "err-t";
       benchBtn.disabled = false; return;
     }
     // covers the server's worst case: settle cap 45s + eight 90s requests
-    // (decode warm-up + 3 reps, 2 prefill samples x 2 prompt sizes)
-    const deadline = Date.now() + 840000;
+    // (decode warm-up + 3 reps, 2 prefill samples x 2 prompt sizes) + the
+    // cold probe's 240s cap
+    const deadline = Date.now() + 1140000;
     let s = null;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 1500));
@@ -2288,7 +2320,8 @@ async function openBackendForm(bid) {
         benchBtn.disabled = false; return;
       }
       const label = { settling: "settling", decoding: "measuring decode",
-                      measuring_prefill: "measuring prefill" }[s.state] || s.state;
+                      measuring_prefill: "measuring prefill",
+                      measuring_cold: "measuring cold load" }[s.state] || s.state;
       out.textContent = s.detail ? `${label} — ${s.detail}` : label;
       if (s.state === "done" || s.state === "error") break;
     }
@@ -2299,11 +2332,14 @@ async function openBackendForm(bid) {
         $("f_seed_decode_tps").value = Math.round(s.decode_tps * 10) / 10;
       if (s.prefill_tps != null)
         $("f_seed_prefill_tps").value = Math.round(s.prefill_tps);
+      if (s.cold_s != null)
+        $("f_seed_cold_load_s").value = Math.round(s.cold_s * 10) / 10;
       const d = s.decode_tps != null
         ? `decode ${s.decode_tps.toFixed(1)} tok/s` + (s.regime ? ` (${s.regime})` : "")
         : "no decode";
       const p = s.prefill_tps != null ? `, prefill ${Math.round(s.prefill_tps)} tok/s` : "";
-      out.textContent = `● measured — ${d}${p}; saved to config`
+      const c = s.cold_s != null ? `, cold load ${s.cold_s.toFixed(1)} s` : "";
+      out.textContent = `● measured — ${d}${p}${c}; saved to config`
         + (s.detail ? ` (${s.detail})` : "");
       out.className = "ok";
     } else {

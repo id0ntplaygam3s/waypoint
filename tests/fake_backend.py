@@ -12,6 +12,12 @@ Fault levers (for tests, via REST control API on the same port):
   POST /_lever {"offline": true}          -> stop answering entirely (black hole)
   POST /_lever {"stall": 30}              -> accept connections, never respond
   POST /_lever {"load": true|false}       -> force engine loaded/unloaded state
+  POST /_lever {"state_override": "asleep"} -> force live.state verbatim
+                                              (parked-engine tests, 0.8.17)
+  POST /_lever {"sleep_status": 409}      -> /sleep + /unload refuse with
+                                              this status code
+  POST /_lever {"wake_status": 500}       -> /wake + /load refuse with
+                                              this status code
   POST /_lever {"loading_s": 5}           -> simulate mid-load (props answer 503)
   POST /_lever {"unload_after": 12}       -> change idle-unload timer
   POST /_lever {"decode_tps": 40}         -> change simulated speed
@@ -60,6 +66,14 @@ Fault levers (for tests, via REST control API on the same port):
   POST /_lever {"noise": true}            -> stream heartbeats (SSE comment +
                                              empty-delta chunk) before content
   GET  /_state                            -> snapshot of simulated state
+
+Cold-control routes (0.8.17 bench cold phase; the family paths at the
+host root, gated like every other POST on the real engines):
+  POST /sleep | /unload  -> force cold: loaded=False, the next request
+                            pays cold_load_s through maybe_wake()
+  POST /wake  | /load    -> restore warm: loaded=True
+  Keyed engines answer 401 here without the Bearer key; every control
+  call is recorded on the engine as control_calls [(path, body), ...].
 
 Metadata endpoints (auto-discovery):
   Keyed engines (api_key set) answer 401 on /props and /v1/models without
@@ -165,6 +179,17 @@ class FakeEngine:
         self.cut_connection = False              # with mid_stream_fail_after:
                                                  # drop the connection, not EOF
         self.noise = False                    # emit heartbeats before content
+        # verbatim live.state override (0.8.17 asleep tests): the engine's
+        # own word replaces the computed state. Basalt reports "asleep"
+        # while parked (loaded, VRAM free, wakes on request) - the fake
+        # needs to say it too.
+        self.state_override: str | None = None
+        # cold-control levers (0.8.17 bench cold phase): forced status for
+        # the family control routes, plus a record of every control call
+        # (path, body) served, in order.
+        self.sleep_status = 200          # /sleep + /unload refusal code
+        self.wake_status = 200           # /wake + /load refusal code
+        self.control_calls: list = []
         # thinking-model levers (standard OpenAI-compatible wire shapes;
         # the default mimics the DeepSeek/vLLM/SGLang reasoning_content
         # convention verified in production): N reasoning deltas before any
@@ -544,7 +569,7 @@ class FakeEngine:
             "engine": {"model": self.cfg.model, "version": "fake",
                        "max_context": self.cfg.n_ctx},
             "live": {
-                "state": "generating" if self.inflight else ("loading" if loading else ("idle" if self.loaded else "unloaded")),
+                "state": self.state_override or ("generating" if self.inflight else ("loading" if loading else ("idle" if self.loaded else "unloaded"))),
                 "queued": len(self.queue),
                 "slots": {"total": self.cfg.slots, "active": len(self.inflight), "queue_depth": len(self.queue)},
                 "tok_s": self.cfg.decode_tps,
@@ -757,6 +782,33 @@ def build_app(cfg: SimConfig, engine: FakeEngine | None = None) -> Starlette:
     async def metrics(_req):
         return JSONResponse(eng.metrics())
 
+    async def cold_force(req):
+        # family control route (/sleep, /unload): record the call, honour
+        # a forced refusal, then mark the engine cold - the next request
+        # pays cfg.cold_load_s through maybe_wake()
+        if _keyed_unauthorized(req):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        body = await req.json()
+        eng.control_calls.append((req.scope["path"], body))
+        if eng.sleep_status != 200:
+            return JSONResponse({"error": "simulated control refusal"},
+                                status_code=eng.sleep_status)
+        eng.loaded = False
+        return JSONResponse({"ok": True})
+
+    async def cold_restore(req):
+        # family control route (/wake, /load): courtesy restore - a
+        # refusal is simulated with wake_status, never raised
+        if _keyed_unauthorized(req):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        body = await req.json()
+        eng.control_calls.append((req.scope["path"], body))
+        if eng.wake_status != 200:
+            return JSONResponse({"error": "simulated wake failure"},
+                                status_code=eng.wake_status)
+        eng.loaded = True
+        return JSONResponse({"ok": True})
+
     async def lever(req):
         patch = await req.json()
         for k, v in patch.items():
@@ -799,6 +851,11 @@ def build_app(cfg: SimConfig, engine: FakeEngine | None = None) -> Starlette:
         Route("/v1/chat/completions", chat, methods=["POST"]),
         Route("/metrics", metrics), Route("/_lever", lever, methods=["POST"]),
         Route("/_state", state),
+        # family cold-control routes (0.8.17 bench cold phase)
+        Route("/sleep", cold_force, methods=["POST"]),
+        Route("/wake", cold_restore, methods=["POST"]),
+        Route("/unload", cold_force, methods=["POST"]),
+        Route("/load", cold_restore, methods=["POST"]),
     ]
     return Starlette(routes=routes)
 
